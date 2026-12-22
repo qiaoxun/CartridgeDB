@@ -349,6 +349,42 @@ class DorisSQLLimitTest(unittest.TestCase):
         self.assertGreater(value.max_slice, 0)
         self.assertLessEqual(value.max_slice, 8192)
 
+    def test_bounded_nested_results_keep_row_byte_and_deadline_limits(self) -> None:
+        connection = sqlite3.connect(":memory:", isolation_level=None)
+        session = DorisSession(connection)
+        try:
+            session.execute("CREATE DATABASE nested_budget")
+            session.execute("USE nested_budget")
+            session.execute("CREATE TABLE values_table (id INT) DUPLICATE KEY(id)")
+            session.execute("INSERT INTO values_table VALUES (1), (2), (3)")
+            query = (
+                "SELECT derived.id FROM "
+                "(SELECT id FROM values_table ORDER BY id) AS derived")
+
+            by_rows = session.execute(query, max_rows=1, timeout=None)
+            self.assertEqual(by_rows.rows, [(1,)])
+            self.assertTrue(by_rows.truncated)
+
+            by_bytes = session.execute(query, max_bytes=10, timeout=None)
+            self.assertEqual(by_bytes.rows, [(1,)])
+            self.assertTrue(by_bytes.truncated)
+
+            session.execute(
+                "CREATE TABLE slow_values (id INT) DUPLICATE KEY(id)")
+            physical = session.catalog.table("nested_budget", "slow_values")["physical"]
+            connection.executemany(
+                f'INSERT INTO "{physical}" VALUES (?)',
+                ((value,) for value in range(1000)))
+            expensive = (
+                "SELECT COUNT(*) FROM "
+                "(SELECT left_side.id FROM slow_values AS left_side "
+                "CROSS JOIN slow_values AS right_side) AS nested")
+            with self.assertRaises(DorisError) as timed_out:
+                session.execute(expensive, timeout=0.0)
+            self.assertEqual(timed_out.exception.code, 3024)
+        finally:
+            session.close()
+
     def test_byte_limit_stops_after_the_first_oversized_row(self) -> None:
         cursor = _IncrementalCursor([("large value",), ("not fetched",)])
 

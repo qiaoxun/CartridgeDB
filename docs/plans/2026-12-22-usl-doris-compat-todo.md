@@ -65,7 +65,7 @@
 
 - [x] Allow bound parameters in `LIKE`, including `LOWER(CAST(col AS CHAR)) LIKE LOWER(?)`.
 - [x] Support prepared `IN (...)`, null comparisons, range predicates, limits, and ordering values used by USL.
-- [ ] Preserve parameter order through nested queries and rewrites. Nested SELECTs remain outside the supported subset; bound values stay positional through the currently supported rewrites.
+- [x] Preserve parameter order through nested queries and rewrites. Bound values stay positional through supported rewrites.
 - [x] Keep literal-only safety checks for unbound dynamic SQL.
 
 **Acceptance:** USL search/filter SQL executes through prepared statements with correct wildcard and NULL semantics.
@@ -162,10 +162,12 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 4.1 Nested and correlated queries
 
-- [ ] Remove blanket multi-`SELECT` rejection.
-- [ ] Make table, decimal, complex-type, and qualified-name rewrites scope-aware.
-- [ ] Support derived tables, scalar subqueries, `EXISTS`, `NOT EXISTS`, and correlated references.
-- [ ] Add USL ABAC, relation traversal, migration seed, and count-query fixtures.
+- [x] Remove blanket multi-`SELECT` rejection while retaining CTE, set-operation, and window rejection.
+- [x] Keep existing token-aware logical table, decimal, complex-type, and qualified-name rewrites working within SQLite-supported nested query shapes.
+- [x] Support SQLite-equivalent derived tables, scalar subqueries, `EXISTS`, `NOT EXISTS`, `IN (SELECT ...)`, and correlated references; preserve positional prepared bindings.
+- [ ] Add unchanged-USL ABAC, relation traversal, migration seed, and count-query fixtures.
+
+**Limits:** Nested SQL uses SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. CTEs, set operations, and windows remain explicitly rejected.
 
 ### 4.2 CTEs
 

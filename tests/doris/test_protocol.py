@@ -749,6 +749,36 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_nested_queries_preserve_textual_parameter_order(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE groups (id INT, active INT) DUPLICATE KEY(id)")
+                client.query(
+                    "CREATE TABLE events (id INT, group_id INT, score INT) "
+                    "DUPLICATE KEY(id)")
+                client.query("INSERT INTO groups VALUES (1, 1), (2, 1), (3, 0)")
+                client.query(
+                    "INSERT INTO events VALUES (10, 1, 8), (11, 1, 4), (12, 2, 9)")
+
+                statement_id, count = client.prepare(
+                    "SELECT d.id, (SELECT COUNT(*) FROM analytics.events e2 "
+                    "WHERE e2.group_id = d.id AND e2.score >= ?) AS matches "
+                    "FROM (SELECT id FROM analytics.groups WHERE active = ?) AS d "
+                    "WHERE EXISTS (SELECT 1 FROM analytics.events e "
+                    "WHERE e.group_id = d.id AND e.score > ?) "
+                    "AND d.id IN (SELECT group_id FROM analytics.events "
+                    "WHERE score >= ?) ORDER BY d.id")
+                self.assertEqual(count, 4)
+                self.assertEqual(
+                    client.execute(statement_id, [8, 1, 7, 8]).rows,
+                    [[1, 1], [2, 1]])
+            finally:
+                client.close()
+
     def test_prepared_select_metadata_parameter_count_and_bound_execution(self) -> None:
         with DorisServer() as server:
             client = server.connect()

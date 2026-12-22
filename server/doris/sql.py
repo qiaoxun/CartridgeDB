@@ -77,19 +77,14 @@ def first_keyword(statement: str) -> str:
 
 
 def _validate_select_subset(head: str, tokens: list[_Token]) -> None:
-    if head == "WITH" or any(
-            token.kind == "word" and token.value.upper() == "OVER" for token in tokens):
+    if any(token.kind == "word"
+           and token.value.upper() in {"WITH", "OVER"} for token in tokens):
         raise DorisError("DorisCompat v1 不支持 CTE 或窗口函数", code=1235,
                          sqlstate="42000")
     if head == "SELECT" and any(
             token.kind == "word" and token.value.upper() in {
                 "UNION", "INTERSECT", "EXCEPT"} for token in tokens):
         raise DorisError("DorisCompat v1 暂不支持集合查询",
-                         code=1235, sqlstate="42000")
-    if head == "SELECT" and sum(
-            token.kind == "word" and token.value.upper() == "SELECT"
-            for token in tokens) > 1:
-        raise DorisError("DorisCompat v1 暂不支持子查询或集合查询",
                          code=1235, sqlstate="42000")
 
 
@@ -1296,15 +1291,8 @@ def _simple_result_projection(statement: str) -> bool:
     return True
 
 
-def _has_nested_select(statement: str) -> bool:
-    return sum(token.kind == "word" and token.value.upper() == "SELECT"
-               for token in _tokens(statement)) > 1
-
-
 def _has_complex_result_query(statement: str) -> bool:
     tokens = _tokens(statement)
-    if _has_nested_select(statement):
-        return True
     depth = 0
     in_from = False
     for index, token in enumerate(tokens):
@@ -2182,10 +2170,6 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
                 f"SELECT * FROM ({rewritten}) LIMIT 0", bindings)
             column_count = len(probe.description or ())
             probe.close()
-            if column_count and _has_nested_select(rewritten):
-                raise DorisError(
-                    "DorisCompat v1 暂不支持子查询或集合查询",
-                    code=1235, sqlstate="42000")
             if (column_count > _MAX_COMPLEX_RESULT_COLUMNS
                     and (not _simple_result_projection(rewritten)
                          or _has_complex_result_query(rewritten))):

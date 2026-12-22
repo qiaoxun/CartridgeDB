@@ -81,6 +81,19 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(inserted.affected_rows, 2)
         self.assertEqual(result.rows, [(7, "alpha"), (7, "gamma")])
 
+    def test_nested_cte_is_rejected_instead_of_rewriting_its_name_as_a_table(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE x (id INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO x VALUES (1)")
+
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                "SELECT d.id FROM (WITH x AS (SELECT 2 AS id) "
+                "SELECT id FROM x) d")
+
+        self.assertEqual(raised.exception.code, 1235)
+
     def test_unique_key_insert_replaces_entire_row(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
         self.session.execute("USE analytics")
@@ -565,10 +578,36 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(raised.exception.code, 1235)
         self.assertEqual(self.session.execute("SELECT * FROM events").rows, [])
 
+    def test_derived_scalar_and_correlated_subqueries_use_logical_tables(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE groups (id INT, label VARCHAR(20), active INT) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "CREATE TABLE events (id INT, group_id INT, score INT) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO groups VALUES (1, 'one', 1), (2, 'two', 0), (3, 'three', 1)")
+        self.session.execute(
+            "INSERT INTO events VALUES (10, 1, 8), (11, 1, 4), (12, 3, 9)")
+
+        result = self.session.execute(
+            "SELECT d.id, d.label, "
+            "(SELECT COUNT(*) FROM analytics.events AS counted "
+            "WHERE counted.group_id = d.id AND counted.score >= 8) AS high_scores "
+            "FROM (SELECT id, label FROM analytics.groups WHERE active = 1) AS d "
+            "WHERE EXISTS (SELECT 1 FROM analytics.events AS matched "
+            "WHERE matched.group_id = d.id AND matched.score >= 8) "
+            "AND NOT EXISTS (SELECT 1 FROM analytics.events AS absent "
+            "WHERE absent.group_id = d.id AND absent.score < 0) "
+            "ORDER BY d.id")
+
+        self.assertEqual(result.rows, [(1, "one", 1), (3, "three", 1)])
+
     def test_cte_windows_and_unsupported_queries_fail_explicitly(self) -> None:
         for statement in (
                 "WITH x AS (SELECT 1) SELECT * FROM x",
-                "SELECT * FROM (SELECT 1) AS nested",
                 "SELECT 1 UNION SELECT 2",
                 "SELECT 1 UNION VALUES (2)",
                 "SELECT 1 INTERSECT SELECT 2",
