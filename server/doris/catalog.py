@@ -25,6 +25,7 @@ class TableMetadata(TypedDict):
     physical: str
     columns: list[ColumnMetadata]
     key_columns: list[str]
+    key_model: str
     create_sql: str
 
 
@@ -44,7 +45,21 @@ class Catalog:
             "CREATE TABLE IF NOT EXISTS _doris_catalog_tables ("
             "database_name TEXT NOT NULL, name TEXT NOT NULL, physical TEXT NOT NULL UNIQUE, "
             "columns_json TEXT NOT NULL, key_columns_json TEXT NOT NULL, create_sql TEXT NOT NULL, "
+            "key_model TEXT NOT NULL DEFAULT 'DUPLICATE', "
             "PRIMARY KEY(database_name, name))")
+        if not self._has_key_model_column():
+            try:
+                self.conn.execute(
+                    "ALTER TABLE _doris_catalog_tables "
+                    "ADD COLUMN key_model TEXT NOT NULL DEFAULT 'DUPLICATE'")
+            except sqlite3.OperationalError:
+                if not self._has_key_model_column():
+                    raise
+
+    def _has_key_model_column(self) -> bool:
+        columns = self.conn.execute(
+            "PRAGMA table_info(_doris_catalog_tables)").fetchall()
+        return any(str(column[1]) == "key_model" for column in columns)
 
     def has_database(self, name: str) -> bool:
         return self._database_exists(name)
@@ -96,8 +111,9 @@ class Catalog:
 
     def register_table(self, database: str, name: str,
                        columns: list[ColumnMetadata], key_columns: list[str],
-                       create_sql: str, *,
+                       create_sql: str, *, key_model: str = "DUPLICATE",
                        if_not_exists: bool = False) -> str | None:
+        self._validate_key_model(key_model)
         physical = self._physical_name(database, name)
         try:
             with self._savepoint("doris_register_table"):
@@ -105,12 +121,12 @@ class Catalog:
                     raise CatalogError(f"数据库不存在：{database}")
                 self.conn.execute(
                     "INSERT INTO _doris_catalog_tables"
-                    "(database_name, name, physical, columns_json, key_columns_json, create_sql) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    "(database_name, name, physical, columns_json, key_columns_json, create_sql, "
+                    "key_model) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (database, name, physical,
                      json.dumps(columns, ensure_ascii=False, separators=(",", ":")),
                      json.dumps(key_columns, ensure_ascii=False, separators=(",", ":")),
-                     create_sql))
+                     create_sql, key_model))
         except sqlite3.IntegrityError as exc:
             if not self._database_exists(database):
                 raise CatalogError(f"数据库不存在：{database}") from exc
@@ -123,7 +139,7 @@ class Catalog:
 
     def table(self, database: str, name: str) -> TableMetadata | None:
         row = self.conn.execute(
-            "SELECT name, physical, columns_json, key_columns_json, create_sql "
+            "SELECT name, physical, columns_json, key_columns_json, create_sql, key_model "
             "FROM _doris_catalog_tables WHERE database_name = ? AND name = ?",
             (database, name)).fetchone()
         return self._decode_table(row) if row is not None else None
@@ -131,7 +147,7 @@ class Catalog:
     def iter_tables(self, database: str,
                     limit: int | None = None) -> Iterator[TableMetadata]:
         statement = (
-            "SELECT name, physical, columns_json, key_columns_json, create_sql "
+            "SELECT name, physical, columns_json, key_columns_json, create_sql, key_model "
             "FROM _doris_catalog_tables WHERE database_name = ? ORDER BY name")
         cursor = (self.conn.execute(statement, (database,)) if limit is None else
                   self.conn.execute(statement + " LIMIT ?", (database, max(0, limit))))
@@ -170,14 +186,23 @@ class Catalog:
 
     def update_table(self, database: str, name: str,
                      columns: list[ColumnMetadata], key_columns: list[str],
-                     create_sql: str) -> None:
+                     create_sql: str, *, key_model: str | None = None) -> None:
+        if key_model is not None:
+            self._validate_key_model(key_model)
         with self._savepoint("doris_update_table"):
-            cursor = self.conn.execute(
+            statement = (
                 "UPDATE _doris_catalog_tables SET columns_json = ?, key_columns_json = ?, "
-                "create_sql = ? WHERE database_name = ? AND name = ?",
-                (json.dumps(columns, ensure_ascii=False, separators=(",", ":")),
-                 json.dumps(key_columns, ensure_ascii=False, separators=(",", ":")),
-                 create_sql, database, name))
+                "create_sql = ?")
+            parameters: tuple[object, ...] = (
+                json.dumps(columns, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(key_columns, ensure_ascii=False, separators=(",", ":")),
+                create_sql)
+            if key_model is not None:
+                statement += ", key_model = ?"
+                parameters += (key_model,)
+            cursor = self.conn.execute(
+                statement + " WHERE database_name = ? AND name = ?",
+                parameters + (database, name))
             if cursor.rowcount != 1:
                 raise CatalogError(f"表不存在：{database}.{name}")
 
@@ -200,6 +225,11 @@ class Catalog:
         ).fetchone() is not None
 
     @staticmethod
+    def _validate_key_model(key_model: str) -> None:
+        if key_model not in {"DUPLICATE", "UNIQUE"}:
+            raise CatalogError("键模型错误")
+
+    @staticmethod
     def _decode_table(row: tuple) -> TableMetadata:
         try:
             columns = json.loads(row[2])
@@ -218,11 +248,15 @@ class Catalog:
             if not isinstance(key_columns, list) or not all(
                     isinstance(name, str) for name in key_columns):
                 raise ValueError("键列元数据格式错误")
+            key_model = str(row[5])
+            if key_model not in {"DUPLICATE", "UNIQUE"}:
+                raise CatalogError("表目录元数据损坏：键模型错误")
             return {
                 "name": str(row[0]),
                 "physical": str(row[1]),
                 "columns": columns,
                 "key_columns": key_columns,
+                "key_model": key_model,
                 "create_sql": str(row[4]),
             }
         except (TypeError, ValueError, json.JSONDecodeError) as exc:

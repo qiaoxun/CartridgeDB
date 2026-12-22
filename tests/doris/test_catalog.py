@@ -24,10 +24,12 @@ class CatalogTest(unittest.TestCase):
                     "nullable": True, "default": None}]
         live = self.catalog.register_table(
             "analytics", "events", columns, ["event_id"],
-            "CREATE TABLE events (event_id BIGINT) DUPLICATE KEY(event_id)")
+            "CREATE TABLE events (event_id BIGINT) DUPLICATE KEY(event_id)",
+            key_model="DUPLICATE")
         archive = self.catalog.register_table(
             "archive", "events", columns, ["event_id"],
-            "CREATE TABLE events (event_id BIGINT) DUPLICATE KEY(event_id)")
+            "CREATE TABLE events (event_id BIGINT) DUPLICATE KEY(event_id)",
+            key_model="DUPLICATE")
 
         self.assertNotEqual(live, archive)
         live_record = self.catalog.table("analytics", "events")
@@ -46,16 +48,20 @@ class CatalogTest(unittest.TestCase):
             self.catalog.create_database("analytics")
 
         columns = [{"name": "id", "type": "INT", "nullable": True, "default": None}]
-        self.catalog.register_table("analytics", "events", columns, ["id"], "ddl")
+        self.catalog.register_table(
+            "analytics", "events", columns, ["id"], "ddl", key_model="DUPLICATE")
         self.assertIsNone(self.catalog.register_table(
-            "analytics", "events", columns, ["id"], "ddl", if_not_exists=True))
+            "analytics", "events", columns, ["id"], "ddl", if_not_exists=True,
+            key_model="DUPLICATE"))
         with self.assertRaises(CatalogError):
-            self.catalog.register_table("analytics", "events", columns, ["id"], "ddl")
+            self.catalog.register_table(
+                "analytics", "events", columns, ["id"], "ddl", key_model="DUPLICATE")
 
     def test_generated_physical_name_does_not_embed_untrusted_logical_name(self) -> None:
         logical = "x'; DROP TABLE _doris_catalog_tables; --"
         self.catalog.create_database(logical)
-        physical = self.catalog.register_table(logical, "events", [], [], "ddl")
+        physical = self.catalog.register_table(
+            logical, "events", [], [], "ddl", key_model="DUPLICATE")
 
         self.assertRegex(physical, r"^_doris_t_[0-9a-f]{64}$")
         record = self.catalog.table(logical, "events")
@@ -66,7 +72,8 @@ class CatalogTest(unittest.TestCase):
 
     def test_drop_database_returns_physical_tables_and_removes_metadata(self) -> None:
         self.catalog.create_database("analytics")
-        physical = self.catalog.register_table("analytics", "events", [], [], "ddl")
+        physical = self.catalog.register_table(
+            "analytics", "events", [], [], "ddl", key_model="DUPLICATE")
         self.assertEqual(self.catalog.drop_database("analytics"), [physical])
         self.assertEqual(self.catalog.list_databases(), [])
         self.assertIsNone(self.catalog.table("analytics", "events"))
@@ -76,7 +83,8 @@ class CatalogTest(unittest.TestCase):
 
     def test_drop_database_rolls_back_when_database_delete_fails(self) -> None:
         self.catalog.create_database("analytics")
-        physical = self.catalog.register_table("analytics", "events", [], [], "ddl")
+        physical = self.catalog.register_table(
+            "analytics", "events", [], [], "ddl", key_model="DUPLICATE")
         self.conn.execute(
             "CREATE TRIGGER reject_analytics_drop "
             "BEFORE DELETE ON _doris_catalog_databases "
@@ -96,7 +104,8 @@ class CatalogTest(unittest.TestCase):
         self.conn.execute("BEGIN")
         catalog = Catalog(self.conn)
         catalog.create_database("analytics")
-        physical = catalog.register_table("analytics", "events", [], [], "ddl")
+        physical = catalog.register_table(
+            "analytics", "events", [], [], "ddl", key_model="DUPLICATE")
         self.assertEqual(catalog.drop_database("analytics"), [physical])
 
         self.assertTrue(self.conn.in_transaction)
@@ -112,7 +121,8 @@ class CatalogTest(unittest.TestCase):
                 first = Catalog(first_conn)
                 second = Catalog(second_conn)
                 first.create_database("analytics")
-                physical = second.register_table("analytics", "events", [], [], "ddl")
+                physical = second.register_table(
+                    "analytics", "events", [], [], "ddl", key_model="DUPLICATE")
 
                 self.assertEqual(first.drop_database("analytics"), [physical])
                 self.assertEqual(first.list_databases(), [])
@@ -146,7 +156,8 @@ class CatalogTest(unittest.TestCase):
 
                 catalog._database_exists = wait_after_read
                 try:
-                    catalog.register_table("analytics", "events", [], [], "ddl")
+                    catalog.register_table(
+                        "analytics", "events", [], [], "ddl", key_model="DUPLICATE")
                 except sqlite3.OperationalError as exc:
                     errors.append(exc)
                 finally:
@@ -176,7 +187,143 @@ class CatalogTest(unittest.TestCase):
 
     def test_register_table_requires_existing_database(self) -> None:
         with self.assertRaises(CatalogError):
-            self.catalog.register_table("missing", "events", [], [], "ddl")
+            self.catalog.register_table(
+                "missing", "events", [], [], "ddl", key_model="DUPLICATE")
+
+    def test_new_catalog_records_key_model(self) -> None:
+        self.catalog.create_database("analytics")
+        self.catalog.register_table(
+            "analytics", "items",
+            [{"name": "id", "type": "INT", "nullable": False, "default": None}],
+            ["id"], "ddl", key_model="UNIQUE")
+
+        record = self.catalog.table("analytics", "items")
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record["key_model"], "UNIQUE")
+
+    def test_existing_catalog_migrates_to_duplicate_key_model(self) -> None:
+        self.conn.execute("DROP TABLE _doris_catalog_tables")
+        self.conn.execute(
+            "CREATE TABLE _doris_catalog_tables ("
+            "database_name TEXT NOT NULL, name TEXT NOT NULL, physical TEXT NOT NULL UNIQUE, "
+            "columns_json TEXT NOT NULL, key_columns_json TEXT NOT NULL, create_sql TEXT NOT NULL, "
+            "PRIMARY KEY(database_name, name))")
+        self.conn.execute("INSERT INTO _doris_catalog_databases(name) VALUES ('analytics')")
+        self.conn.execute(
+            "INSERT INTO _doris_catalog_tables "
+            "(database_name, name, physical, columns_json, key_columns_json, create_sql) "
+            "VALUES ('analytics', 'items', '_doris_t_old', '[]', '[\"id\"]', 'ddl')")
+
+        migrated = Catalog(self.conn).table("analytics", "items")
+        self.assertIsNotNone(migrated)
+        assert migrated is not None
+        self.assertEqual(migrated["key_model"], "DUPLICATE")
+
+    def test_concurrent_legacy_catalog_migration_succeeds_for_all_initializers(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_migration_") as tmp:
+            path = str(Path(tmp) / "doris.db")
+            setup = sqlite3.connect(path)
+            try:
+                Catalog(setup)
+                setup.execute("DROP TABLE _doris_catalog_tables")
+                setup.execute(
+                    "CREATE TABLE _doris_catalog_tables ("
+                    "database_name TEXT NOT NULL, name TEXT NOT NULL, "
+                    "physical TEXT NOT NULL UNIQUE, columns_json TEXT NOT NULL, "
+                    "key_columns_json TEXT NOT NULL, create_sql TEXT NOT NULL, "
+                    "PRIMARY KEY(database_name, name))")
+                setup.commit()
+            finally:
+                setup.close()
+
+            start = threading.Barrier(2)
+            errors: list[sqlite3.Error | threading.BrokenBarrierError] = []
+
+            def initialize_catalog() -> None:
+                conn = sqlite3.connect(path, isolation_level=None, timeout=2)
+                try:
+                    start.wait(timeout=3)
+                    Catalog(conn)
+                except (sqlite3.Error, threading.BrokenBarrierError) as exc:
+                    errors.append(exc)
+                finally:
+                    conn.close()
+
+            workers = [threading.Thread(target=initialize_catalog) for _ in range(2)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=3)
+
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            self.assertEqual(errors, [])
+            check = sqlite3.connect(path)
+            try:
+                columns = check.execute(
+                    "PRAGMA table_info(_doris_catalog_tables)").fetchall()
+                self.assertTrue(any(column[1] == "key_model" for column in columns))
+            finally:
+                check.close()
+
+    def test_update_table_records_key_model(self) -> None:
+        self.catalog.create_database("analytics")
+        self.catalog.register_table(
+            "analytics", "items", [], [], "ddl", key_model="DUPLICATE")
+        self.catalog.update_table(
+            "analytics", "items", [], [], "updated ddl", key_model="UNIQUE")
+
+        record = self.catalog.table("analytics", "items")
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record["key_model"], "UNIQUE")
+
+    def test_update_table_preserves_key_model_when_omitted(self) -> None:
+        self.catalog.create_database("analytics")
+        self.catalog.register_table(
+            "analytics", "items", [], [], "ddl", key_model="UNIQUE")
+
+        self.catalog.update_table("analytics", "items", [], [], "updated ddl")
+
+        record = self.catalog.table("analytics", "items")
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record["key_model"], "UNIQUE")
+
+    def test_register_table_rejects_unknown_key_model(self) -> None:
+        self.catalog.create_database("analytics")
+
+        with self.assertRaisesRegex(CatalogError, "键模型错误"):
+            self.catalog.register_table(
+                "analytics", "items", [], [], "ddl", key_model="UNKNOWN")
+
+        self.assertIsNone(self.catalog.table("analytics", "items"))
+
+    def test_update_table_rejects_unknown_key_model_before_writing(self) -> None:
+        self.catalog.create_database("analytics")
+        self.catalog.register_table(
+            "analytics", "items", [], [], "original ddl", key_model="UNIQUE")
+
+        with self.assertRaisesRegex(CatalogError, "键模型错误"):
+            self.catalog.update_table(
+                "analytics", "items", [], [], "changed ddl", key_model="UNKNOWN")
+
+        record = self.catalog.table("analytics", "items")
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record["create_sql"], "original ddl")
+        self.assertEqual(record["key_model"], "UNIQUE")
+
+    def test_unknown_key_model_is_corrupt_catalog_metadata(self) -> None:
+        self.catalog.create_database("analytics")
+        self.catalog.register_table(
+            "analytics", "items", [], [], "ddl", key_model="DUPLICATE")
+        self.conn.execute(
+            "UPDATE _doris_catalog_tables SET key_model = 'UNKNOWN' "
+            "WHERE database_name = 'analytics' AND name = 'items'")
+
+        with self.assertRaisesRegex(CatalogError, "键模型错误"):
+            self.catalog.table("analytics", "items")
 
 
 if __name__ == "__main__":  # pragma: no cover
