@@ -723,6 +723,78 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(result.columns, ["answer"])
         self.assertEqual(result.rows, [(1,)])
 
+    def test_delete_supports_quoted_qualified_targets_and_aliases(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE `order items` (id INT, label VARCHAR(32)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO `order items` VALUES (1, 'first'), (1, 'second'), (2, 'keep')")
+
+        deleted = self.session.execute(
+            "DELETE FROM analytics.`order items` AS item WHERE item.id = 1")
+
+        self.assertEqual(deleted.affected_rows, 2)
+        self.assertEqual(self.session.execute(
+            "SELECT id, label FROM `order items`").rows, [(2, "keep")])
+
+    def test_delete_supports_unique_keys_and_reports_no_match(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE settings (id INT NOT NULL, value VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO settings VALUES (1, 'one'), (2, 'two')")
+
+        deleted = self.session.execute("DELETE FROM settings WHERE id = 1")
+        unmatched = self.session.execute("DELETE FROM settings WHERE id = 9")
+
+        self.assertEqual(deleted.affected_rows, 1)
+        self.assertEqual(unmatched.affected_rows, 0)
+        self.assertEqual(self.session.execute("SELECT id, value FROM settings").rows,
+                         [(2, "two")])
+
+    def test_delete_participates_in_commit_and_rollback(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO events VALUES (1), (2)")
+        self.session.execute("SET AUTOCOMMIT = 0")
+
+        self.session.execute("DELETE FROM events WHERE id = 1")
+        self.session.execute("ROLLBACK")
+        self.assertEqual(self.session.execute("SELECT id FROM events ORDER BY id").rows,
+                         [(1,), (2,)])
+        self.session.execute("DELETE FROM events WHERE id = 2")
+        self.session.execute("COMMIT")
+        self.assertEqual(self.session.execute("SELECT id FROM events ORDER BY id").rows,
+                         [(1,)])
+
+    def test_delete_rejects_read_only_multi_table_partition_and_returning_forms(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+        self.session.execute("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO events VALUES (1)")
+        self.session.execute("INSERT INTO source VALUES (1)")
+
+        statements = (
+            "DELETE FROM information_schema.tables WHERE TABLE_NAME = 'events'",
+            "DELETE events FROM events JOIN events other ON events.id = other.id",
+            "DELETE FROM events, events other WHERE events.id = other.id",
+            "DELETE FROM events USING events other WHERE events.id = other.id",
+            "DELETE FROM events PARTITION (p0) WHERE id = 1",
+            "DELETE FROM events WHERE id IN (SELECT id FROM source)",
+            "DELETE FROM events WHERE id = 1 RETURNING id",
+        )
+        for statement in statements:
+            with self.subTest(statement=statement):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(statement)
+                self.assertEqual(raised.exception.code, 1235 if "information_schema" not in statement else 1044)
+                self.assertEqual(self.session.execute("SELECT id FROM events").rows,
+                                 [(1,)])
+
     def test_update_supports_unqualified_and_qualified_alias_targets(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
         self.session.execute("USE analytics")

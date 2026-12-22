@@ -97,9 +97,9 @@
 
 ### 2.3 `DELETE`
 
-- [ ] Implement single-table `DELETE` with qualified names and optional aliases.
-- [ ] Support prepared predicates, affected rows, transaction rollback, and `information_schema` protection.
-- [ ] Explicitly reject unsupported multi-table and partition deletes.
+- [x] Implement single-table `DELETE FROM [database.]table [alias] WHERE ...` with quoted and qualified names and optional aliases.
+- [x] Support prepared bound predicates, affected-row counts, Duplicate/Unique Key tables, and transaction rollback/commit behavior.
+- [x] Reject `information_schema` writes, unsupported multi-table, partition, and predicate-subquery deletes, and `RETURNING` before mutation.
 
 ### 2.4 Constraint DDL
 

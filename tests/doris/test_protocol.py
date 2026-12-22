@@ -572,6 +572,75 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_text_and_prepared_delete_protocol_lifecycle(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE `order items` (id INT, label VARCHAR(32)) "
+                    "DUPLICATE KEY(id)")
+                client.query(
+                    "INSERT INTO `order items` VALUES "
+                    "(1, 'first'), (1, 'second'), (2, ''' OR 1=1 --')")
+
+                text_delete = client.query(
+                    "DELETE FROM analytics.`order items` AS item WHERE item.id = 1")
+                self.assertEqual(text_delete.affected, 2)
+
+                statement_id, count = client.prepare(
+                    "DELETE FROM `order items` item WHERE item.label = ?")
+                self.assertEqual(count, 1)
+                injection = client.execute(statement_id, ["' OR 1=1 --"])
+                self.assertEqual(injection.affected, 1)
+                no_match = client.execute(statement_id, ["missing"])
+                self.assertEqual(no_match.affected, 0)
+                self.assertEqual(client.query(
+                    "SELECT id, label FROM `order items`").rows, [])
+                self.assertEqual(client.query("SELECT 1").rows, [["1"]])
+            finally:
+                client.close()
+
+    def test_delete_unsupported_protocol_forms_are_rejected_without_mutation(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+                client.query("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+                client.query("INSERT INTO events VALUES (1)")
+                client.query("INSERT INTO source VALUES (1)")
+                statements = (
+                    "DELETE FROM information_schema.tables WHERE TABLE_NAME = 'events'",
+                    "DELETE events FROM events JOIN events other ON events.id = other.id",
+                    "DELETE FROM events PARTITION (p0) WHERE id = 1",
+                    "DELETE FROM events WHERE id IN (SELECT id FROM source)",
+                    "DELETE FROM events WHERE id = 1 RETURNING id",
+                )
+                for statement in statements:
+                    with self.subTest(statement=statement):
+                        with self.assertRaises(QueryError) as raised:
+                            client.query(statement)
+                        expected = 1044 if "information_schema" in statement else 1235
+                        self.assertEqual(raised.exception.code, expected)
+                        self.assertEqual(client.query("SELECT id FROM events").rows,
+                                         [["1"]])
+                with self.assertRaises(QueryError) as unsupported_subquery:
+                    client.prepare(
+                        "DELETE FROM events WHERE id IN (SELECT id FROM source)")
+                self.assertEqual(unsupported_subquery.exception.code, 1235)
+                self.assertEqual(client.query("SELECT id FROM events").rows,
+                                 [["1"]])
+                with self.assertRaises(QueryError) as unsupported_prepare:
+                    client.prepare("DELETE FROM events WHERE id = ? RETURNING id")
+                self.assertEqual(unsupported_prepare.exception.code, 1235)
+                self.assertEqual(client.query("SELECT id FROM events").rows,
+                                 [["1"]])
+            finally:
+                client.close()
+
     def test_prepared_select_metadata_parameter_count_and_bound_execution(self) -> None:
         with DorisServer() as server:
             client = server.connect()
@@ -1117,12 +1186,13 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
-    def test_prepared_protocol_rejects_future_delete(self) -> None:
+    def test_prepared_protocol_rejects_multi_table_delete(self) -> None:
         with DorisServer() as server:
             client = server.connect()
             try:
                 with self.assertRaises(QueryError) as raised:
-                    client.prepare("DELETE FROM t WHERE x = ?")
+                    client.prepare(
+                        "DELETE FROM t JOIN other ON t.id = other.id WHERE t.id = ?")
                 self.assertEqual(raised.exception.code, 1235)
             finally:
                 client.close()

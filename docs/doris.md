@@ -79,7 +79,8 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 - 支持 `DUPLICATE KEY` 和 `UNIQUE KEY` 表。Duplicate Key 的键列仅保留在元数据中，不作为唯一约束，重复键行都保留。Unique Key 仅接受标量且声明为 `NOT NULL` 的键列；普通 `INSERT` 对相同键执行本地 SQLite 原子整行替换。后续插入省略的非键列会取 SQLite 默认值或 `NULL`，不会保留旧行的值。
 - 支持每表一个标量整数 `AUTO_INCREMENT` 列（`TINYINT`、`SMALLINT`、`INT`、`INTEGER`、`BIGINT`、`INT1/2/4/8`、`YEAR`）。省略列、插入 `NULL` 或默认模式下插入 `0` 时由 DorisCompat 从私有 SQLite catalog 高水位分配 ID；显式非零整数 ID 会按插入顺序推进后续分配。高水位与行处于同一 SQLite 写事务，重启后保留，回滚会撤销未提交分配；SQLite 写锁负责并发分配。文本和 prepared INSERT 的 OK 包返回本次插入第一条生成 ID（若本次全为显式非零值则返回第一行 ID），`LAST_INSERT_ID()` 返回当前连接最近一次含该列插入的对应 ID。`DESC`、`SHOW CREATE TABLE` 和 `information_schema.columns.EXTRA` 显示 `auto_increment`。DUPLICATE KEY 表不会因 AUTO_INCREMENT 列增加唯一约束；UNIQUE KEY 仍只按声明的唯一键执行替换。
 - 支持 `CREATE/DROP/TRUNCATE TABLE`、`ALTER TABLE ... RENAME [TO] ...`，以及添加/删除/重命名普通列；这些操作会保留 AUTO_INCREMENT 元数据和序列。
-- 支持 `UPDATE` 单表目标，含 `database.table`、目标别名、绑定参数和表达式赋值；匹配行数作为 affected rows，事务行为沿用本地 SQLite 事务。prepared UPDATE 可用。
+- 支持 `UPDATE` 和 `DELETE FROM` 单表目标，含 `database.table`、可选目标别名和本地事务；UPDATE 支持绑定参数与表达式赋值，DELETE 支持 `WHERE` 条件和绑定谓词。两者均返回 SQLite 匹配行数，prepared UPDATE/DELETE 可用；Duplicate Key 删除所有匹配行，Unique Key 删除匹配键行。
+- `DELETE` 拒绝 `information_schema` 写入、多表/USING/JOIN、PARTITION 和 `RETURNING` 语法；prepared DELETE 参数经 MySQL 二进制协议解码后仍以绑定参数传给 SQLite，不会拼接进 SQL。
 - AUTO_INCREMENT 仅属于 SQLiteAnything 的 DorisCompat 层；没有修改 USL 仓库或启用 USL 写入。
 - 支持常见 `ENGINE=OLAP`、`DISTRIBUTED BY ... BUCKETS ...`、`PARTITION BY RANGE ...` 和 `PROPERTIES(...)` 建表选项的语法解析；这些物理设置不会在 SQLite 中生效。
 
@@ -92,14 +93,14 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 - ARRAY、MAP、STRUCT 和 JSON 以 JSON 文本保存。基础操作包括数组下标（ARRAY 从 1 开始，JSON 路径下标从 0 开始）、`ARRAY_CONTAINS`、`ARRAY_LENGTH`、`SIZE`、Map 下标、一级 Struct 字段访问、`JSON_EXTRACT`、`GET_JSON_INT`、`GET_JSON_STRING`。
 - 支持 `SHOW TABLES`、`SHOW COLUMNS`、`DESC`、`SHOW CREATE TABLE`，以及基础的 `information_schema.tables` 和 `information_schema.columns` 查询。
 
-服务端预处理语句支持 `COM_STMT_PREPARE/EXECUTE/RESET/CLOSE` 和 `COM_STMT_SEND_LONG_DATA` 的 SELECT/INSERT/UPDATE 子集，参数经 MySQL 二进制协议解码后仍以绑定参数传给 SQLite；结果集使用二进制行。DELETE 语句尚不支持，因此对应的 prepared DML 也不可用。游标、批量迭代执行和多结果集不支持。每条 SQL 最多 4,096 个词法单元，圆括号最多嵌套 32 层；DECIMAL 聚合右侧比较的字符扫描每条语句最多 4 Mi 字符；超限会明确报错，以限制解析耗时和内存。未实现语法不会静默假装成功。协议握手/认证包最多 64 KiB，响应需在 5 秒内收完；命令空闲 8 小时后关闭；命令包从首字节开始需在 10 秒内收完。协议 SQL 单条最多 1 MiB，控制台 SQL 单条最多 16 KiB；协议查询单次最多 100,000 行、响应 16 MiB、单值/单行 8 MiB，并有 30 秒执行限制；SHOW/DESC 结果也遵守行数和字节上限。控制台查询只允许只读语句，SQL 结果和序列化后的 JSON 响应各不超过 4 MiB，最多返回 500 行，并有 5 秒执行限制；概览页最多列出 500 个数据库和 500 张表。含筛选、连接、分组、排序、计算表达式或重复投影列的有界查询最多返回 4 列，按 8 MiB 单值上限，单行结果值最多约 32 MiB；单表无复杂子句的直接投影（包括 `SELECT *`）受 SQLite 的 8 MiB 单行上限约束。超出响应预算的行会截断而不保留。information_schema 的本地快照最多 100,000 行 / 64 MiB.
+服务端预处理语句支持 `COM_STMT_PREPARE/EXECUTE/RESET/CLOSE` 和 `COM_STMT_SEND_LONG_DATA` 的 SELECT/INSERT/UPDATE/DELETE 子集，参数经 MySQL 二进制协议解码后仍以绑定参数传给 SQLite；结果集使用二进制行。DELETE 仅支持带 WHERE 的单表目标，不支持 RETURNING、多表删除和分区删除。游标、批量迭代执行和多结果集不支持。每条 SQL 最多 4,096 个词法单元，圆括号最多嵌套 32 层；DECIMAL 聚合右侧比较的字符扫描每条语句最多 4 Mi 字符；超限会明确报错，以限制解析耗时和内存。未实现语法不会静默假装成功。协议握手/认证包最多 64 KiB，响应需在 5 秒内收完；命令空闲 8 小时后关闭；命令包从首字节开始需在 10 秒内收完。协议 SQL 单条最多 1 MiB，控制台 SQL 单条最多 16 KiB；协议查询单次最多 100,000 行、响应 16 MiB、单值/单行 8 MiB，并有 30 秒执行限制；SHOW/DESC 结果也遵守行数和字节上限。控制台查询只允许只读语句，SQL 结果和序列化后的 JSON 响应各不超过 4 MiB，最多返回 500 行，并有 5 秒执行限制；概览页最多列出 500 个数据库和 500 张表。含筛选、连接、分组、排序、计算表达式或重复投影列的有界查询最多返回 4 列，按 8 MiB 单值上限，单行结果值最多约 32 MiB；单表无复杂子句的直接投影（包括 `SELECT *`）受 SQLite 的 8 MiB 单行上限约束。超出响应预算的行会截断而不保留。information_schema 的本地快照最多 100,000 行 / 64 MiB.
 
 ## 4. 明确不支持
 
 - Aggregate Key、BITMAP、HLL；Unique Key 不支持 partial updates、sequence columns、delete signs 或完整 Merge-on-Write 行为。
 - AUTO_INCREMENT 不支持多列、非整数/复合类型、列 DEFAULT、建表后 ADD/DROP AUTO_INCREMENT 列，或修改列触发的表重建；暂不支持通过重命名以外的表 swap/recovery 工作流。自动分配值单调递增；显式重复 ID 仍遵循表的键模型，DUPLICATE KEY 允许重复，UNIQUE KEY 按声明的键约束处理。AUTO_INCREMENT INSERT 不允许显式指定 SQLite 隐藏 `rowid` / `_rowid_` / `oid` 列名；若表声明了全部三个名称，则无法分配并会返回 Doris 错误。序列使用 SQLite 有符号 64 位范围，不模拟较窄 Doris 整数类型的溢出边界；零值始终表示生成 ID，不支持 `NO_AUTO_VALUE_ON_ZERO`。
 - Stream Load、分区管理、分桶/副本实际分布、索引、Rollup、物化视图。
-- `DELETE`、CTE、派生表子查询、UNION / INTERSECT / EXCEPT、窗口函数、prepared DELETE、游标与多结果集、TLS、压缩、完整系统变量与完整 catalog。
+- `DELETE` 仅支持单表 `DELETE FROM [database.]table [alias] WHERE ...`；拒绝谓词子查询、多表 / USING / JOIN、分区和 `RETURNING` 形式。CTE、派生表子查询、UNION / INTERSECT / EXCEPT、窗口函数、游标与多结果集、TLS、压缩、完整系统变量与完整 catalog 不支持。
 - 事务是单个 SQLite 文件内的本地事务，不模拟 Doris FE/BE 的分布式事务、两阶段提交或副本协调。
 - 不提供 USL `storage-api` 或高级 `memory_block` HTTP API；Unique Key 仅移除了使用该类元数据表时最早的建表/插入阻塞。
 - DECIMAL 聚合比较只支持数值/字符串字面量；`50 + 1` 等运算式及函数包裹的聚合会明确报错。HAVING / ORDER BY 中暂不支持比较 `COALESCE` 等标量函数包裹的聚合别名。

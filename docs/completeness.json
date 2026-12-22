@@ -308,14 +308,14 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、AUTO_INCREMENT 与分析 SQL。",
-      "tests": 163,
+      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、AUTO_INCREMENT 与分析 SQL。",
+      "tests": 169,
       "parity": 1,
       "capabilities": [
         {
           "name": "协议连接与鉴权",
           "status": "partial",
-          "note": "PyMySQL 文本协议和 MySQL COM_STMT SELECT/INSERT/UPDATE 子集已验证；9030 默认端口；本机默认无鉴权，非 loopback 必须配置非空密码的 mysql_native_password"
+          "note": "PyMySQL 文本协议和 MySQL COM_STMT SELECT/INSERT/UPDATE/DELETE 子集已验证；9030 默认端口；本机默认无鉴权，非 loopback 必须配置非空密码的 mysql_native_password"
         },
         {
           "name": "事务与 autocommit",
@@ -335,7 +335,7 @@
         {
           "name": "DML",
           "status": "partial",
-          "note": "支持文本和 prepared 单表 UPDATE、目标别名、绑定参数、表达式与本地事务；DELETE 尚未实现"
+          "note": "支持文本和 prepared 单表 UPDATE/DELETE、目标别名、绑定参数与本地事务；DELETE 返回 SQLite 匹配行数"
         },
         {
           "name": "分析 SQL",
@@ -356,7 +356,7 @@
       "gaps": [
         "服务端预处理语句、TLS、压缩",
         "Stream Load、Aggregate Key、BITMAP/HLL；Unique Key 的 partial updates、sequence columns、delete signs 和完整 Merge-on-Write 行为",
-        "DELETE、prepared DELETE、游标/多结果集、CTE、派生表子查询、UNION/INTERSECT/EXCEPT、窗口函数",
+        "DELETE 多表/分区形式及谓词子查询、游标/多结果集、CTE、派生表子查询、UNION/INTERSECT/EXCEPT、窗口函数",
         "USL storage-api 与高级 memory_block HTTP API",
         "HAVING/ORDER BY 不支持比较被 COALESCE 等函数包裹的 DECIMAL 聚合别名",
         "分布式存储、副本、分区管理、索引与 Rollup",

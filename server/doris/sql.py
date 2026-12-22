@@ -186,6 +186,10 @@ def execute(session: DorisSession, statement: str, *,
         _update_statement_details(session, text)
         session.begin_if_needed()
         return _execute_sqlite(session, text, parameters=parameters)
+    if head == "DELETE":
+        _delete_statement_details(session, text)
+        session.begin_if_needed()
+        return _execute_sqlite(session, text, parameters=parameters)
     if head == "INSERT":
         if any(token.kind == "word" and token.value.upper() == "RETURNING"
                for token in tokens):
@@ -1178,6 +1182,82 @@ def _rewrite_string_literals(statement: str) -> str:
     return "".join(parts)
 
 
+def _delete_statement_details(session: DorisSession, statement: str):
+    tokens = _tokens(statement)
+    if (len(tokens) < 4 or tokens[0].kind != "word"
+            or tokens[0].value.upper() != "DELETE"):
+        raise DorisError("DELETE 语法错误", code=1064, sqlstate="42000")
+    if (tokens[1].kind != "word" or tokens[1].value.upper() != "FROM"):
+        raise DorisError("DorisCompat v1 仅支持 DELETE FROM 单表语法",
+                         code=1235, sqlstate="42000")
+    if any(token.kind == "word" and token.value.upper() == "RETURNING"
+           for token in tokens[2:]):
+        raise DorisError("DorisCompat v1 不支持 DELETE RETURNING",
+                         code=1235, sqlstate="42000")
+    if any(token.kind == "word" and token.value.upper() == "SELECT"
+           for token in tokens[2:]):
+        raise DorisError("DorisCompat v1 不支持 DELETE 子查询",
+                         code=1235, sqlstate="42000")
+    if tokens[2].kind not in {"word", "identifier"}:
+        raise DorisError("DELETE 目标表语法错误", code=1064, sqlstate="42000")
+
+    database = None
+    table_name = tokens[2].value
+    target_end_index = 2
+    if (len(tokens) > 4 and tokens[3].value == "."
+            and tokens[4].kind in {"word", "identifier"}):
+        database = table_name
+        table_name = tokens[4].value
+        target_end_index = 4
+
+    depth = 0
+    where_index = None
+    for index in range(target_end_index + 1, len(tokens)):
+        token = tokens[index]
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "WHERE"):
+            where_index = index
+            break
+    if where_index is None or where_index + 1 == len(tokens):
+        raise DorisError("DELETE 必须包含非空 WHERE 子句",
+                         code=1064, sqlstate="42000")
+
+    target_modifiers = tokens[target_end_index + 1:where_index]
+    if any(token.kind == "word" and token.value.upper() == "PARTITION"
+           for token in target_modifiers):
+        raise DorisError("DorisCompat v1 不支持分区 DELETE",
+                         code=1235, sqlstate="42000")
+    alias = table_name
+    if target_modifiers:
+        if (len(target_modifiers) == 1
+                and target_modifiers[0].kind in {"word", "identifier"}):
+            alias = target_modifiers[0].value
+        elif (len(target_modifiers) == 2
+              and target_modifiers[0].kind == "word"
+              and target_modifiers[0].value.upper() == "AS"
+              and target_modifiers[1].kind in {"word", "identifier"}):
+            alias = target_modifiers[1].value
+        else:
+            raise DorisError("DorisCompat v1 仅支持单表 DELETE 和目标别名",
+                             code=1235, sqlstate="42000")
+
+    selected = _selected_database(session, database)
+    if selected.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库",
+                         code=1044, sqlstate="42000")
+    record = session.table_record(selected, table_name)
+    if record is None:
+        raise DorisError(f"表不存在：{selected}.{table_name}", code=1146,
+                         sqlstate="42S02")
+    return (tokens[2].start, tokens[target_end_index].end,
+            target_modifiers[-1].end if target_modifiers else tokens[target_end_index].end,
+            selected, table_name, alias, record)
+
+
 def _update_statement_details(session: DorisSession, statement: str):
     tokens = _tokens(statement)
     if len(tokens) < 3 or tokens[0].value.upper() != "UPDATE":
@@ -1395,6 +1475,21 @@ def validate_prepared_update(session: DorisSession, statement: str,
     """Compile an UPDATE with EXPLAIN so PREPARE never applies its writes."""
     text = statement.strip().removesuffix(";").rstrip()
     _update_statement_details(session, text)
+    rewritten = _rewrite_sqlite_statement(
+        session, text, bound_parameters=True)
+    try:
+        cursor = session.conn.execute(
+            f"EXPLAIN {rewritten}", (0,) * parameter_count)
+        cursor.close()
+    except sqlite3.Error as exc:
+        raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+
+
+def validate_prepared_delete(session: DorisSession, statement: str,
+                             parameter_count: int) -> None:
+    """Compile a DELETE with EXPLAIN without applying its writes."""
+    text = statement.strip().removesuffix(";").rstrip()
+    _delete_statement_details(session, text)
     rewritten = _rewrite_sqlite_statement(
         session, text, bound_parameters=True)
     try:
@@ -2666,6 +2761,10 @@ def _rewrite_table_references(session: DorisSession, statement: str,
                         "LIMIT", "UNION", "INTERSECT", "EXCEPT", "USING"})
             if not alias_present:
                 physical += " AS " + _quote(table_name)
+            elif (first_keyword(statement) == "DELETE"
+                  and index == 1
+                  and not (alias.kind == "word" and alias.value.upper() == "AS")):
+                replacements.append((alias.start, alias.start, "AS "))
         replacements.append((first.start, end, physical))
     return _apply_replacements(statement, replacements)
 
