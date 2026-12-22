@@ -308,7 +308,7 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本协议的本地 Doris 子集；多逻辑库、Duplicate Key、分析 SQL 和 JSON 文本复合类型。",
+      "summary": "MySQL 文本协议的本地 Doris 子集；多逻辑库、Duplicate Key、带本地原子整行替换的 Unique Key、分析 SQL 和 JSON 文本复合类型。",
       "tests": 86,
       "parity": 1,
       "capabilities": [
@@ -325,7 +325,7 @@
         {
           "name": "表模型与 DDL",
           "status": "partial",
-          "note": "Duplicate Key 不唯一；创建/删除/清空及基础列 ALTER；分区/分桶/副本仅解析、不模拟"
+          "note": "Duplicate Key 保留重复行；Unique Key 对标量 NOT NULL 键执行本地原子整行替换，省略列取默认值或 NULL；创建/删除/清空及基础列 ALTER；分区/分桶/副本仅解析、不模拟"
         },
         {
           "name": "分析 SQL",
@@ -345,8 +345,9 @@
       ],
       "gaps": [
         "服务端预处理语句、TLS、压缩",
-        "Stream Load、Unique/Aggregate Key、BITMAP/HLL",
-        "CTE、派生表子查询、UNION/INTERSECT/EXCEPT、窗口函数、通用事务",
+        "Stream Load、Aggregate Key、BITMAP/HLL；Unique Key 的 partial updates、sequence columns、delete signs 和完整 Merge-on-Write 行为",
+        "UPDATE/DELETE、CTE、派生表子查询、UNION/INTERSECT/EXCEPT、窗口函数、通用事务",
+        "USL storage-api 与高级 memory_block HTTP API",
         "HAVING/ORDER BY 不支持比较被 COALESCE 等函数包裹的 DECIMAL 聚合别名",
         "分布式存储、副本、分区管理、索引与 Rollup",
         "完整 Doris catalog 与兼容发行版语义"

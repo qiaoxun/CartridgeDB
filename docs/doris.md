@@ -76,7 +76,7 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 
 - 多个逻辑数据库共存在一个项目的 `doris.db` 中；不同项目使用不同文件。
 - 支持 `CREATE/DROP DATABASE`、`SHOW DATABASES`、`USE`。未选库时访问未限定表名返回错误。
-- 支持 `DUPLICATE KEY` 表。键列会保留在元数据中，但不作为唯一约束；重复键行都保留。
+- 支持 `DUPLICATE KEY` 和 `UNIQUE KEY` 表。Duplicate Key 的键列仅保留在元数据中，不作为唯一约束，重复键行都保留。Unique Key 仅接受标量且声明为 `NOT NULL` 的键列；普通 `INSERT` 对相同键执行本地 SQLite 原子整行替换。后续插入省略的非键列会取 SQLite 默认值或 `NULL`，不会保留旧行的值。
 - 支持 `CREATE/DROP/TRUNCATE TABLE`、添加/删除/重命名列。
 - 支持常见 `ENGINE=OLAP`、`DISTRIBUTED BY ... BUCKETS ...`、`PARTITION BY RANGE ...` 和 `PROPERTIES(...)` 建表选项的语法解析；这些物理设置不会在 SQLite 中生效。
 
@@ -93,9 +93,10 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 
 ## 4. 明确不支持
 
-- Unique Key、Aggregate Key、BITMAP、HLL。
+- Aggregate Key、BITMAP、HLL；Unique Key 不支持 partial updates、sequence columns、delete signs 或完整 Merge-on-Write 行为。
 - Stream Load、分区管理、分桶/副本实际分布、索引、Rollup、物化视图。
-- CTE、派生表子查询、UNION / INTERSECT / EXCEPT、窗口函数、通用事务、服务端预处理语句、TLS、压缩、完整系统变量与完整 catalog。
+- `UPDATE`、`DELETE`、CTE、派生表子查询、UNION / INTERSECT / EXCEPT、窗口函数、通用事务、服务端预处理语句、TLS、压缩、完整系统变量与完整 catalog。
+- 不提供 USL `storage-api` 或高级 `memory_block` HTTP API；Unique Key 仅移除了使用该类元数据表时最早的建表/插入阻塞。
 - DECIMAL 聚合比较只支持数值/字符串字面量；`50 + 1` 等运算式及函数包裹的聚合会明确报错。HAVING / ORDER BY 中暂不支持比较 `COALESCE` 等标量函数包裹的聚合别名。
 - `LIKE` 模式仅支持字符串字面量；动态模式及反斜杠转义 `%` / `_` 的写法会明确报错。
 - Doris FE/BE 集群能力、分布式查询、高可用、生产级吞吐。

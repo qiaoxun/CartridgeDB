@@ -113,6 +113,33 @@ class DorisDdlTest(unittest.TestCase):
         assert record is not None
         self.assertEqual(record["key_columns"], ["TenantID", "Name"])
 
+    def test_usl_metadata_unique_key_contract(self) -> None:
+        self.session.execute(
+            "CREATE TABLE _meta_object_type (object_type_id VARCHAR(128) NOT NULL, "
+            "table_name VARCHAR(128) NOT NULL, description TEXT) "
+            "UNIQUE KEY(object_type_id)")
+        self.session.execute(
+            "INSERT INTO _meta_object_type VALUES "
+            "('plant', 'plant_v1', 'old metadata')")
+        self.session.execute(
+            "INSERT INTO _meta_object_type VALUES "
+            "('plant', 'plant_v2', 'replacement metadata')")
+
+        self.assertEqual(
+            self.session.execute(
+                "SELECT object_type_id, table_name, description "
+                "FROM _meta_object_type").rows,
+            [("plant", "plant_v2", "replacement metadata")])
+
+        self.session.execute(
+            "CREATE TABLE plant (id INT, name VARCHAR(128)) DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO plant VALUES (1, 'alpha'), (1, 'beta')")
+
+        self.assertEqual(
+            self.session.execute("SELECT id, name FROM plant ORDER BY name").rows,
+            [(1, "alpha"), (1, "beta")])
+
     def test_unique_key_rejects_nullable_and_complex_key_columns(self) -> None:
         for statement in (
             "CREATE TABLE nullable_key (id INT, value VARCHAR(20)) UNIQUE KEY(id)",
