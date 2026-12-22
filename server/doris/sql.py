@@ -163,9 +163,28 @@ def execute(session: DorisSession, statement: str, *,
                for token in tokens):
             raise DorisError("DorisCompat v1 不支持 INSERT RETURNING",
                              code=1235, sqlstate="42000")
+        _reject_sqlite_insert_conflict_syntax(tokens)
         return _execute_sqlite(session, text)
     raise DorisError(f"DorisCompat v1 暂不支持语句：{head}", code=1235,
                      sqlstate="42000")
+
+
+def _reject_sqlite_insert_conflict_syntax(tokens: list[_Token]) -> None:
+    if (len(tokens) >= 3
+            and tokens[1].kind == "word" and tokens[1].value.upper() == "OR"
+            and tokens[2].kind == "word"
+            and tokens[2].value.upper() in {
+                "ROLLBACK", "ABORT", "FAIL", "IGNORE", "REPLACE"}):
+        raise DorisError("DorisCompat v1 不支持 SQLite 冲突处理或 UPSERT 语法",
+                         code=1235, sqlstate="42000")
+    if any(
+            token.kind == "word" and token.value.upper() == "ON"
+            and index + 1 < len(tokens)
+            and tokens[index + 1].kind == "word"
+            and tokens[index + 1].value.upper() == "CONFLICT"
+            for index, token in enumerate(tokens)):
+        raise DorisError("DorisCompat v1 不支持 SQLite 冲突处理或 UPSERT 语法",
+                         code=1235, sqlstate="42000")
 
 
 def _create_database(session: DorisSession, statement: str) -> Result:
@@ -1023,6 +1042,8 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
     rewritten = _rewrite_decimal_aggregate_aliases(session, rewritten)
     rewritten = _rewrite_decimal_comparison_literals(rewritten)
     rewritten = _rewrite_complex_access(session, rewritten)
+    if first_keyword(statement) == "INSERT":
+        rewritten = _rewrite_unique_key_insert(session, rewritten)
     rewritten = _rewrite_table_references(
         session, rewritten, {"FROM", "JOIN", "INTO"})
     try:
@@ -1939,6 +1960,27 @@ def _json_key_path(key: str) -> str:
         raise DorisError("Map/Struct 字段名暂不支持引号和反斜杠", code=1235,
                          sqlstate="42000")
     return f"$['{key}']"
+
+
+def _rewrite_unique_key_insert(session: DorisSession, statement: str) -> str:
+    tokens = _tokens(statement)
+    if (len(tokens) < 2 or tokens[0].kind != "word"
+            or tokens[0].value.upper() != "INSERT"
+            or tokens[1].kind != "word" or tokens[1].value.upper() != "INTO"):
+        return statement
+    database, table_name, _ = _read_qualified_identifier(statement, tokens[1].end)
+    database = _selected_database(session, database)
+    if database.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    record = session.table_record(database, table_name)
+    if record is None:
+        raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                         sqlstate="42S02")
+    if record["key_model"] != "UNIQUE":
+        return statement
+    return _apply_replacements(
+        statement, [(tokens[0].start, tokens[0].end, "INSERT OR REPLACE")])
 
 
 def _rewrite_table_references(session: DorisSession, statement: str,

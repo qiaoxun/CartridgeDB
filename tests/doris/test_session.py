@@ -53,6 +53,72 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(inserted.affected_rows, 2)
         self.assertEqual(result.rows, [(7, "alpha"), (7, "gamma")])
 
+    def test_unique_key_insert_replaces_entire_row(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE items (id INT NOT NULL, label VARCHAR(20), rank INT DEFAULT 7) "
+            "UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO items VALUES (1, 'first', 3)")
+        self.session.execute("INSERT INTO items (id, label) VALUES (1, 'second')")
+
+        self.assertEqual(
+            self.session.execute("SELECT id, label, rank FROM items").rows,
+            [(1, "second", 7)])
+
+    def test_sqlite_conflict_insert_forms_do_not_mutate_unique_key_rows(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE items (id INT NOT NULL, label VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO items VALUES (1, 'original')")
+
+        for statement in (
+                "INSERT OR IGNORE INTO items VALUES (1, 'ignored')",
+                "INSERT OR REPLACE INTO items VALUES (1, 'replaced')",
+                (
+                    "INSERT INTO items VALUES (1, 'updated') "
+                    "ON CONFLICT(id) DO UPDATE SET label = excluded.label"
+                ),
+                ):
+            with self.subTest(statement=statement):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(statement)
+                self.assertEqual(raised.exception.code, 1235)
+                self.assertEqual(
+                    self.session.execute("SELECT id, label FROM items").rows,
+                    [(1, "original")])
+
+    def test_unique_key_composite_and_multirow_insert_last_row_wins(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE items (tenant INT NOT NULL, name VARCHAR(20) NOT NULL, value INT) "
+            "UNIQUE KEY(tenant, name)")
+        self.session.execute(
+            "INSERT INTO items VALUES (1, 'a', 1), (1, 'a', 2), (2, 'a', 3)")
+
+        self.assertEqual(
+            self.session.execute("SELECT tenant, name, value FROM items ORDER BY tenant").rows,
+            [(1, "a", 2), (2, "a", 3)])
+
+    def test_insert_into_select_replaces_unique_key_destination_row(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE source (id INT, label VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute(
+            "CREATE TABLE destination (id INT NOT NULL, label VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO destination VALUES (1, 'old')")
+        self.session.execute("INSERT INTO source VALUES (1, 'new'), (2, 'other')")
+
+        self.session.execute(
+            "INSERT INTO destination SELECT id, label FROM source")
+
+        self.assertEqual(
+            self.session.execute("SELECT id, label FROM destination ORDER BY id").rows,
+            [(1, "new"), (2, "other")])
+
     def test_same_table_name_is_isolated_across_logical_databases(self) -> None:
         for database, value in (("current", "one"), ("archive", "two")):
             self.session.execute(f"CREATE DATABASE {database}")
