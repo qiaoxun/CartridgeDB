@@ -16,7 +16,12 @@ from ..mysql import auth, wire
 from ..version import __version__
 from .catalog import Catalog
 from .prepared import PreparedStatement, count_parameters
-from .session import DorisError, DorisSession, Result
+from .session import (
+    DorisError,
+    DorisSession,
+    Result,
+    _parse_timezone_offset,
+)
 from .sql import (
     describe_select,
     first_keyword,
@@ -62,6 +67,8 @@ class DorisMiddleware(Middleware):
         self.port = int(config.get("port", self.default_port))
         self.bind = str(config.get("bind") or "127.0.0.1")
         self.auth = _parse_auth(config.get("auth"))
+        self.timezone_offset = str(config.get("timezone_offset", "+08:00"))
+        _parse_timezone_offset(self.timezone_offset)
         if ((self.auth is None or not self.auth[1])
                 and not _is_loopback_bind(self.bind)):
             raise ValueError("doris 非本机监听时必须配置非空密码 auth")
@@ -212,7 +219,7 @@ class DorisHandler(Handler):
         conn = sqlite3.connect(self.mw.path, isolation_level=None,
                                timeout=30.0, check_same_thread=False)
         conn.execute("PRAGMA busy_timeout=5000")
-        return DorisSession(conn)
+        return DorisSession(conn, timezone_offset=self.mw.timezone_offset)
 
     def _authenticate(self, user: str, token: bytes) -> bool:
         expected = self.mw.auth

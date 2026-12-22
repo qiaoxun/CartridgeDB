@@ -132,12 +132,14 @@ Scope: key/AUTO_INCREMENT/named UNIQUE columns cannot be modified. Narrowing, cr
 
 ### 3.1 Date/time functions
 
-- [ ] Implement statement-stable `NOW()`.
-- [ ] Implement `FROM_UNIXTIME()`.
-- [ ] Implement `TIMESTAMPDIFF()` and `TIMESTAMPADD()` for USL-used units.
-- [ ] Implement `DATE_TRUNC()` with Doris argument order and timezone behavior.
-- [ ] Accept `CURRENT_TIMESTAMP()` as well as keyword form.
-- [ ] Match USL `DORIS_TIMEZONE_OFFSET` expectations for naive DATETIME values.
+- [x] Implement statement-stable `NOW()`.
+- [x] Implement `FROM_UNIXTIME()` seconds plus the documented MySQL format subset.
+- [x] Implement `TIMESTAMPDIFF()` and `TIMESTAMPADD()` for USL-used SECOND/MINUTE/HOUR/DAY/WEEK/MONTH/QUARTER units.
+- [x] Implement Doris-order `DATE_TRUNC(datetime, unit)` with the configured fixed timezone offset.
+- [x] Accept `CURRENT_TIMESTAMP()` as well as keyword form.
+- [x] Match USL `DORIS_TIMEZONE_OFFSET` expectations through explicit `services.doris.timezone_offset` configuration (default `+08:00`), without environment reads.
+
+The behavior and regression tests are implemented, linted, reviewed, and committed. Naive DATETIME values are wall-clock strings in the configured fixed offset; no DST or host timezone is consulted. `NOW()` has whole-second precision; `FROM_UNIXTIME`/`TIMESTAMPADD` preserve nonzero microseconds. `TIMESTAMPDIFF` uses exact integer arithmetic and truncates toward zero. `FROM_UNIXTIME` supports `%Y %y %m %c %d %e %H %k %h %I %l %i %s %S %f %p %T %r %%`; unsupported directives/units and invalid or out-of-range inputs return `NULL`.
 
 ### 3.2 String and numeric functions
 

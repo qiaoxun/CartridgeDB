@@ -1630,10 +1630,59 @@ def _rewrite_update_statement(session: DorisSession, statement: str) -> str:
     return _apply_replacements(statement, replacements)
 
 
+def _rewrite_datetime_units(statement: str) -> str:
+    tokens = _tokens(statement)
+    replacements = []
+    unit_arguments = {"TIMESTAMPDIFF": 0, "TIMESTAMPADD": 0, "DATE_TRUNC": 1}
+    for index, token in enumerate(tokens[:-1]):
+        if (token.kind != "word" or token.value.upper() not in unit_arguments
+                or tokens[index + 1].value != "("):
+            continue
+        depth = 0
+        closing = None
+        for candidate in range(index + 1, len(tokens)):
+            if tokens[candidate].value == "(":
+                depth += 1
+            elif tokens[candidate].value == ")":
+                depth -= 1
+                if depth == 0:
+                    closing = candidate
+                    break
+        if closing is None:
+            continue
+        opening = tokens[index + 1]
+        spans = _split_top_level_spans(statement[opening.end:tokens[closing].start])
+        argument = unit_arguments[token.value.upper()]
+        if argument >= len(spans):
+            continue
+        start, end = spans[argument]
+        raw = statement[opening.end + start:opening.end + end]
+        unit_tokens = _tokens(raw)
+        if (len(unit_tokens) == 1 and unit_tokens[0].kind == "word"
+                and raw.strip() == unit_tokens[0].value):
+            leading = len(raw) - len(raw.lstrip())
+            trailing_end = len(raw.rstrip())
+            replacements.append((opening.end + start + leading,
+                                 opening.end + start + trailing_end,
+                                 _sql_string(unit_tokens[0].value)))
+    return _apply_replacements(statement, replacements)
+
+
 def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
                               bound_parameters: bool = False) -> str:
     _validate_like_patterns(statement, bound_parameters=bound_parameters)
     rewritten = _rewrite_string_literals(statement)
+    tokens = _tokens(rewritten)
+    replacements = []
+    for index, token in enumerate(tokens):
+        if token.kind != "word" or token.value.upper() != "CURRENT_TIMESTAMP":
+            continue
+        if index + 1 < len(tokens) and tokens[index + 1].value == "(":
+            replacements.append((token.start, token.end, "DORIS_CURRENT_TIMESTAMP"))
+        else:
+            replacements.append((token.start, token.end, "DORIS_CURRENT_TIMESTAMP()"))
+    rewritten = _rewrite_datetime_units(
+        _apply_replacements(rewritten, replacements))
     if first_keyword(statement) == "UPDATE":
         rewritten = _rewrite_update_statement(session, rewritten)
     if first_keyword(statement) == "SELECT":
@@ -2751,6 +2800,26 @@ def _infer_expression_type(expression: str, tables, aliases) -> str | None:
         return "DOUBLE"
     if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", expression):
         return "DOUBLE"
+    if head in {"NOW", "CURRENT_TIMESTAMP", "DORIS_CURRENT_TIMESTAMP",
+                "DATE_TRUNC", "TIMESTAMPADD"}:
+        return "DATETIME"
+    if head == "FROM_UNIXTIME":
+        opening = next((index for index, token in enumerate(tokens)
+                        if token.value == "("), None)
+        if opening is not None:
+            depth = 0
+            for token in tokens[opening + 1:]:
+                if token.value == "(":
+                    depth += 1
+                elif token.value == ")":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif token.value == "," and depth == 0:
+                    return "VARCHAR"
+        return "DATETIME"
+    if head == "TIMESTAMPDIFF":
+        return "BIGINT"
     if head in {"DATABASE", "VERSION", "JSON_EXTRACT", "GET_JSON_STRING"}:
         return "VARCHAR"
     if head == "GET_JSON_INT":

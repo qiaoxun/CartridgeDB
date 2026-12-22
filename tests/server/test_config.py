@@ -9,8 +9,13 @@ from unittest import mock
 
 from server import config
 from server.config import (
-    ConfigError, DEFAULT_PORTS, default_config, load, loads_jsonc,
-    middleware_config, save,
+    DEFAULT_PORTS,
+    ConfigError,
+    default_config,
+    load,
+    loads_jsonc,
+    middleware_config,
+    save,
 )
 
 SAMPLE = """\
@@ -283,14 +288,17 @@ class DorisConfigTest(_TempDirCase):
         self.assertIsNotNone(service)
         self.assertFalse(service.enabled)
         self.assertEqual(service.port, 9030)
-        self.assertIsNone(middleware_config(cfg, cfg.project(), "doris")["auth"])
+        options = middleware_config(cfg, cfg.project(), "doris")
+        self.assertIsNone(options["auth"])
+        self.assertEqual(options["timezone_offset"], "+08:00")
 
     def test_auth_and_port_are_loaded_for_doris(self):
         path = self.write("""{
           "projects": [{
             "id": "analytics", "name": "分析", "data": "data/analytics",
             "services": {
-              "doris": {"enabled": true, "port": 9031, "auth": "root:secret"}
+              "doris": {"enabled": true, "port": 9031, "auth": "root:secret",
+                        "timezone_offset": "-05:30"}
             }
           }]
         }""")
@@ -300,6 +308,7 @@ class DorisConfigTest(_TempDirCase):
         self.assertEqual(service.port, 9031)
         options = middleware_config(cfg, cfg.project("analytics"), "doris")
         self.assertEqual(options["auth"], "root:secret")
+        self.assertEqual(options["timezone_offset"], "-05:30")
         self.assertEqual(options["data_dir"], cfg.project("analytics").data)
 
     def test_doris_is_registered_for_lazy_loading(self):

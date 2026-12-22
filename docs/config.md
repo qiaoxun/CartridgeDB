@@ -93,7 +93,7 @@ JSONC 支持 `//`、`/* */` 注释与尾逗号。**设置页保存时会规范�
 | `pgwire` | `auth`、`database` | Trust、`postgres` |
 | `mysql57` | `auth`、`version`、`database`、`auth_plugin` | 不认证、`5.7`、`sqliteany`、按版本 |
 | `mysql80` | `auth`、`version`、`database`、`auth_plugin` | 不认证、`8.0`、`sqliteany`、按版本 |
-| `doris` | `auth`（`user:pass`） | 本机不认证；非 loopback 监听必须配置非空密码 |
+| `doris` | `auth`（`user:pass`）、`timezone_offset`（默认 `+08:00`，固定 `±HH:MM`） | 本机不认证；非 loopback 监听必须配置非空密码；时间偏移不读取环境变量 |
 | `vector` | — | — |
 | `s3` | `access_key`、`secret_key`、`region`、`anonymous` | `sqliteany` / `sqliteany-secret` / `us-east-1` / `false` |
 | `kafka` | `auto_create_topics`、`default_partitions`、`retention_ms` | `true` / `1` / `604800000` |

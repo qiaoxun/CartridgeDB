@@ -64,9 +64,12 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 "doris": {
   "enabled": true,
   "port": 9030,
-  "auth": "root:change-me"
+  "auth": "root:change-me",
+  "timezone_offset": "+08:00"
 }
 ```
+
+`timezone_offset` 是 `±HH:MM` 格式的固定 UTC 偏移，范围不超过 `±14:00`，默认 `+08:00`。DorisCompat 不读取 `DORIS_TIMEZONE_OFFSET` 环境变量或主机时区。无时区的输入按此偏移对应的墙上时间解释，生成的 DATETIME 结果仍是不带时区后缀的字符串。
 
 服务仅支持 `mysql_native_password` 风格的单用户鉴权，不提供用户/角色/GRANT、TLS 或压缩。控制台没有登录鉴权，也应保持本机监听。不要把协议端口或控制台暴露到不可信网络。数据库、表和列标识符上限为 256 UTF-8 字节。
 
@@ -91,6 +94,8 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 - `SELECT` 支持 `WHERE`、常见 JOIN、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`，以及 `database.table.column` 限定列名。
 - 字符串字面量按常见 MySQL 反斜杠转义解码；
 - 常用聚合：`COUNT`、`COUNT(DISTINCT ...)`、`SUM`、`AVG`、`MIN`、`MAX`。
+- 日期时间：`NOW()`、`CURRENT_TIMESTAMP` / `CURRENT_TIMESTAMP()`、`FROM_UNIXTIME(seconds[, format])`、`TIMESTAMPDIFF(unit, start, end)`、`TIMESTAMPADD(unit, amount, datetime)`、Doris 参数顺序 `DATE_TRUNC(datetime, unit)`。单位仅支持 SECOND、MINUTE、HOUR、DAY、WEEK、MONTH、QUARTER；月份加法在目标月末截断，周从周一开始。`FROM_UNIXTIME` 的 format 使用 MySQL 子集 `%Y %y %m %c %d %e %H %k %h %I %l %i %s %S %f %p %T %r %%`，不支持的格式指令返回 `NULL`。无效/超出 Python datetime 范围的输入和 NULL 参数返回 `NULL`。
+- `NOW()` 与 current timestamp 在每条 SQL 执行开始时取一次时间，同一语句所有调用相同，精度为整秒；Unix 时间和 `TIMESTAMPADD` 按配置偏移产生 Doris 风格无时区后缀的墙上时间字符串，保留非零微秒。`DATE_TRUNC(..., SECOND)` 会去掉小数秒。`TIMESTAMPDIFF` 对 SECOND 到 WEEK 按完整经过单位向零截断，MONTH/QUARTER 按完整日历月计算。
 - 支持常见整数、浮点、DECIMAL（最大精度 38）、布尔、字符、日期/时间类型；不支持的类型会明确报错。
 - ARRAY、MAP、STRUCT 和 JSON 以 JSON 文本保存。基础操作包括数组下标（ARRAY 从 1 开始，JSON 路径下标从 0 开始）、`ARRAY_CONTAINS`、`ARRAY_LENGTH`、`SIZE`、Map 下标、一级 Struct 字段访问、`JSON_EXTRACT`、`GET_JSON_INT`、`GET_JSON_STRING`。
 - 支持 `SHOW TABLES`、`SHOW COLUMNS`、`DESC`、`SHOW CREATE TABLE`，以及基础的 `information_schema.tables` 和 `information_schema.columns` 查询。

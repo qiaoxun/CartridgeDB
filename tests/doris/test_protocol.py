@@ -641,6 +641,39 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_datetime_functions_over_text_and_prepared_protocols(self) -> None:
+        with DorisServer(timezone_offset="-05:30") as server:
+            client = server.connect()
+            try:
+                text = client.query(
+                    "SELECT FROM_UNIXTIME(0), "
+                    "DATE_TRUNC('2024-05-19 12:34:56', WEEK), "
+                    "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP()")
+                self.assertEqual(text.rows[0][:2], [
+                    "1969-12-31 18:30:00", "2024-05-13 00:00:00"])
+                self.assertEqual(text.rows[0][2], text.rows[0][3])
+
+                statement_id, count = client.prepare(
+                    "SELECT FROM_UNIXTIME(?), "
+                    "TIMESTAMPDIFF(SECOND, ?, ?), NOW(), CURRENT_TIMESTAMP()")
+                self.assertEqual(count, 3)
+                self.assertEqual([kind for _name, kind in client.prepared_result_metadata], [
+                    wire.MYSQL_TYPE_DATETIME, wire.MYSQL_TYPE_LONGLONG,
+                    wire.MYSQL_TYPE_DATETIME, wire.MYSQL_TYPE_DATETIME,
+                ])
+                prepared = client.execute(statement_id, [
+                    0, "1970-01-01 00:00:00", "1970-01-01 00:00:02"])
+                self.assertEqual(prepared.rows[0][:2], ["1969-12-31 18:30:00", 2])
+                self.assertEqual(prepared.rows[0][2], prepared.rows[0][3])
+                format_id, format_count = client.prepare(
+                    "SELECT FROM_UNIXTIME(?, ?)")
+                self.assertEqual(format_count, 2)
+                formatted = client.execute(
+                    format_id, [0, "%Y-%m-%d %H:%i:%s"])
+                self.assertEqual(formatted.rows, [["1969-12-31 18:30:00"]])
+            finally:
+                client.close()
+
     def test_prepared_select_metadata_parameter_count_and_bound_execution(self) -> None:
         with DorisServer() as server:
             client = server.connect()

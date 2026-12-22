@@ -1,7 +1,10 @@
 """Per-client Doris session state and execution entry point."""
 from __future__ import annotations
 
+import calendar
+import datetime as dt
 import json
+import math
 import re
 import sqlite3
 import time
@@ -14,6 +17,205 @@ INFORMATION_SCHEMA = "information_schema"
 MAX_SQLITE_VALUE_BYTES = 8 * 1024 * 1024
 MAX_INFORMATION_SCHEMA_ROWS = 100_000
 MAX_INFORMATION_SCHEMA_BYTES = 64 * 1024 * 1024
+
+
+DEFAULT_TIMEZONE_OFFSET = "+08:00"
+
+
+def _parse_timezone_offset(value: str) -> dt.timezone:
+    if not isinstance(value, str) or not re.fullmatch(r"[+-](?:0\d|1[0-4]):[0-5]\d", value):
+        raise ValueError("Doris timezone_offset must be a fixed +HH:MM/-HH:MM offset")
+    hours, minutes = int(value[1:3]), int(value[4:6])
+    if hours == 14 and minutes:
+        raise ValueError("Doris timezone_offset cannot exceed 14:00")
+    delta = dt.timedelta(hours=hours, minutes=minutes)
+    return dt.timezone(-delta if value[0] == "-" else delta)
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _format_datetime(value: dt.datetime) -> str:
+    result = value.strftime("%Y-%m-%d %H:%M:%S")
+    return f"{result}.{value.microsecond:06d}" if value.microsecond else result
+
+
+def _parse_datetime(value, timezone: dt.timezone) -> dt.datetime | None:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, dt.datetime):
+            parsed = value
+        elif isinstance(value, dt.date):
+            parsed = dt.datetime.combine(value, dt.time())
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            if not math.isfinite(value):
+                return None
+            parsed = dt.datetime.fromtimestamp(value, timezone)
+        elif isinstance(value, (str, bytes)):
+            text = value.decode("utf-8") if isinstance(value, bytes) else value
+            parsed = dt.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+        else:
+            return None
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+    try:
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone).replace(tzinfo=None)
+    except (OverflowError, ValueError):
+        return None
+    return parsed
+
+
+def _unix_datetime(value, timezone: dt.timezone) -> dt.datetime | None:
+    try:
+        seconds = float(value)
+        if not math.isfinite(seconds):
+            return None
+        return dt.datetime.fromtimestamp(seconds, timezone)
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def _mysql_date_format(value: dt.datetime, pattern: str) -> str | None:
+    directives = {
+        "Y": lambda: f"{value.year:04d}", "y": lambda: f"{value.year % 100:02d}",
+        "m": lambda: f"{value.month:02d}", "c": lambda: str(value.month),
+        "d": lambda: f"{value.day:02d}", "e": lambda: str(value.day),
+        "H": lambda: f"{value.hour:02d}", "k": lambda: str(value.hour),
+        "h": lambda: f"{(value.hour - 1) % 12 + 1:02d}",
+        "I": lambda: f"{(value.hour - 1) % 12 + 1:02d}",
+        "l": lambda: str((value.hour - 1) % 12 + 1),
+        "i": lambda: f"{value.minute:02d}", "s": lambda: f"{value.second:02d}",
+        "S": lambda: f"{value.second:02d}", "f": lambda: f"{value.microsecond:06d}",
+        "p": lambda: "AM" if value.hour < 12 else "PM",
+        "T": lambda: f"{value.hour:02d}:{value.minute:02d}:{value.second:02d}",
+        "r": lambda: f"{(value.hour - 1) % 12 + 1:02d}:{value.minute:02d}:"
+                    f"{value.second:02d} {'AM' if value.hour < 12 else 'PM'}",
+        "%": lambda: "%",
+    }
+    output = []
+    index = 0
+    while index < len(pattern):
+        if pattern[index] != "%":
+            output.append(pattern[index])
+            index += 1
+            continue
+        index += 1
+        if index == len(pattern) or pattern[index] not in directives:
+            return None
+        output.append(directives[pattern[index]]())
+        index += 1
+    return "".join(output)
+
+
+def _from_unixtime(value, pattern, timezone: dt.timezone):
+    if value is None:
+        return None
+    moment = _unix_datetime(value, timezone)
+    if moment is None:
+        return None
+    if pattern is None:
+        return _format_datetime(moment)
+    if isinstance(pattern, bytes):
+        try:
+            pattern = pattern.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return _mysql_date_format(moment, pattern) if isinstance(pattern, str) else None
+
+
+def _timestamp_unit(unit) -> str | None:
+    if not isinstance(unit, str):
+        return None
+    normalized = unit.strip().upper().removesuffix("S")
+    return normalized if normalized in {
+        "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND"} else None
+
+
+def _month_shift(value: dt.datetime, amount: int) -> dt.datetime | None:
+    month_index = value.year * 12 + value.month - 1 + amount
+    year, month_zero = divmod(month_index, 12)
+    if not 1 <= year <= 9999:
+        return None
+    month = month_zero + 1
+    return value.replace(year=year, month=month,
+                         day=min(value.day, calendar.monthrange(year, month)[1]))
+
+
+def _timestamp_add(unit, amount, value, timezone: dt.timezone):
+    normalized = _timestamp_unit(unit)
+    moment = _parse_datetime(value, timezone)
+    if normalized is None or moment is None or amount is None:
+        return None
+    try:
+        number = int(amount)
+        if isinstance(amount, float) and not amount.is_integer():
+            return None
+        if normalized == "QUARTER":
+            result = _month_shift(moment, number * 3)
+        elif normalized == "MONTH":
+            result = _month_shift(moment, number)
+        else:
+            delta = {
+                "WEEK": dt.timedelta(weeks=number), "DAY": dt.timedelta(days=number),
+                "HOUR": dt.timedelta(hours=number), "MINUTE": dt.timedelta(minutes=number),
+                "SECOND": dt.timedelta(seconds=number),
+            }[normalized]
+            result = moment + delta
+        return _format_datetime(result) if result is not None else None
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
+def _timestamp_diff(unit, start, end, timezone: dt.timezone):
+    normalized = _timestamp_unit(unit)
+    first, last = _parse_datetime(start, timezone), _parse_datetime(end, timezone)
+    if normalized is None or first is None or last is None:
+        return None
+    delta = last - first
+    if normalized in {"MONTH", "QUARTER"}:
+        months = (last.year - first.year) * 12 + last.month - first.month
+        endpoints = (last.day, last.time()), (first.day, first.time())
+        if delta >= dt.timedelta(0) and endpoints[0] < endpoints[1]:
+            months -= 1
+        elif delta < dt.timedelta(0) and endpoints[0] > endpoints[1]:
+            months += 1
+        divisor = 3 if normalized == "QUARTER" else 1
+        return months // divisor if months >= 0 else -((-months) // divisor)
+    microseconds = ((delta.days * 86_400 + delta.seconds) * 1_000_000
+                    + delta.microseconds)
+    unit_microseconds = {
+        "WEEK": 604_800_000_000, "DAY": 86_400_000_000,
+        "HOUR": 3_600_000_000, "MINUTE": 60_000_000, "SECOND": 1_000_000,
+    }[normalized]
+    return (microseconds // unit_microseconds if microseconds >= 0
+            else -((-microseconds) // unit_microseconds))
+
+
+def _date_trunc(value, unit, timezone: dt.timezone):
+    normalized = _timestamp_unit(unit)
+    moment = _parse_datetime(value, timezone)
+    if normalized is None or moment is None:
+        return None
+    if normalized == "QUARTER":
+        moment = moment.replace(month=((moment.month - 1) // 3) * 3 + 1,
+                                day=1, hour=0, minute=0, second=0, microsecond=0)
+    elif normalized == "MONTH":
+        moment = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    elif normalized == "WEEK":
+        moment = moment - dt.timedelta(days=moment.weekday())
+        moment = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif normalized == "DAY":
+        moment = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif normalized == "HOUR":
+        moment = moment.replace(minute=0, second=0, microsecond=0)
+    elif normalized == "MINUTE":
+        moment = moment.replace(second=0, microsecond=0)
+    else:
+        moment = moment.replace(microsecond=0)
+    return _format_datetime(moment)
 
 
 def _system_column(name: str, type_name: str) -> ColumnMetadata:
@@ -58,8 +260,12 @@ _SYSTEM_TABLES: dict[str, TableMetadata] = {
 class DorisSession:
     """One MySQL-protocol connection backed by a SQLite connection."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, *,
+                 timezone_offset: str = DEFAULT_TIMEZONE_OFFSET) -> None:
         self.conn = conn
+        self.timezone_offset = timezone_offset
+        self._timezone = _parse_timezone_offset(timezone_offset)
+        self._statement_now: dt.datetime | None = None
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES)
         self.catalog = Catalog(conn)
         self.database: str | None = None
@@ -68,6 +274,26 @@ class DorisSession:
         conn.create_function("DATABASE", 0, lambda: self.database)
         conn.create_function("LAST_INSERT_ID", 0, lambda: self.last_insert_id)
         conn.create_function("VERSION", 0, lambda: "DorisCompat v1 (SQLiteAnything)")
+        conn.create_function("NOW", 0, self._current_timestamp)
+        conn.create_function("CURRENT_TIMESTAMP", 0, self._current_timestamp)
+        conn.create_function("DORIS_CURRENT_TIMESTAMP", 0, self._current_timestamp)
+        conn.create_function(
+            "FROM_UNIXTIME", -1,
+            lambda *args: _from_unixtime(
+                args[0] if args else None,
+                args[1] if len(args) > 1 else None, self._timezone)
+            if len(args) <= 2 else None)
+        conn.create_function(
+            "TIMESTAMPDIFF", 3,
+            lambda unit, start, end: _timestamp_diff(
+                unit, start, end, self._timezone))
+        conn.create_function(
+            "TIMESTAMPADD", 3,
+            lambda unit, amount, value: _timestamp_add(
+                unit, amount, value, self._timezone))
+        conn.create_function(
+            "DATE_TRUNC", 2,
+            lambda value, unit: _date_trunc(value, unit, self._timezone))
         conn.create_function("ARRAY_CONTAINS", 2, _array_contains)
         conn.create_function("ARRAY_LENGTH", 1, _array_length)
         conn.create_function("SIZE", 1, _size)
@@ -195,6 +421,10 @@ class DorisSession:
                 "INSERT INTO temp._doris_info_columns "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", column_rows)
 
+    def _current_timestamp(self) -> str:
+        moment = self._statement_now or _utc_now().astimezone(self._timezone)
+        return _format_datetime(moment.replace(microsecond=0))
+
     @property
     def in_transaction(self) -> bool:
         return self.conn.in_transaction
@@ -240,6 +470,7 @@ class DorisSession:
     def execute(self, statement: str, *, max_rows: int | None = None,
                 max_bytes: int | None = None, timeout: float | None = 30.0,
                 parameters: tuple | list | None = None) -> Result:
+        self._statement_now = _utc_now().astimezone(self._timezone)
         if timeout is not None:
             deadline = time.monotonic() + max(0.0, timeout)
             self.conn.set_progress_handler(
@@ -249,6 +480,7 @@ class DorisSession:
                              parameters=parameters)
             return _bound_result(result, max_rows, max_bytes)
         finally:
+            self._statement_now = None
             if timeout is not None:
                 self.conn.set_progress_handler(None, 0)
 
