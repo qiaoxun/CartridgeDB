@@ -511,6 +511,7 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
             add = re.match(r"(?is)^ADD\s+(?:COLUMN\s+)?", action)
             drop = re.match(r"(?is)^DROP\s+COLUMN\s+", action)
             rename = re.match(r"(?is)^RENAME\s+COLUMN\s+", action)
+            modify = re.match(r"(?is)^MODIFY\s+(?:COLUMN\s+)?", action)
             table_rename = re.match(r"(?is)^RENAME\s+(?:TO\s+)?", action)
             if add:
                 new_columns, definitions = _parse_columns(action[add.end():])
@@ -556,6 +557,33 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                     f"DROP COLUMN {_quote(canonical_name)}")
                 columns = [item for item in columns
                            if item["name"].casefold() != canonical_name.casefold()]
+            elif modify:
+                modified = _modify_column_definition(action[modify.end():], columns)
+                target = _find_column(columns, modified["name"])
+                assert target is not None
+                if target.get("auto_increment") or any(
+                        name.casefold() == target["name"].casefold()
+                        for name in key_columns):
+                    raise DorisError("不能修改 KEY 或 AUTO_INCREMENT 列", code=1235,
+                                     sqlstate="42000")
+                if any(any(str(name).casefold() == target["name"].casefold()
+                           for name in constraint["columns"])
+                       for constraint in session.catalog.constraints(database, table_name)):
+                    raise DorisError("不能修改 UNIQUE 约束列", code=1235,
+                                     sqlstate="42000")
+                if not _compatible_modify_type(target["type"], modified["type"]):
+                    raise DorisError("MODIFY COLUMN 仅支持安全的同存储类型变更",
+                                     code=1235, sqlstate="42000")
+                if target["nullable"] and not modified["nullable"]:
+                    null_row = session.conn.execute(
+                        f"SELECT 1 FROM {_quote(record['physical'])} "
+                        f"WHERE {_quote(target['name'])} IS NULL LIMIT 1").fetchone()
+                    if null_row is not None:
+                        raise DorisError("列包含 NULL 值，不能设置为 NOT NULL",
+                                         code=1138, sqlstate="22004")
+                columns = [modified if column["name"].casefold()
+                           == target["name"].casefold() else column for column in columns]
+                _rebuild_modified_table(session, record, columns, key_columns)
             elif rename:
                 old_name, end = _read_identifier(action, rename.end())
                 to = re.match(r"(?is)\s+TO\s+", action[end:])
@@ -758,6 +786,102 @@ def _rename_create_option_columns(options: tuple[str, str], old_name: str,
         return replace(text, r"(?is)\bDISTRIBUTED\s+BY\s+HASH\s*\(")
 
     return rewrite(options[0]), rewrite(options[1])
+
+
+def _modify_column_definition(definition: str,
+                              columns: list[ColumnMetadata]) -> ColumnMetadata:
+    parts = _split_top_level(definition)
+    if len(parts) != 1 or not parts[0].strip():
+        raise DorisError("一次只支持修改一列", code=1235, sqlstate="42000")
+    parsed, _ = _parse_columns(parts[0])
+    requested = parsed[0]
+    current = _find_column(columns, requested["name"])
+    if current is None:
+        raise DorisError(f"列不存在：{requested['name']}", code=1091,
+                         sqlstate="42000")
+    tokens = _tokens(parts[0])
+    has_default = any(token.kind == "word" and token.value.upper() == "DEFAULT"
+                      for token in tokens)
+    has_comment = any(token.kind == "word" and token.value.upper() == "COMMENT"
+                      for token in tokens)
+    if requested.get("auto_increment"):
+        raise DorisError("MODIFY COLUMN 不支持 AUTO_INCREMENT", code=1235,
+                         sqlstate="42000")
+    updated = dict(current, type=requested["type"], nullable=requested["nullable"])
+    if has_default:
+        updated["default"] = requested["default"]
+    if has_comment:
+        updated["comment"] = requested.get("comment", "")
+    return updated
+
+
+def _compatible_modify_type(old_type: str, new_type: str) -> bool:
+    if _sqlite_type(old_type) != _sqlite_type(new_type):
+        return False
+    if old_type.casefold() == new_type.casefold():
+        return True
+    old_root, new_root = _type_root(old_type), _type_root(new_type)
+    integer_rank = {
+        "TINYINT": 1, "INT1": 1, "SMALLINT": 2, "INT2": 2,
+        "INT": 3, "INTEGER": 3, "INT4": 3, "BIGINT": 4, "INT8": 4,
+    }
+    if old_root in integer_rank and new_root in integer_rank:
+        return integer_rank[new_root] >= integer_rank[old_root]
+
+    old_string = re.fullmatch(r"(?is)(CHAR|VARCHAR)\s*\(\s*(\d+)\s*\)", old_type)
+    new_string = re.fullmatch(r"(?is)(CHAR|VARCHAR)\s*\(\s*(\d+)\s*\)", new_type)
+    if old_string and new_string and old_string.group(1).upper() == new_string.group(1).upper():
+        return int(new_string.group(2)) >= int(old_string.group(2))
+    if (old_root == "VARCHAR" and new_root in {"STRING", "TEXT"}
+            or old_root in {"STRING", "TEXT"} and new_root in {"STRING", "TEXT"}):
+        return True
+
+    old_decimal = re.fullmatch(
+        r"(?is)(DECIMALV?[23]?|NUMERIC)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)",
+        old_type)
+    new_decimal = re.fullmatch(
+        r"(?is)(DECIMALV?[23]?|NUMERIC)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)",
+        new_type)
+    if (old_decimal and new_decimal
+            and old_decimal.group(1).upper() == new_decimal.group(1).upper()):
+        old_precision, old_scale = int(old_decimal.group(2)), int(old_decimal.group(3))
+        new_precision, new_scale = int(new_decimal.group(2)), int(new_decimal.group(3))
+        return (new_precision - new_scale >= old_precision - old_scale
+                and new_scale >= old_scale)
+    return False
+
+
+def _rebuild_modified_table(session: DorisSession, record: TableMetadata,
+                            columns: list[ColumnMetadata],
+                            key_columns: list[str]) -> None:
+    physical = record["physical"]
+    replacement = "_doris_rebuild_" + uuid.uuid4().hex
+    definitions = []
+    for column in columns:
+        definition = f"{_quote(column['name'])} {_sqlite_type(column['type'])}"
+        if not column["nullable"] and not column.get("auto_increment"):
+            definition += " NOT NULL"
+        if column["default"] is not None:
+            definition += f" DEFAULT {column['default']}"
+        definitions.append(definition)
+    if record["key_model"] == "UNIQUE":
+        definitions.append(
+            "UNIQUE (" + ", ".join(_quote(name) for name in key_columns) + ")")
+    index_and_trigger_sql = [row[0] for row in session.conn.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name = ? "
+        "AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type, name",
+        (physical,))]
+    names = ", ".join(_quote(column["name"]) for column in columns)
+    session.conn.execute(
+        f"CREATE TABLE {_quote(replacement)} ({', '.join(definitions)})")
+    session.conn.execute(
+        f"INSERT INTO {_quote(replacement)} ({names}) "
+        f"SELECT {names} FROM {_quote(physical)}")
+    session.conn.execute(f"DROP TABLE {_quote(physical)}")
+    session.conn.execute(
+        f"ALTER TABLE {_quote(replacement)} RENAME TO {_quote(physical)}")
+    for statement in index_and_trigger_sql:
+        session.conn.execute(statement)
 
 
 def _render_create_sql(table_name: str, columns: list[ColumnMetadata],

@@ -308,8 +308,8 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT 与分析 SQL。",
-      "tests": 181,
+      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务与有边界的原子 MODIFY COLUMN。",
+      "tests": 189,
       "parity": 1,
       "capabilities": [
         {
@@ -330,7 +330,7 @@
         {
           "name": "表模型与 DDL",
           "status": "partial",
-          "note": "Duplicate Key 保留重复行；Unique Key 对标量 NOT NULL 键执行本地原子整行替换；命名 UNIQUE 约束用本地 SQLite 唯一索引强制，并记录在 catalog/SHOW CREATE（不是 Doris 分布式索引）；每表一个整数 AUTO_INCREMENT，高水位持久化并参与事务；创建/删除/清空、表与列重命名及普通列 ALTER；分区/分桶/副本仅解析、不模拟"
+          "note": "Duplicate Key 保留重复行；Unique Key 对标量 NOT NULL 键执行本地原子整行替换；命名 UNIQUE 约束用本地 SQLite 唯一索引强制并记录在 catalog/SHOW CREATE；每表一个整数 AUTO_INCREMENT，高水位持久化并参与事务；支持原子 MODIFY COLUMN 的安全同存储类型放宽、默认值/NULL 变更，拒绝键/自增/命名唯一列、缩窄和不兼容类型；创建/删除/清空、表与列重命名及普通列 ALTER；分区/分桶/副本仅解析、不模拟"
         },
         {
           "name": "DML",

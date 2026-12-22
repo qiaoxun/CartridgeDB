@@ -77,8 +77,7 @@
 - [x] Parse and persist one scalar integer `AUTO_INCREMENT` column per table in column catalog metadata.
 - [x] Use a private SQLite catalog high-water mark for durable, SQLite-serialized allocation; omitted and `NULL` values generate IDs, explicit IDs advance the sequence in row order.
 - [x] Return the first inserted ID over text and prepared protocol OK packets; expose it through session-scoped `LAST_INSERT_ID()`.
-- [x] Preserve metadata and sequence through reopen, table rename, and supported ordinary-column add/drop/rename operations.
-- [ ] Preserve metadata through schema rebuild. `MODIFY COLUMN` rebuild is not supported yet (see Task 2.5).
+- [x] Preserve metadata and sequence through reopen, table rename, supported ordinary-column changes, and MODIFY COLUMN rebuilds of non-AUTO_INCREMENT columns.
 - [x] Report `auto_increment` in `DESC`, `SHOW CREATE TABLE`, and `information_schema.columns.EXTRA`.
 - [x] Add tests based on USL `_meta_object_type`, `_meta_object_type_field`, `_meta_link_type`, and `_meta_link_type_field` definitions. The USL repository remains unchanged and read-only.
 
@@ -112,11 +111,13 @@ Named constraints are stored in the additive SQLite catalog and rendered by `SHO
 
 ### 2.5 Column modification
 
-- [ ] Implement `ALTER TABLE ... MODIFY COLUMN` through an atomic SQLite table rebuild.
-- [ ] Support USL nullability relaxation and compatible type/default changes.
-- [ ] Validate all existing rows before narrowing or adding `NOT NULL`.
-- [ ] Preserve key model, constraints, auto-increment, comments, data, and catalog metadata.
-- [ ] Roll back the complete rebuild on any failure.
+- [x] Implement `ALTER TABLE ... MODIFY COLUMN` through an atomic SQLite table rebuild.
+- [x] Support tested nullability changes and safe same-storage widening/default changes (`VARCHAR` length, integer width, DECIMAL precision/scale).
+- [x] Validate existing rows before setting `NOT NULL`; reject narrowing and incompatible type changes before rebuilding.
+- [x] Preserve key model, constraints, auto-increment sequence, comments, data, and catalog metadata.
+- [x] Roll back the complete rebuild on any SQLite or catalog failure.
+
+Scope: key/AUTO_INCREMENT/named UNIQUE columns cannot be modified. Narrowing, cross-storage conversions, removing a DEFAULT, and using MODIFY to drop a column remain unsupported. This milestone validates the SQL behavior with SQLiteAnything-owned tests only; it does not modify or execute the external USL repository.
 
 ### 2.6 Table rename and swap
 

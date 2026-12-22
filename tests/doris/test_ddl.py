@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 
 from server.doris.session import DorisError, DorisSession
 
@@ -475,6 +477,224 @@ class DorisDdlTest(unittest.TestCase):
             create_sql)
         self.assertIn("DISTRIBUTED BY HASH(id) BUCKETS 4", create_sql)
         self.assertIn("PROPERTIES ('replication_num'='1')", create_sql)
+
+    def test_modify_column_accepts_integer_and_decimal_widening(self) -> None:
+        self.session.execute(
+            "CREATE TABLE measures (id INT NOT NULL, count_value INT, "
+            "amount DECIMAL(10,2)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO measures VALUES (1, 123, 12.34)")
+
+        self.session.execute(
+            "ALTER TABLE measures MODIFY COLUMN count_value BIGINT NULL")
+        self.session.execute(
+            "ALTER TABLE measures MODIFY COLUMN amount DECIMAL(12,3) NULL")
+
+        record = self.session.catalog.table("analytics", "measures")
+        assert record is not None
+        self.assertEqual(record["columns"][1]["type"], "BIGINT")
+        self.assertEqual(record["columns"][2]["type"], "DECIMAL(12,3)")
+        self.assertEqual(self.session.execute(
+            "SELECT count_value, amount FROM measures").rows, [(123, "12.34")])
+
+    def test_modify_column_sets_not_null_when_existing_rows_are_valid(self) -> None:
+        self.session.execute(
+            "CREATE TABLE guarded (id INT NOT NULL, value VARCHAR(20) NULL) "
+            "DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO guarded VALUES (1, 'present')")
+
+        self.session.execute(
+            "ALTER TABLE guarded MODIFY COLUMN value VARCHAR(20) NOT NULL")
+
+        record = self.session.catalog.table("analytics", "guarded")
+        assert record is not None
+        self.assertFalse(record["columns"][1]["nullable"])
+        with self.assertRaises(DorisError):
+            self.session.execute("INSERT INTO guarded (id, value) VALUES (2, NULL)")
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM guarded").rows, [(1, "present")])
+
+    def test_modify_column_relaxes_nullability_and_preserves_catalog_state(self) -> None:
+        self.session.execute(
+            "CREATE TABLE domains (id BIGINT NOT NULL AUTO_INCREMENT, "
+            "domain_id VARCHAR(255) NOT NULL DEFAULT 'unknown' COMMENT 'domain label', "
+            "email VARCHAR(100) NOT NULL DEFAULT 'missing' COMMENT 'email label', "
+            "note VARCHAR(40) DEFAULT 'new' COMMENT 'note label') UNIQUE KEY(id)")
+        self.session.execute(
+            "ALTER TABLE domains ADD CONSTRAINT uq_email UNIQUE (email)")
+        self.session.execute(
+            "INSERT INTO domains (id, domain_id, email, note) "
+            "VALUES (25, 'tenant-a', 'a@example.test', 'kept')")
+        before = self.session.catalog.table("analytics", "domains")
+        assert before is not None
+        sequence_before = self.session.catalog.auto_increment_high_watermark(before["physical"])
+
+        self.session.execute(
+            "ALTER TABLE domains MODIFY COLUMN domain_id VARCHAR(255) NULL")
+
+        record = self.session.catalog.table("analytics", "domains")
+        assert record is not None
+        self.assertEqual(record["key_model"], "UNIQUE")
+        self.assertEqual(record["key_columns"], ["id"])
+        self.assertTrue(record["columns"][1]["nullable"])
+        self.assertEqual(record["columns"][1]["default"], "'unknown'")
+        self.assertEqual(record["columns"][1]["comment"], "domain label")
+        self.assertTrue(record["columns"][0]["auto_increment"])
+        self.assertEqual(record["columns"][2]["default"], "'missing'")
+        self.assertEqual(record["columns"][2]["comment"], "email label")
+        self.assertEqual(record["columns"][3]["default"], "'new'")
+        self.assertEqual(record["columns"][3]["comment"], "note label")
+        named_constraint = self.session.catalog.constraints("analytics", "domains")[0]
+        self.assertEqual(named_constraint["columns"], ["email"])
+        self.assertIsNotNone(named_constraint["index_name"])
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+            (named_constraint["index_name"],)).fetchone())
+        indexes = self.conn.execute(
+            f"PRAGMA index_list('{record['physical']}')").fetchall()
+        self.assertTrue(any(row[2] for row in indexes))
+        self.assertEqual(self.session.catalog.auto_increment_high_watermark(record["physical"]),
+                         sequence_before)
+        self.assertEqual(self.session.execute(
+            "SELECT id, domain_id, email, note FROM domains" ).rows,
+            [(25, "tenant-a", "a@example.test", "kept")])
+        self.session.execute(
+            "INSERT INTO domains (domain_id, email) VALUES (NULL, 'b@example.test')")
+        self.assertEqual(self.session.execute(
+            "SELECT id, domain_id FROM domains ORDER BY id").rows,
+            [(25, "tenant-a"), (26, None)])
+        with self.assertRaises(DorisError) as duplicate:
+            self.session.execute(
+                "INSERT INTO domains (id, domain_id, email) "
+                "VALUES (27, 'tenant-c', 'a@example.test')")
+        self.assertEqual(duplicate.exception.code, 1062)
+
+    def test_modify_column_allows_widening_same_affinity_and_default_change(self) -> None:
+        self.session.execute(
+            "CREATE TABLE labels (id INT NOT NULL, title VARCHAR(20) DEFAULT 'old') "
+            "DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO labels VALUES (1, 'kept')")
+
+        self.session.execute(
+            "ALTER TABLE labels MODIFY COLUMN title VARCHAR(80) DEFAULT 'new'")
+
+        record = self.session.catalog.table("analytics", "labels")
+        assert record is not None
+        self.assertEqual(record["columns"][1]["type"], "VARCHAR(80)")
+        self.assertEqual(record["columns"][1]["default"], "'new'")
+        self.assertEqual(self.session.execute(
+            "SELECT id, title FROM labels").rows, [(1, "kept")])
+        self.session.execute("INSERT INTO labels (id) VALUES (2)")
+        self.assertEqual(self.session.execute(
+            "SELECT title FROM labels WHERE id=2").rows, [("new",)])
+
+    def test_modify_column_rejects_unsafe_changes_without_mutation(self) -> None:
+        self.session.execute(
+            "CREATE TABLE guarded (id INT NOT NULL, code VARCHAR(40) NOT NULL, "
+            "value INT NULL) UNIQUE KEY(id)")
+        self.session.execute(
+            "ALTER TABLE guarded ADD CONSTRAINT uq_code UNIQUE (code)")
+        self.session.execute("INSERT INTO guarded VALUES (1, 'x', NULL)")
+        before_record = self.session.catalog.table("analytics", "guarded")
+        assert before_record is not None
+        before_sql = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (before_record["physical"],)).fetchone()[0]
+
+        for statement in (
+                "ALTER TABLE guarded MODIFY COLUMN id BIGINT NOT NULL",
+                "ALTER TABLE guarded MODIFY COLUMN code VARCHAR(20) NOT NULL",
+                "ALTER TABLE guarded MODIFY COLUMN code INT NOT NULL",
+                "ALTER TABLE guarded MODIFY COLUMN value INT NOT NULL",
+                "ALTER TABLE guarded MODIFY COLUMN missing INT NULL"):
+            with self.subTest(statement=statement), self.assertRaises(DorisError):
+                self.session.execute(statement)
+            after = self.session.catalog.table("analytics", "guarded")
+            assert after is not None
+            self.assertEqual(after, before_record)
+            self.assertEqual(self.conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                (before_record["physical"],)).fetchone()[0], before_sql)
+            self.assertEqual(self.session.execute(
+                "SELECT id, code, value FROM guarded").rows, [(1, "x", None)])
+            self.assertEqual(len(self.session.catalog.constraints("analytics", "guarded")), 1)
+
+    def test_modify_column_rebuild_rolls_back_when_catalog_update_fails(self) -> None:
+        self.session.execute(
+            "CREATE TABLE guarded (id INT NOT NULL, value VARCHAR(20) DEFAULT 'x') "
+            "DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO guarded VALUES (1, 'kept')")
+        record = self.session.catalog.table("analytics", "guarded")
+        assert record is not None
+        self.conn.execute(
+            "CREATE TRIGGER reject_modify_metadata BEFORE UPDATE ON _doris_catalog_tables "
+            "WHEN OLD.database_name='analytics' AND OLD.name='guarded' BEGIN "
+            "SELECT RAISE(ABORT, 'blocked for test'); END")
+
+        with self.assertRaises(DorisError):
+            self.session.execute(
+                "ALTER TABLE guarded MODIFY COLUMN value VARCHAR(50) NULL")
+
+        restored = self.session.catalog.table("analytics", "guarded")
+        assert restored is not None
+        self.assertEqual(restored, record)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM guarded").rows, [(1, "kept")])
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name LIKE '_doris_rebuild_%'")
+            .fetchone())
+
+    def test_modify_column_rollback_restores_original_schema_and_data(self) -> None:
+        self.session.execute(
+            "CREATE TABLE domains (id INT NOT NULL, domain_id VARCHAR(255) NOT NULL) "
+            "UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO domains VALUES (1, 'tenant-a')")
+        self.session.execute("SET AUTOCOMMIT=0")
+
+        self.session.execute(
+            "ALTER TABLE domains MODIFY COLUMN domain_id VARCHAR(255) NULL")
+        self.assertTrue(self.session.catalog.table("analytics", "domains")["columns"][1]["nullable"])
+        self.session.execute("ROLLBACK")
+
+        record = self.session.catalog.table("analytics", "domains")
+        assert record is not None
+        self.assertFalse(record["columns"][1]["nullable"])
+        self.assertEqual(self.session.execute(
+            "SELECT id, domain_id FROM domains").rows, [(1, "tenant-a")])
+        with self.assertRaises(DorisError):
+            self.session.execute("INSERT INTO domains (id, domain_id) VALUES (2, NULL)")
+
+    def test_modify_column_change_commits_with_explicit_transaction(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_modify_") as tmp:
+            path = Path(tmp) / "doris.db"
+            session = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                session.execute("CREATE DATABASE analytics")
+                session.execute("USE analytics")
+                session.execute(
+                    "CREATE TABLE domains (id INT NOT NULL, domain_id VARCHAR(255) NOT NULL) "
+                    "UNIQUE KEY(id)")
+                session.execute("INSERT INTO domains VALUES (1, 'tenant-a')")
+                session.execute("SET AUTOCOMMIT=0")
+                session.execute(
+                    "ALTER TABLE domains MODIFY COLUMN domain_id VARCHAR(255) NULL")
+                self.assertTrue(session.in_transaction)
+                session.execute("COMMIT")
+            finally:
+                session.close()
+
+            reopened = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                reopened.execute("USE analytics")
+                record = reopened.catalog.table("analytics", "domains")
+                assert record is not None
+                self.assertTrue(record["columns"][1]["nullable"])
+                self.assertEqual(reopened.execute(
+                    "SELECT domain_id FROM domains").rows, [("tenant-a",)])
+                reopened.execute("INSERT INTO domains (id, domain_id) VALUES (2, NULL)")
+                self.assertEqual(reopened.execute(
+                    "SELECT COUNT(*) FROM domains WHERE domain_id IS NULL").rows, [(1,)])
+            finally:
+                reopened.close()
 
 
 if __name__ == "__main__":  # pragma: no cover
