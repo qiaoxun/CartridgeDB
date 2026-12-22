@@ -309,7 +309,7 @@
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
       "summary": "MySQL 文本协议的本地 Doris 子集；多逻辑库、Duplicate Key、带本地原子整行替换的 Unique Key、分析 SQL 和 JSON 文本复合类型。",
-      "tests": 135,
+      "tests": 136,
       "parity": 1,
       "capabilities": [
         {

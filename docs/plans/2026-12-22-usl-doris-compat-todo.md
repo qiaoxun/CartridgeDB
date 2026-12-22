@@ -55,7 +55,7 @@
 - [x] Release prepared statements on reset and disconnect.
 - [ ] Add an unchanged `mysql_async` integration test from an SQLiteAnything-owned USL harness; current tests exercise the raw MySQL wire protocol.
 - [ ] Extend prepared execution to UPDATE/DELETE after Milestones 2.2 and 2.3.
-- [ ] Add bound `LIKE ?` and related predicates under Task 1.3.
+- [x] Add bound `LIKE ?` and related predicates under Task 1.3.
 
 **Files:** `server/doris/core.py`, `server/mysql/wire.py`, new `server/doris/prepared.py`, `server/doris/session.py`, `server/doris/sql.py`, `tests/doris/test_protocol.py`, `tests/mysql/helper.py`.
 
@@ -63,10 +63,10 @@
 
 ### 1.3 Parameterized predicates
 
-- [ ] Allow bound parameters in `LIKE`, including `LOWER(CAST(col AS CHAR)) LIKE LOWER(?)`.
-- [ ] Support prepared `IN (...)`, null comparisons, range predicates, limits, and ordering values used by USL.
-- [ ] Preserve parameter order through nested queries and rewrites.
-- [ ] Keep literal-only safety checks for unbound dynamic SQL.
+- [x] Allow bound parameters in `LIKE`, including `LOWER(CAST(col AS CHAR)) LIKE LOWER(?)`.
+- [x] Support prepared `IN (...)`, null comparisons, range predicates, limits, and ordering values used by USL.
+- [ ] Preserve parameter order through nested queries and rewrites. Nested SELECTs remain outside the supported subset; bound values stay positional through the currently supported rewrites.
+- [x] Keep literal-only safety checks for unbound dynamic SQL.
 
 **Acceptance:** USL search/filter SQL executes through prepared statements with correct wildcard and NULL semantics.
 

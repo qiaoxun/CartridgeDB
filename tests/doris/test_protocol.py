@@ -556,6 +556,84 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_like_in_null_range_limit_and_parameter_order(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE events (id INT, label VARCHAR(32), score INT) "
+                    "DUPLICATE KEY(id)")
+                client.query(
+                    "INSERT INTO events VALUES "
+                    "(1, 'Alpha', 10), (2, 'beta', 20), "
+                    "(3, '100%_done', 30), (4, NULL, 40)")
+
+                like_id, _ = client.prepare(
+                    "SELECT id FROM events WHERE label LIKE ? ORDER BY id")
+                self.assertEqual(client.execute(like_id, ["A%"]).rows, [[1]])
+                self.assertEqual(
+                    client.query("SELECT id FROM events WHERE label LIKE 'A%'").rows,
+                    [["1"]])
+
+                lower_id, _ = client.prepare(
+                    "SELECT id FROM events WHERE "
+                    "LOWER(CAST(label AS CHAR)) LIKE LOWER(?) ORDER BY id")
+                self.assertEqual(client.execute(lower_id, ["%LPH%"]).rows, [[1]])
+
+                escaped_id, _ = client.prepare(
+                    "SELECT id FROM events WHERE label LIKE ? ESCAPE '\\\\'")
+                self.assertEqual(
+                    client.execute(escaped_id, [r"100\%\_done"]).rows, [[3]])
+
+                filters_id, count = client.prepare(
+                    "SELECT ? AS marker, id FROM events "
+                    "WHERE id >= ? AND id <= ? AND id IN (?, ?, ?) "
+                    "AND label = ? ORDER BY id DESC LIMIT ? OFFSET ?")
+                self.assertEqual(count, 9)
+                self.assertEqual(client.execute(filters_id, [
+                    "first", 1, 4, 4, 2, 3, "beta", 2, 0]).rows,
+                    [["first", 2]])
+                self.assertEqual(client.execute(filters_id, [
+                    "second", 2, 4, 4, 2, 3, "100%_done", 1, 0]).rows,
+                    [["second", 3]])
+
+                null_id, _ = client.prepare(
+                    "SELECT id FROM events WHERE label IS ? AND score >= ? "
+                    "AND score < ? ORDER BY id DESC LIMIT ?")
+                self.assertEqual(client.execute(null_id, [None, 30, 50, 1]).rows,
+                                 [[4]])
+
+                equality_id, _ = client.prepare(
+                    "SELECT id FROM events WHERE label = ? AND score BETWEEN ? AND ?")
+                self.assertEqual(
+                    client.execute(equality_id, ["beta", 20, 20]).rows, [[2]])
+
+                injection_id, _ = client.prepare(
+                    "SELECT id FROM events WHERE label = ? ORDER BY id")
+                self.assertEqual(
+                    client.execute(injection_id, ["' OR 1=1 --"]).rows, [])
+
+                with self.assertRaises(QueryError) as literal_escape:
+                    client.query(
+                        "SELECT id FROM events WHERE label LIKE "
+                        "'100\\\\%\\\\_done' ESCAPE '\\\\'")
+                self.assertEqual(literal_escape.exception.code, 1235)
+                with self.assertRaises(QueryError) as unsafe_prepared_pattern:
+                    client.prepare(
+                        "SELECT id FROM events WHERE label LIKE ? || '%' ")
+                self.assertEqual(unsafe_prepared_pattern.exception.code, 1235)
+                with self.assertRaises(QueryError) as dynamic_like:
+                    client.query(
+                        "SELECT id FROM events WHERE label LIKE label || '%' ")
+                self.assertEqual(dynamic_like.exception.code, 1235)
+                with self.assertRaises(QueryError) as unbound_parameter:
+                    client.query("SELECT id FROM events WHERE label LIKE ?")
+                self.assertEqual(unbound_parameter.exception.code, 1235)
+            finally:
+                client.close()
+
     def test_prepared_insert_select_and_repeated_execution(self) -> None:
         with DorisServer() as server:
             client = server.connect()

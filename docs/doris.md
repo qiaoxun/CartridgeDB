@@ -99,7 +99,7 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 - 事务是单个 SQLite 文件内的本地事务，不模拟 Doris FE/BE 的分布式事务、两阶段提交或副本协调。
 - 不提供 USL `storage-api` 或高级 `memory_block` HTTP API；Unique Key 仅移除了使用该类元数据表时最早的建表/插入阻塞。
 - DECIMAL 聚合比较只支持数值/字符串字面量；`50 + 1` 等运算式及函数包裹的聚合会明确报错。HAVING / ORDER BY 中暂不支持比较 `COALESCE` 等标量函数包裹的聚合别名。
-- `LIKE` 模式仅支持字符串字面量；动态模式及反斜杠转义 `%` / `_` 的写法会明确报错。
+- `LIKE` 在 COM_QUERY 中仅支持字符串字面量模式；prepared SELECT 可使用 `LIKE ?` 和 `LIKE LOWER(?)`，绑定值始终作为参数传给 SQLite。prepared 绑定模式可用显式单字符 `ESCAPE '\\'` 转义 `%` / `_`；带反斜杠转义的 LIKE 字面量不支持。动态拼接模式（例如 `LIKE column || '%'` 或 `LIKE ? || '%'`）仍会明确报错。
 - Doris FE/BE 集群能力、分布式查询、高可用、生产级吞吐。
 
 项目定位是本地开发、测试和演示替身。以万级行数据为目标，性能脚本只报告环境和结果，不设硬性延迟门槛。

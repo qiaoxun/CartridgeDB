@@ -991,37 +991,68 @@ def _apply_replacements(statement: str,
     return "".join(parts)
 
 
-def _validate_like_patterns(statement: str) -> None:
+def _validate_like_patterns(statement: str, *, bound_parameters: bool = False) -> None:
     tokens = _tokens(statement)
     boundaries = {"AND", "OR", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT",
                   "ON", "JOIN", "FROM", "UNION", "INTERSECT", "EXCEPT"}
-    allowed_following = boundaries | {
-        "AS", "ESCAPE", "IS", "WHEN", "THEN", "ELSE", "END"}
+    allowed_following = boundaries | {"AS", "IS", "WHEN", "THEN", "ELSE", "END"}
     for index, operator in enumerate(tokens):
         if operator.kind != "word" or operator.value.upper() != "LIKE":
             continue
         pattern_index = index + 1
-        while (pattern_index < len(tokens)
-               and tokens[pattern_index].value == "("):
-            pattern_index += 1
-        if (pattern_index >= len(tokens)
-                or tokens[pattern_index].kind != "string"):
-            raise DorisError(
-                "DorisCompat v1 的 LIKE 仅支持字符串字面量模式",
-                code=1235, sqlstate="42000")
-        pattern = tokens[pattern_index]
-        raw_literal = statement[pattern.start + 1:pattern.end - 1]
-        if r"\%" in raw_literal or r"\_" in raw_literal:
-            raise DorisError(
-                "DorisCompat v1 暂不支持 LIKE 中反斜杠转义的 % 或 _",
-                code=1235, sqlstate="42000")
-        following = pattern_index + 1
-        while following < len(tokens) and tokens[following].value == ")":
-            following += 1
+        if (pattern_index + 3 < len(tokens)
+                and tokens[pattern_index].kind == "word"
+                and tokens[pattern_index].value.upper() == "LOWER"
+                and tokens[pattern_index + 1].value == "("
+                and tokens[pattern_index + 2].kind == "symbol"
+                and tokens[pattern_index + 2].value == "?"
+                and tokens[pattern_index + 3].value == ")"):
+            if not bound_parameters:
+                raise DorisError(
+                    "DorisCompat v1 的 LIKE 仅支持字符串字面量模式",
+                    code=1235, sqlstate="42000")
+            following = pattern_index + 4
+        else:
+            while pattern_index < len(tokens) and tokens[pattern_index].value == "(":
+                pattern_index += 1
+            if (pattern_index < len(tokens) and tokens[pattern_index].kind == "symbol"
+                    and tokens[pattern_index].value == "?"):
+                if not bound_parameters:
+                    raise DorisError(
+                        "DorisCompat v1 的 LIKE 仅支持字符串字面量模式",
+                        code=1235, sqlstate="42000")
+                following = pattern_index + 1
+                while following < len(tokens) and tokens[following].value == ")":
+                    following += 1
+            elif (pattern_index < len(tokens)
+                  and tokens[pattern_index].kind == "string"):
+                pattern = tokens[pattern_index]
+                raw_literal = statement[pattern.start + 1:pattern.end - 1]
+                following = pattern_index + 1
+                while following < len(tokens) and tokens[following].value == ")":
+                    following += 1
+                escaped_wildcard = r"\%" in raw_literal or r"\_" in raw_literal
+                if escaped_wildcard:
+                    raise DorisError(
+                        "LIKE 字面量不支持反斜杠转义；请绑定模式并显式使用 ESCAPE",
+                        code=1235, sqlstate="42000")
+            else:
+                raise DorisError(
+                    "DorisCompat v1 的 LIKE 仅支持字符串字面量模式",
+                    code=1235, sqlstate="42000")
+
+        if (following < len(tokens) and tokens[following].kind == "word"
+                and tokens[following].value.upper() == "ESCAPE"):
+            escape_index = following + 1
+            if (escape_index >= len(tokens)
+                    or tokens[escape_index].kind != "string"
+                    or len(tokens[escape_index].value) != 1):
+                raise DorisError("LIKE ESCAPE 只支持一个字符的字符串字面量",
+                                 code=1235, sqlstate="42000")
+            following = escape_index + 1
         if following < len(tokens):
             token = tokens[following]
-            if (token.kind == "word"
-                    and token.value.upper() in allowed_following):
+            if token.kind == "word" and token.value.upper() in allowed_following:
                 continue
             if token.kind == "symbol" and token.value in {
                     ",", ";", ")", "=", "<", ">", "!"}:
@@ -1050,8 +1081,9 @@ def _rewrite_string_literals(statement: str) -> str:
     return "".join(parts)
 
 
-def _rewrite_sqlite_statement(session: DorisSession, statement: str) -> str:
-    _validate_like_patterns(statement)
+def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
+                              bound_parameters: bool = False) -> str:
+    _validate_like_patterns(statement, bound_parameters=bound_parameters)
     rewritten = _rewrite_string_literals(statement)
     if first_keyword(statement) == "SELECT":
         rewritten = _rewrite_database_qualified_columns(session, rewritten)
@@ -1073,7 +1105,8 @@ def describe_select(session: DorisSession, statement: str,
     text = statement.strip().removesuffix(";").rstrip()
     tokens = _tokens(text)
     _validate_select_subset(first_keyword(text), tokens)
-    rewritten = _rewrite_sqlite_statement(session, text)
+    rewritten = _rewrite_sqlite_statement(
+        session, text, bound_parameters=True)
     try:
         cursor = session.conn.execute(
             f"SELECT * FROM ({rewritten}) LIMIT 0", (0,) * parameter_count)
@@ -1108,7 +1141,8 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
                     max_rows: int | None = None,
                     max_bytes: int | None = None,
                     parameters: Sequence | None = None) -> Result:
-    rewritten = _rewrite_sqlite_statement(session, statement)
+    rewritten = _rewrite_sqlite_statement(
+        session, statement, bound_parameters=parameters is not None)
     bindings = tuple(parameters or ())
     try:
         if max_bytes is not None and first_keyword(statement) == "SELECT":
