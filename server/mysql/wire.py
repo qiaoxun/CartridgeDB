@@ -10,9 +10,11 @@ OK/ERR/EOF、文本结果集、COM_STMT 的二进制行。协议版本固定 41�
 """
 from __future__ import annotations
 
+import re
 import select
 import struct
 import time
+from datetime import date as calendar_date
 
 _MAX_PACKET_DISCARD_SECONDS = 5.0
 
@@ -565,20 +567,70 @@ def _binary_int(value: int, size: int) -> bytes:
     return struct.pack("<q", int(value))
 
 
-def _binary_datetime(value: str) -> bytes:
+def _binary_datetime(value: str, *, date_only: bool = False) -> bytes:
     text = str(value).strip().replace("T", " ")
-    date_part, _, time_part = text.partition(" ")
-    try:
-        year, month, day = (int(x) for x in date_part.split("-")[:3])
-    except (ValueError, TypeError):
-        return b"\x00"
-    if not time_part:
-        return b"\x04" + struct.pack("<HBB", year, month, day)
-    try:
-        hour, minute, second = (int(x) for x in time_part.split(":")[:3])
-    except (ValueError, TypeError):
-        return b"\x04" + struct.pack("<HBB", year, month, day)
-    return b"\x07" + struct.pack("<HBBBB", year, month, day, hour, minute, second)
+    date_part, separator, time_part = text.partition(" ")
+    date_match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", date_part)
+    if date_match is None:
+        raise ValueError(f"无效的 MySQL DATETIME 值：{value}")
+    year, month, day = (int(part) for part in date_match.groups())
+    if (year, month, day) != (0, 0, 0):
+        try:
+            calendar_date(year, month, day)
+        except ValueError:
+            raise ValueError(f"无效的 MySQL DATETIME 值：{value}") from None
+    date = struct.pack("<HBB", year, month, day)
+    if date_only:
+        if separator:
+            match = re.fullmatch(r"(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?",
+                                 time_part)
+            if match is None:
+                raise ValueError(f"无效的 MySQL DATETIME 值：{value}")
+            hour, minute, second = (int(match.group(i)) for i in range(1, 4))
+            if hour > 23 or minute > 59 or second > 59:
+                raise ValueError(f"MySQL DATETIME 值超出范围：{value}")
+        return b"\x04" + date
+    if not separator:
+        return b"\x04" + date
+    match = re.fullmatch(r"(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?",
+                         time_part)
+    if match is None:
+        raise ValueError(f"无效的 MySQL DATETIME 值：{value}")
+    hour, minute, second = (int(match.group(i)) for i in range(1, 4))
+    if hour > 23 or minute > 59 or second > 59:
+        raise ValueError(f"MySQL DATETIME 值超出范围：{value}")
+    fraction = match.group(4)
+    payload = date + bytes([hour, minute, second])
+    if fraction is None:
+        return b"\x07" + payload
+    return b"\x0b" + payload + struct.pack(
+        "<I", int(fraction.ljust(6, "0")))
+
+
+def _binary_time(value: str) -> bytes:
+    match = re.fullmatch(
+        r"([+-])?(?:(\d+) )?(\d+):(\d{2}):(\d{2})(?:\.(\d{1,6}))?",
+        str(value).strip())
+    if match is None:
+        raise ValueError(f"无效的 MySQL TIME 值：{value}")
+    sign = int(match.group(1) == "-")
+    days = int(match.group(2) or 0)
+    hours = int(match.group(3))
+    minute = int(match.group(4))
+    second = int(match.group(5))
+    fraction = match.group(6)
+    days += hours // 24
+    hours %= 24
+    total_seconds = days * 86_400 + hours * 3_600 + minute * 60 + second
+    if (days > 0xFFFFFFFF or minute > 59 or second > 59
+            or total_seconds > 838 * 3_600 + 59 * 60 + 59):
+        raise ValueError(f"MySQL TIME 值超出范围：{value}")
+    length = 12 if fraction is not None else 8
+    payload = bytes([length]) + struct.pack(
+        "<BI3B", sign, days, hours, minute, second)
+    if fraction is not None:
+        payload += struct.pack("<I", int(fraction.ljust(6, "0")))
+    return payload
 
 
 def encode_binary_value(value, type_code: int) -> bytes:
@@ -598,16 +650,12 @@ def encode_binary_value(value, type_code: int) -> bytes:
     if type_code == MYSQL_TYPE_DOUBLE:
         return struct.pack("<d", float(value))
     if type_code in (MYSQL_TYPE_DATE, MYSQL_TYPE_NEWDATE):
-        return _binary_datetime(str(value))
+        return _binary_datetime(str(value), date_only=True)
     if type_code in (MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIMESTAMP,
                      MYSQL_TYPE_DATETIME2, MYSQL_TYPE_TIMESTAMP2):
         return _binary_datetime(str(value))
     if type_code == MYSQL_TYPE_TIME:
-        try:
-            hour, minute, second = (int(x) for x in str(value).split(":")[:3])
-        except (ValueError, TypeError):
-            return b"\x00"
-        return b"\x0c" + bytes([0]) + struct.pack("<I", hour * 3600 + minute * 60 + second)
+        return _binary_time(str(value))
     if isinstance(value, (bytes, bytearray, memoryview)):
         raw = bytes(value)
         return lenenc_int(len(raw)) + raw
@@ -620,12 +668,13 @@ def build_binary_row(values, columns) -> bytes:
     null_bitmap = bytearray((count + 7 + 2) // 8)
     encoded: list[bytes] = []
     for index, (value, column) in enumerate(zip(values, columns)):
+        type_code = column if isinstance(column, int) else column.type_code
         if value is None:
             position = index + 2
             null_bitmap[position // 8] |= 1 << (position % 8)
             encoded.append(b"")
         else:
-            encoded.append(encode_binary_value(value, column.type_code))
+            encoded.append(encode_binary_value(value, type_code))
     payload = bytearray(b"\x00")
     payload += null_bitmap
     for chunk in encoded:
@@ -667,27 +716,66 @@ def decode_binary_value(data: bytes, offset: int, type_code: int, unsigned: bool
         return struct.unpack_from("<d", data, offset)[0], offset + 8
     if type_code in (MYSQL_TYPE_DATE, MYSQL_TYPE_DATETIME, MYSQL_TYPE_TIMESTAMP,
                      MYSQL_TYPE_NEWDATE, MYSQL_TYPE_DATETIME2, MYSQL_TYPE_TIMESTAMP2):
+        if offset >= len(data):
+            raise ValueError("日期时间参数缺少长度")
         length = data[offset]
         offset += 1
+        is_date = type_code in (MYSQL_TYPE_DATE, MYSQL_TYPE_NEWDATE)
+        allowed_lengths = {0, 4} if is_date else {0, 4, 7, 11}
+        if length not in allowed_lengths or len(data) - offset < length:
+            raise ValueError("日期时间参数长度无效")
         if length == 0:
-            return "0000-00-00 00:00:00", offset
+            return ("0000-00-00" if is_date else "0000-00-00 00:00:00"), offset
+        year, month, day = struct.unpack_from("<HBB", data, offset)
+        offset += 4
+        if (year, month, day) != (0, 0, 0):
+            try:
+                calendar_date(year, month, day)
+            except ValueError:
+                raise ValueError("日期时间参数日期字段无效") from None
+        date = f"{year:04d}-{month:02d}-{day:02d}"
+        if is_date:
+            return date, offset
         if length == 4:
-            year, month, day = struct.unpack_from("<HBB", data, offset)
+            return f"{date} 00:00:00", offset
+        hour, minute, second = struct.unpack_from("<BBB", data, offset)
+        offset += 3
+        if hour > 23 or minute > 59 or second > 59:
+            raise ValueError("日期时间参数时间字段无效")
+        value = (f"{date} {hour:02d}:{minute:02d}:{second:02d}")
+        if length == 11:
+            micros = struct.unpack_from("<I", data, offset)[0]
             offset += 4
-            return f"{year:04d}-{month:02d}-{day:02d} 00:00:00", offset
-        year, month, day, hour, minute, second = struct.unpack_from(
-            "<HBBBBB", data, offset)
-        offset += 7
-        return (f"{year:04d}-{month:02d}-{day:02d} "
-                f"{hour:02d}:{minute:02d}:{second:02d}"), offset
+            if micros > 999_999:
+                raise ValueError("日期时间参数微秒字段无效")
+            value += f".{micros:06d}"
+        return value, offset
     if type_code == MYSQL_TYPE_TIME:
+        if offset >= len(data):
+            raise ValueError("TIME 参数缺少长度")
         length = data[offset]
         offset += 1
         if length == 0:
             return "00:00:00", offset
-        raw = struct.unpack_from("<i", data, offset)[0]
-        offset += 4
-        return f"{raw // 3600:02d}:{raw % 3600 // 60:02d}:{raw % 60:02d}", offset
+        if length not in (8, 12) or len(data) - offset < length:
+            raise ValueError("TIME 参数长度无效")
+        sign, days, hour, minute, second = struct.unpack_from(
+            "<BI3B", data, offset)
+        offset += 8
+        if sign not in (0, 1) or hour > 23 or minute > 59 or second > 59:
+            raise ValueError("TIME 参数字段无效")
+        hours = days * 24 + hour
+        total_seconds = hours * 3_600 + minute * 60 + second
+        if total_seconds > 838 * 3_600 + 59 * 60 + 59:
+            raise ValueError("TIME 参数超出 MySQL 范围")
+        value = f"{'-' if sign else ''}{hours:02d}:{minute:02d}:{second:02d}"
+        if length == 12:
+            micros = struct.unpack_from("<I", data, offset)[0]
+            offset += 4
+            if micros > 999_999:
+                raise ValueError("TIME 参数微秒字段无效")
+            value += f".{micros:06d}"
+        return value, offset
     # 其余按 lenenc 字符串处理
     length, offset = read_lenenc_int(data, offset)
     raw = data[offset:offset + length]

@@ -6,6 +6,7 @@ import itertools
 import os
 import re
 import sqlite3
+import struct
 import threading
 import time
 
@@ -14,7 +15,9 @@ from ..log import log
 from ..mysql import auth, wire
 from ..version import __version__
 from .catalog import Catalog
+from .prepared import PreparedStatement, count_parameters
 from .session import DorisError, DorisSession, Result
+from .sql import describe_select, first_keyword, validate_prepared_insert
 
 SERVER_VERSION = f"5.7.99-DorisCompat-v1-SQLiteAnything-{__version__}"
 AUTH_PLUGIN = auth.MYSQL_NATIVE_PASSWORD
@@ -24,6 +27,10 @@ SERVER_CAPABILITIES = wire.SERVER_CAPABILITIES & ~(
 )
 MAX_PROTOCOL_ROWS = 100_000
 MAX_PROTOCOL_QUERY_BYTES = 1024 * 1024
+MAX_PREPARED_STATEMENTS = 256
+MAX_PREPARED_SQL_BYTES = 8 * 1024 * 1024
+MAX_PREPARED_LONG_DATA_BYTES = 8 * 1024 * 1024
+PREPARED_LONG_DATA_ENTRY_BYTES = 128
 MAX_HANDSHAKE_PACKET_BYTES = 64 * 1024
 HANDSHAKE_TIMEOUT_SECONDS = 5.0
 COMMAND_PACKET_TIMEOUT_SECONDS = 10.0
@@ -120,6 +127,10 @@ class DorisHandler(Handler):
         self.capabilities = 0
         self.scramble = auth.generate_scramble()
         self.session: DorisSession | None = None
+        self.prepared: dict[int, PreparedStatement] = {}
+        self._statement_ids = itertools.count(1)
+        self._prepared_sql_bytes = 0
+        self._prepared_long_data_bytes = 0
 
     def serve_loop(self) -> None:
         try:
@@ -239,17 +250,26 @@ class DorisHandler(Handler):
             if command == wire.COM_RESET_CONNECTION:
                 if self.session is not None:
                     self.session.reset()
+                self._clear_prepared()
                 self._send_ok()
                 continue
             if command == wire.COM_QUERY:
                 self._query(body)
                 continue
-            if command in (wire.COM_STMT_PREPARE, wire.COM_STMT_EXECUTE,
-                           wire.COM_STMT_SEND_LONG_DATA, wire.COM_STMT_CLOSE,
-                           wire.COM_STMT_RESET):
-                self._send_error(wire.ER_NOT_SUPPORTED_YET,
-                                 "DorisCompat v1 不支持服务端预处理语句",
-                                 "42000")
+            if command == wire.COM_STMT_PREPARE:
+                self._prepare_statement(body)
+                continue
+            if command == wire.COM_STMT_EXECUTE:
+                self._execute_statement(body)
+                continue
+            if command == wire.COM_STMT_SEND_LONG_DATA:
+                self._statement_long_data(body)
+                continue
+            if command == wire.COM_STMT_RESET:
+                self._reset_statement(body)
+                continue
+            if command == wire.COM_STMT_CLOSE:
+                self._close_statement(body)
                 continue
             self._send_error(wire.ER_UNKNOWN_COM_ERROR,
                              f"不支持的 MySQL 命令：0x{command:02x}", "08S01")
@@ -290,7 +310,234 @@ class DorisHandler(Handler):
             return
         self._send_result(result)
 
-    def _send_result(self, result: Result) -> None:
+    def _prepare_statement(self, payload: bytes) -> None:
+        try:
+            if self.session is None:
+                raise DorisError("连接会话未初始化")
+            statement = payload.decode("utf-8")
+            statement_bytes = len(payload)
+            if (len(self.prepared) >= MAX_PREPARED_STATEMENTS
+                    or self._prepared_sql_bytes + statement_bytes
+                    > MAX_PREPARED_SQL_BYTES):
+                raise DorisError("prepared statement 连接内存上限已达到",
+                                 code=1461, sqlstate="42000")
+            head = first_keyword(statement)
+            if head not in {"SELECT", "INSERT"}:
+                raise DorisError(
+                    "DorisCompat v1 预处理仅支持 SELECT 和 INSERT",
+                    code=1235, sqlstate="42000")
+            parameter_count = count_parameters(statement)
+            result = (describe_select(self.session, statement, parameter_count)
+                      if head == "SELECT" else Result([], []))
+            if head == "INSERT":
+                validate_prepared_insert(self.session, statement, parameter_count)
+            statement_id = next(self._statement_ids)
+            self.prepared[statement_id] = PreparedStatement(
+                statement_id, statement, parameter_count)
+            self._prepared_sql_bytes += statement_bytes
+            result_types = [
+                _column_type([], index, result.column_types[index]
+                             if index < len(result.column_types) else None)
+                for index in range(len(result.columns))
+            ]
+            response = b"\x00" + struct.pack(
+                "<IHHBH", statement_id, len(result.columns), parameter_count, 0, 0)
+            self._write(response)
+            for index in range(parameter_count):
+                self._write(wire.build_column(
+                    "?", wire.MYSQL_TYPE_VAR_STRING,
+                    schema=self.session.database or ""))
+            if parameter_count:
+                self._write(wire.build_eof(
+                    status=self._status_flags(), capabilities=self.capabilities))
+            for name, type_code in zip(result.columns, result_types):
+                self._write(wire.build_column(
+                    name, type_code,
+                    charset=(wire.BINARY_CHARSET if type_code == wire.MYSQL_TYPE_BLOB
+                             else wire.UTF8MB4_GENERAL_CI),
+                    flags=(wire.BINARY_FLAG | wire.BLOB_FLAG
+                           if type_code == wire.MYSQL_TYPE_BLOB else 0),
+                    schema=self.session.database or ""))
+            if result.columns:
+                self._write(wire.build_eof(
+                    status=self._status_flags(), capabilities=self.capabilities))
+        except DorisError as exc:
+            self._send_error(exc.code, exc.message, exc.sqlstate)
+        except (UnicodeDecodeError, struct.error, ValueError) as exc:
+            self._send_error(wire.ER_PARSE_ERROR, str(exc), "42000")
+
+    def _execute_statement(self, payload: bytes) -> None:
+        if len(payload) < 9:
+            self._send_error(wire.ER_UNKNOWN_ERROR, "COM_STMT_EXECUTE 包过短")
+            return
+        statement_id = struct.unpack_from("<I", payload)[0]
+        statement = self.prepared.get(statement_id)
+        if statement is None:
+            self._send_error(1243, f"Unknown prepared statement handler ({statement_id})",
+                             "HY000")
+            return
+        try:
+            flags = payload[4]
+            iteration_count = struct.unpack_from("<I", payload, 5)[0]
+            if flags != 0 or iteration_count != 1:
+                raise DorisError("DorisCompat v1 不支持游标或批量预处理执行",
+                                 code=1235, sqlstate="42000")
+            count = statement.parameter_count
+            offset = 9
+            bitmap_size = (count + 7) // 8
+            if len(payload) < offset + bitmap_size:
+                raise DorisError("COM_STMT_EXECUTE 参数位图不完整",
+                                 code=1210, sqlstate="HY000")
+            null_bitmap = payload[offset:offset + bitmap_size]
+            offset += bitmap_size
+            has_new_types = False
+            if count:
+                if offset >= len(payload):
+                    raise DorisError("COM_STMT_EXECUTE 缺少参数类型标志",
+                                     code=1210, sqlstate="HY000")
+                has_new_types = payload[offset]
+                if has_new_types not in (0, 1):
+                    raise DorisError("COM_STMT_EXECUTE 参数类型标志无效",
+                                     code=1210, sqlstate="HY000")
+                offset += 1
+                if has_new_types:
+                    if len(payload) < offset + count * 2:
+                        raise DorisError("COM_STMT_EXECUTE 参数类型区不完整",
+                                         code=1210, sqlstate="HY000")
+                    parameter_types = []
+                    for index in range(count):
+                        type_code = payload[offset + index * 2]
+                        flags = payload[offset + index * 2 + 1]
+                        if flags & 0x7F:
+                            raise DorisError(
+                                "COM_STMT_EXECUTE 参数类型标志无效",
+                                code=1210, sqlstate="HY000")
+                        parameter_types.append((type_code, bool(flags & 0x80)))
+                    statement.parameter_types = parameter_types
+                    offset += count * 2
+                elif len(statement.parameter_types) != count:
+                    raise DorisError("COM_STMT_EXECUTE 未提供参数类型",
+                                     code=1210, sqlstate="HY000")
+            if statement.long_data_error:
+                raise DorisError("预处理长数据超过 8 MiB 限制", code=1406,
+                                 sqlstate="22001")
+            values = []
+            supported_types = {
+                wire.MYSQL_TYPE_TINY, wire.MYSQL_TYPE_SHORT, wire.MYSQL_TYPE_LONG,
+                wire.MYSQL_TYPE_INT24, wire.MYSQL_TYPE_LONGLONG,
+                wire.MYSQL_TYPE_YEAR, wire.MYSQL_TYPE_FLOAT, wire.MYSQL_TYPE_DOUBLE,
+                wire.MYSQL_TYPE_DATE, wire.MYSQL_TYPE_NEWDATE,
+                wire.MYSQL_TYPE_TIME, wire.MYSQL_TYPE_DATETIME,
+                wire.MYSQL_TYPE_TIMESTAMP, wire.MYSQL_TYPE_DATETIME2,
+                wire.MYSQL_TYPE_TIMESTAMP2, wire.MYSQL_TYPE_DECIMAL,
+                wire.MYSQL_TYPE_NEWDECIMAL, wire.MYSQL_TYPE_VARCHAR,
+                wire.MYSQL_TYPE_BIT, wire.MYSQL_TYPE_JSON, wire.MYSQL_TYPE_ENUM,
+                wire.MYSQL_TYPE_SET, wire.MYSQL_TYPE_TINY_BLOB,
+                wire.MYSQL_TYPE_MEDIUM_BLOB, wire.MYSQL_TYPE_LONG_BLOB,
+                wire.MYSQL_TYPE_BLOB, wire.MYSQL_TYPE_VAR_STRING,
+                wire.MYSQL_TYPE_STRING,
+            }
+            string_types = {
+                wire.MYSQL_TYPE_DECIMAL, wire.MYSQL_TYPE_NEWDECIMAL,
+                wire.MYSQL_TYPE_VARCHAR, wire.MYSQL_TYPE_BIT, wire.MYSQL_TYPE_JSON,
+                wire.MYSQL_TYPE_ENUM, wire.MYSQL_TYPE_SET,
+                wire.MYSQL_TYPE_TINY_BLOB, wire.MYSQL_TYPE_MEDIUM_BLOB,
+                wire.MYSQL_TYPE_LONG_BLOB, wire.MYSQL_TYPE_BLOB,
+                wire.MYSQL_TYPE_VAR_STRING, wire.MYSQL_TYPE_STRING,
+            }
+            for index in range(count):
+                type_code, unsigned = statement.parameter_types[index]
+                if type_code != wire.MYSQL_TYPE_NULL and type_code not in supported_types:
+                    raise DorisError(f"不支持的预处理参数类型：{type_code}",
+                                     code=1235, sqlstate="42000")
+                is_null = bool(null_bitmap[index // 8] & (1 << (index % 8)))
+                if is_null or type_code == wire.MYSQL_TYPE_NULL:
+                    values.append(None)
+                    continue
+                if index in statement.long_data:
+                    if type_code not in string_types:
+                        raise DorisError("长数据参数必须使用字符串或二进制类型",
+                                         code=1210, sqlstate="HY000")
+                    value = bytes(statement.long_data[index])
+                else:
+                    value, offset = wire.decode_binary_value(
+                        payload, offset, type_code, unsigned)
+                values.append(value)
+            if offset != len(payload):
+                raise DorisError("COM_STMT_EXECUTE 包含多余参数数据",
+                                 code=1210, sqlstate="HY000")
+            if self.session is None:
+                raise DorisError("连接会话未初始化")
+            result = self.session.execute(
+                statement.sql, parameters=values, max_rows=MAX_PROTOCOL_ROWS,
+                max_bytes=MAX_RESPONSE_BYTES, timeout=PROTOCOL_QUERY_TIMEOUT)
+            if result.truncated:
+                raise DorisError(
+                    "查询结果超过 DorisCompat v1 的行数或字节上限",
+                    code=wire.ER_DATA_TOO_LONG, sqlstate="22001")
+            self._send_result(result, binary=True)
+        except DorisError as exc:
+            self._send_error(exc.code, exc.message, exc.sqlstate)
+        except (IndexError, struct.error, ValueError, OverflowError) as exc:
+            self._send_error(1210, f"COM_STMT_EXECUTE 参数格式错误：{exc}", "HY000")
+        finally:
+            self._reset_prepared_statement(statement)
+
+    def _statement_long_data(self, payload: bytes) -> None:
+        if len(payload) < 6:
+            return
+        statement_id, parameter_id = struct.unpack_from("<IH", payload)
+        statement = self.prepared.get(statement_id)
+        if statement is None or parameter_id >= statement.parameter_count:
+            return
+        if statement.long_data_error:
+            return
+        data = payload[6:]
+        current = statement.long_data.get(parameter_id)
+        current_size = len(current) if current is not None else 0
+        entry_cost = PREPARED_LONG_DATA_ENTRY_BYTES if current is None else 0
+        if (current_size + len(data) > MAX_PREPARED_LONG_DATA_BYTES
+                or self._prepared_long_data_bytes + len(data) + entry_cost
+                > MAX_PREPARED_LONG_DATA_BYTES):
+            statement.long_data_error = True
+            return
+        if current is None:
+            current = bytearray()
+            statement.long_data[parameter_id] = current
+        current.extend(data)
+        self._prepared_long_data_bytes += len(data) + entry_cost
+
+    def _reset_statement(self, payload: bytes) -> None:
+        if len(payload) != 4:
+            self._send_error(wire.ER_UNKNOWN_ERROR, "COM_STMT_RESET 包格式错误")
+            return
+        statement_id = struct.unpack("<I", payload)[0]
+        statement = self.prepared.get(statement_id)
+        if statement is None:
+            self._send_error(1243, f"Unknown prepared statement handler ({statement_id})")
+            return
+        self._reset_prepared_statement(statement)
+        self._send_ok()
+
+    def _close_statement(self, payload: bytes) -> None:
+        if len(payload) == 4:
+            statement = self.prepared.pop(struct.unpack("<I", payload)[0], None)
+            if statement is not None:
+                self._prepared_sql_bytes -= statement.sql_size
+                self._reset_prepared_statement(statement)
+
+    def _reset_prepared_statement(self, statement: PreparedStatement) -> None:
+        self._prepared_long_data_bytes -= sum(
+            PREPARED_LONG_DATA_ENTRY_BYTES + len(data)
+            for data in statement.long_data.values())
+        statement.reset()
+
+    def _clear_prepared(self) -> None:
+        self.prepared.clear()
+        self._prepared_sql_bytes = 0
+        self._prepared_long_data_bytes = 0
+
+    def _send_result(self, result: Result, *, binary: bool = False) -> None:
         if not result.columns:
             self._send_ok(result.affected_rows, result.last_insert_id)
             return
@@ -322,7 +569,8 @@ class DorisHandler(Handler):
         response_bytes += sum(len(packet) + 4 for packet in eof_packets)
         row_packets = []
         for row in result.rows:
-            packet = wire.build_text_row(row)
+            packet = (wire.build_binary_row(row, type_codes) if binary
+                      else wire.build_text_row(row))
             response_bytes += len(packet) + 4
             if len(packet) >= 0xFFFFFF or response_bytes > MAX_RESPONSE_BYTES:
                 self._send_error(wire.ER_DATA_TOO_LONG,
@@ -365,12 +613,32 @@ class DorisHandler(Handler):
         self.io.write_packet(payload)
 
     def _close_session(self) -> None:
+        self._clear_prepared()
         if self.session is not None:
             try:
                 self.session.close()
             except (sqlite3.Error, DorisError):
                 pass
             self.session = None
+
+
+def _promote_integer_type(values: list, minimum_type: int) -> int:
+    types = (wire.MYSQL_TYPE_TINY, wire.MYSQL_TYPE_SHORT,
+             wire.MYSQL_TYPE_LONG, wire.MYSQL_TYPE_LONGLONG)
+    bounds = {
+        wire.MYSQL_TYPE_TINY: (-128, 127),
+        wire.MYSQL_TYPE_SHORT: (-32_768, 32_767),
+        wire.MYSQL_TYPE_LONG: (-2_147_483_648, 2_147_483_647),
+        wire.MYSQL_TYPE_LONGLONG: (-(1 << 63), (1 << 63) - 1),
+    }
+    start = types.index(minimum_type)
+    if not all(isinstance(value, int) for value in values):
+        return minimum_type
+    for type_code in types[start:]:
+        lower, upper = bounds[type_code]
+        if all(lower <= value <= upper for value in values):
+            return type_code
+    return wire.MYSQL_TYPE_LONGLONG
 
 
 def _column_type(rows: list[tuple], index: int, declared_type: str | None = None) -> int:
@@ -380,13 +648,13 @@ def _column_type(rows: list[tuple], index: int, declared_type: str | None = None
     if declared_type:
         base = re.split(r"[<(]", declared_type, maxsplit=1)[0].strip().upper()
         if base in {"TINYINT", "BOOL", "BOOLEAN"}:
-            return wire.MYSQL_TYPE_TINY
+            return _promote_integer_type(values, wire.MYSQL_TYPE_TINY)
         if base in {"SMALLINT", "INT2"}:
-            return wire.MYSQL_TYPE_SHORT
+            return _promote_integer_type(values, wire.MYSQL_TYPE_SHORT)
         if base in {"INT", "INTEGER", "INT1", "INT4", "YEAR"}:
-            return wire.MYSQL_TYPE_LONG
+            return _promote_integer_type(values, wire.MYSQL_TYPE_LONG)
         if base in {"BIGINT", "INT8"}:
-            return wire.MYSQL_TYPE_LONGLONG
+            return _promote_integer_type(values, wire.MYSQL_TYPE_LONGLONG)
         if base in {"FLOAT", "REAL"}:
             return wire.MYSQL_TYPE_FLOAT
         if base == "DOUBLE":
@@ -398,6 +666,8 @@ def _column_type(rows: list[tuple], index: int, declared_type: str | None = None
             return wire.MYSQL_TYPE_BLOB
         if base in {"DATE", "DATEV2"}:
             return wire.MYSQL_TYPE_DATE
+        if base == "TIME":
+            return wire.MYSQL_TYPE_TIME
         if base in {"DATETIME", "DATETIMEV2"}:
             return wire.MYSQL_TYPE_DATETIME
         return wire.MYSQL_TYPE_VAR_STRING

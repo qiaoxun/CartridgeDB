@@ -233,13 +233,15 @@ class DorisSession:
             raise DorisError(str(exc), code=1105) from None
 
     def execute(self, statement: str, *, max_rows: int | None = None,
-                max_bytes: int | None = None, timeout: float | None = 30.0) -> Result:
+                max_bytes: int | None = None, timeout: float | None = 30.0,
+                parameters: tuple | list | None = None) -> Result:
         if timeout is not None:
             deadline = time.monotonic() + max(0.0, timeout)
             self.conn.set_progress_handler(
                 lambda: int(time.monotonic() >= deadline), 1000)
         try:
-            result = execute(self, statement, max_rows=max_rows, max_bytes=max_bytes)
+            result = execute(self, statement, max_rows=max_rows, max_bytes=max_bytes,
+                             parameters=parameters)
             return _bound_result(result, max_rows, max_bytes)
         finally:
             if timeout is not None:

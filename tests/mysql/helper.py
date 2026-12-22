@@ -12,14 +12,14 @@ import socket
 import struct
 import sys
 import tempfile
+from typing import Self
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from server.daemon import Server  # noqa: E402
-from server.mysql import MySQLMiddleware  # noqa: E402
-from server.mysql import auth, wire  # noqa: E402
+from server.daemon import Server
+from server.mysql import MySQLMiddleware, auth, wire
 
 
 class AuthError(Exception):
@@ -83,7 +83,7 @@ def _parse_column(payload: bytes) -> tuple[str, int]:
         value, offset = wire.read_lenenc_str(payload, offset)
         values.append(value)
     offset += 1  # 0x0c
-    charset, length = struct.unpack_from("<HI", payload, offset)
+    _charset, _length = struct.unpack_from("<HI", payload, offset)
     offset += 6
     type_code = payload[offset]
     return values[4] or "", type_code
@@ -133,10 +133,12 @@ class MyClient:
         self.sock = socket.create_connection((host, port), timeout=5)
         self.io = wire.PacketIO(self.sock)
         self.capabilities = 0
+        self.prepared_parameter_metadata: list[tuple[str, int]] = []
+        self.prepared_result_metadata: list[tuple[str, int]] = []
 
     # ------------------------------------------------------------ 握手
 
-    def handshake(self) -> "MyClient":
+    def handshake(self) -> MyClient:
         payload = self.io.read_packet()
         if payload[0] != 0x0A:
             raise AuthError(f"不是 HandshakeV10：{payload[0]}")
@@ -285,17 +287,22 @@ class MyClient:
         statement_id = struct.unpack_from("<I", payload, 1)[0]
         columns = struct.unpack_from("<H", payload, 5)[0]
         params = struct.unpack_from("<H", payload, 7)[0]
+        self.prepared_parameter_metadata = []
+        self.prepared_result_metadata = []
         for _ in range(params):
-            self.io.read_packet()
+            self.prepared_parameter_metadata.append(
+                _parse_column(self.io.read_packet()))
         if params:
             self.io.read_packet()
         for _ in range(columns):
-            self.io.read_packet()
+            self.prepared_result_metadata.append(
+                _parse_column(self.io.read_packet()))
         if columns:
             self.io.read_packet()
         return statement_id, params
 
-    def execute(self, statement_id: int, values: list) -> QueryResult:
+    def execute(self, statement_id: int, values: list, *,
+                send_types: bool = True) -> QueryResult:
         payload = bytearray(b"\x17")
         payload += struct.pack("<I", statement_id)
         payload += b"\x00"
@@ -323,8 +330,10 @@ class MyClient:
                 types += struct.pack("<H", wire.MYSQL_TYPE_VAR_STRING)
                 encoded += wire.lenenc_int(len(raw)) + raw
         payload += bitmap
-        payload += b"\x01"
-        payload += types
+        if count:
+            payload += bytes([send_types])
+            if send_types:
+                payload += types
         payload += encoded
         self.io.reset()
         self.io.write_packet(bytes(payload))
@@ -349,7 +358,7 @@ class MyClient:
         except OSError:
             pass
 
-    def __enter__(self) -> "MyClient":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc) -> None:
@@ -381,7 +390,7 @@ class MyServer:
         self.server.shutdown()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def __enter__(self) -> "MyServer":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc) -> None:

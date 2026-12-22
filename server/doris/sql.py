@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -64,9 +64,27 @@ def first_keyword(statement: str) -> str:
     return tokens[0].value.upper() if tokens and tokens[0].kind == "word" else ""
 
 
+def _validate_select_subset(head: str, tokens: list[_Token]) -> None:
+    if head == "WITH" or any(
+            token.kind == "word" and token.value.upper() == "OVER" for token in tokens):
+        raise DorisError("DorisCompat v1 不支持 CTE 或窗口函数", code=1235,
+                         sqlstate="42000")
+    if head == "SELECT" and any(
+            token.kind == "word" and token.value.upper() in {
+                "UNION", "INTERSECT", "EXCEPT"} for token in tokens):
+        raise DorisError("DorisCompat v1 暂不支持集合查询",
+                         code=1235, sqlstate="42000")
+    if head == "SELECT" and sum(
+            token.kind == "word" and token.value.upper() == "SELECT"
+            for token in tokens) > 1:
+        raise DorisError("DorisCompat v1 暂不支持子查询或集合查询",
+                         code=1235, sqlstate="42000")
+
+
 def execute(session: DorisSession, statement: str, *,
             max_rows: int | None = None,
-            max_bytes: int | None = None) -> Result:
+            max_bytes: int | None = None,
+            parameters: Sequence | None = None) -> Result:
     text = statement.strip()
     if text.endswith(";"):
         text = text[:-1].rstrip()
@@ -80,6 +98,7 @@ def execute(session: DorisSession, statement: str, *,
 
     head = tokens[0].value.upper()
     second = tokens[1].value.upper() if len(tokens) > 1 and tokens[1].kind == "word" else ""
+    _validate_select_subset(head, tokens)
     if head == "CREATE" and second == "DATABASE":
         session.begin_if_needed()
         return _create_database(session, text)
@@ -141,22 +160,6 @@ def execute(session: DorisSession, statement: str, *,
     if head == "ROLLBACK" and re.fullmatch(r"(?is)ROLLBACK(?:\s+WORK)?", text):
         session.rollback()
         return Result([], [])
-    if head in {"BEGIN", "COMMIT", "ROLLBACK", "START"}:
-        raise DorisError("事务语句语法错误", code=1064, sqlstate="42000")
-    if head == "WITH" or any(
-            token.kind == "word" and token.value.upper() == "OVER" for token in tokens):
-        raise DorisError("DorisCompat v1 不支持 CTE 或窗口函数", code=1235,
-                         sqlstate="42000")
-    if head == "SELECT" and any(
-            token.kind == "word" and token.value.upper() in {
-                "UNION", "INTERSECT", "EXCEPT"} for token in tokens):
-        raise DorisError("DorisCompat v1 暂不支持集合查询",
-                         code=1235, sqlstate="42000")
-    if head == "SELECT" and sum(
-            token.kind == "word" and token.value.upper() == "SELECT"
-            for token in tokens) > 1:
-        raise DorisError("DorisCompat v1 暂不支持子查询或集合查询",
-                         code=1235, sqlstate="42000")
     if head == "SELECT":
         session.begin_if_needed()
         references_information_schema = any(
@@ -174,7 +177,7 @@ def execute(session: DorisSession, statement: str, *,
                     raise DorisError("查询超过时间限制", code=3024) from None
                 raise DorisError(str(exc), code=1105) from None
         return _execute_sqlite(session, text, max_rows=max_rows,
-                               max_bytes=max_bytes)
+                               max_bytes=max_bytes, parameters=parameters)
     if head == "INSERT":
         if any(token.kind == "word" and token.value.upper() == "RETURNING"
                for token in tokens):
@@ -182,7 +185,7 @@ def execute(session: DorisSession, statement: str, *,
                              code=1235, sqlstate="42000")
         _reject_sqlite_insert_conflict_syntax(tokens)
         session.begin_if_needed()
-        return _execute_sqlite(session, text)
+        return _execute_sqlite(session, text, parameters=parameters)
     raise DorisError(f"DorisCompat v1 暂不支持语句：{head}", code=1235,
                      sqlstate="42000")
 
@@ -1047,9 +1050,7 @@ def _rewrite_string_literals(statement: str) -> str:
     return "".join(parts)
 
 
-def _execute_sqlite(session: DorisSession, statement: str, *,
-                    max_rows: int | None = None,
-                    max_bytes: int | None = None) -> Result:
+def _rewrite_sqlite_statement(session: DorisSession, statement: str) -> str:
     _validate_like_patterns(statement)
     rewritten = _rewrite_string_literals(statement)
     if first_keyword(statement) == "SELECT":
@@ -1062,11 +1063,57 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
     rewritten = _rewrite_complex_access(session, rewritten)
     if first_keyword(statement) == "INSERT":
         rewritten = _rewrite_unique_key_insert(session, rewritten)
-    rewritten = _rewrite_table_references(
+    return _rewrite_table_references(
         session, rewritten, {"FROM", "JOIN", "INTO"})
+
+
+def describe_select(session: DorisSession, statement: str,
+                    parameter_count: int) -> Result:
+    """Return SELECT metadata without fetching rows or starting a transaction."""
+    text = statement.strip().removesuffix(";").rstrip()
+    tokens = _tokens(text)
+    _validate_select_subset(first_keyword(text), tokens)
+    rewritten = _rewrite_sqlite_statement(session, text)
+    try:
+        cursor = session.conn.execute(
+            f"SELECT * FROM ({rewritten}) LIMIT 0", (0,) * parameter_count)
+        columns = [str(column[0]) for column in cursor.description or ()]
+        cursor.close()
+    except sqlite3.Error as exc:
+        raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+    return Result(columns, [], column_types=_infer_projection_types(
+        session, text, columns))
+
+
+def validate_prepared_insert(session: DorisSession, statement: str,
+                             parameter_count: int) -> None:
+    """Compile an INSERT with EXPLAIN so PREPARE never applies its writes."""
+    text = statement.strip().removesuffix(";").rstrip()
+    tokens = _tokens(text)
+    if any(token.kind == "word" and token.value.upper() == "RETURNING"
+           for token in tokens):
+        raise DorisError("DorisCompat v1 不支持 INSERT RETURNING",
+                         code=1235, sqlstate="42000")
+    _reject_sqlite_insert_conflict_syntax(tokens)
+    rewritten = _rewrite_sqlite_statement(session, text)
+    try:
+        cursor = session.conn.execute(
+            f"EXPLAIN {rewritten}", (0,) * parameter_count)
+        cursor.close()
+    except sqlite3.Error as exc:
+        raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+
+
+def _execute_sqlite(session: DorisSession, statement: str, *,
+                    max_rows: int | None = None,
+                    max_bytes: int | None = None,
+                    parameters: Sequence | None = None) -> Result:
+    rewritten = _rewrite_sqlite_statement(session, statement)
+    bindings = tuple(parameters or ())
     try:
         if max_bytes is not None and first_keyword(statement) == "SELECT":
-            probe = session.conn.execute(f"SELECT * FROM ({rewritten}) LIMIT 0")
+            probe = session.conn.execute(
+                f"SELECT * FROM ({rewritten}) LIMIT 0", bindings)
             column_count = len(probe.description or ())
             probe.close()
             if column_count and _has_nested_select(rewritten):
@@ -1079,7 +1126,7 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
                 raise DorisError(
                     "包含筛选、连接、分组、排序或计算表达式的查询最多返回 4 列",
                     code=1235, sqlstate="42000")
-        cursor = session.conn.execute(rewritten)
+        cursor = session.conn.execute(rewritten, bindings)
         if cursor.description is not None:
             names = [str(column[0]) for column in cursor.description]
             rows, truncated = _fetch_rows(cursor, max_rows, max_bytes)
@@ -1087,6 +1134,8 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
             return Result(names, rows, truncated=truncated, column_types=column_types)
         return Result([], [], affected_rows=max(0, int(cursor.rowcount)),
                       last_insert_id=int(cursor.lastrowid or 0))
+    except DorisError:
+        raise
     except sqlite3.Error as exc:
         message = str(exc)
         if "interrupted" in message.lower():
@@ -1815,8 +1864,14 @@ def _infer_expression_type(expression: str, tables, aliases) -> str | None:
         return source_type
     if len(tokens) == 1 and tokens[0].kind == "string":
         return "VARCHAR"
-    if re.fullmatch(r"[+-]?\d+", expression):
-        return "INT"
+    integer_literal = re.fullmatch(r"[+-]?\d+", expression)
+    if integer_literal:
+        value = int(expression)
+        if -(1 << 31) <= value < (1 << 31):
+            return "INT"
+        if -(1 << 63) <= value < (1 << 63):
+            return "BIGINT"
+        return "DOUBLE"
     if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", expression):
         return "DOUBLE"
     if head in {"DATABASE", "VERSION", "JSON_EXTRACT", "GET_JSON_STRING"}:

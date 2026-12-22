@@ -46,18 +46,20 @@
 
 ### 1.2 MySQL prepared statements
 
-- [ ] Implement per-session statement IDs and lifecycle state.
-- [ ] Implement `COM_STMT_PREPARE`, including placeholder counting outside comments/literals and parameter/result metadata.
-- [ ] Implement `COM_STMT_EXECUTE` null bitmap, type codes, signedness, repeated execution, and bound values.
-- [ ] Implement binary result rows and declared Doris/MySQL column types.
-- [ ] Implement `COM_STMT_SEND_LONG_DATA`, `COM_STMT_RESET`, and `COM_STMT_CLOSE` semantics.
-- [ ] Preserve bound parameters through every SQL rewrite; never interpolate values.
-- [ ] Release prepared statements on reset and disconnect.
-- [ ] Add real `mysql_async` integration tests using unchanged USL query shapes.
+- [x] Implement per-session statement IDs and lifecycle state.
+- [x] Implement `COM_STMT_PREPARE`, including placeholder counting outside comments/literals and parameter/result metadata.
+- [x] Implement `COM_STMT_EXECUTE` null bitmap, type codes, signedness, repeated execution, and bound values for SELECT/INSERT.
+- [x] Implement binary result rows and declared Doris/MySQL column types for the supported types.
+- [x] Implement `COM_STMT_SEND_LONG_DATA`, `COM_STMT_RESET`, and `COM_STMT_CLOSE` semantics.
+- [x] Preserve bound parameters through supported SQL rewrites; never interpolate values.
+- [x] Release prepared statements on reset and disconnect.
+- [ ] Add an unchanged `mysql_async` integration test from an SQLiteAnything-owned USL harness; current tests exercise the raw MySQL wire protocol.
+- [ ] Extend prepared execution to UPDATE/DELETE after Milestones 2.2 and 2.3.
+- [ ] Add bound `LIKE ?` and related predicates under Task 1.3.
 
-**Files:** `server/doris/core.py`, `server/mysql/wire.py`, new `server/doris/prepared.py`, `server/doris/session.py`, tests under `tests/doris/` and `tests/usl/`.
+**Files:** `server/doris/core.py`, `server/mysql/wire.py`, new `server/doris/prepared.py`, `server/doris/session.py`, `server/doris/sql.py`, `tests/doris/test_protocol.py`, `tests/mysql/helper.py`.
 
-**Acceptance:** USL `mysql_async::exec`, `exec_first`, and `exec_drop` work for SELECT, INSERT, UPDATE, and DELETE without connection poisoning.
+**Acceptance so far:** Raw-wire tests cover prepare/execute lifecycle and SELECT/INSERT behavior, but unchanged Rust `mysql_async` integration remains unverified. Full USL acceptance remains open until the external client harness is added and UPDATE/DELETE support lands.
 
 ### 1.3 Parameterized predicates
 

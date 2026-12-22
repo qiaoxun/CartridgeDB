@@ -538,14 +538,481 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
-    def test_prepared_statement_is_rejected_without_closing_connection(self) -> None:
+    def test_prepared_select_metadata_parameter_count_and_bound_execution(self) -> None:
         with DorisServer() as server:
             client = server.connect()
             try:
+                statement_id, count = client.prepare(
+                    "SELECT ? AS value /* ? */ -- ?\n, '?' AS literal")
+                self.assertEqual(count, 1)
+                self.assertEqual(client.prepared_parameter_metadata, [
+                    ("?", wire.MYSQL_TYPE_VAR_STRING)])
+                self.assertEqual(client.prepared_result_metadata, [
+                    ("value", wire.MYSQL_TYPE_VAR_STRING),
+                    ("literal", wire.MYSQL_TYPE_VAR_STRING)])
+                result = client.execute(statement_id, ["bound"])
+                self.assertEqual(result.rows, [["bound", "?"]])
+                self.assertEqual(client.query("SELECT 1").rows, [["1"]])
+            finally:
+                client.close()
+
+    def test_prepared_insert_select_and_repeated_execution(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE events (id BIGINT, label VARCHAR(20)) "
+                    "DUPLICATE KEY(id)")
+                statement_id, count = client.prepare(
+                    "INSERT INTO events VALUES (?, ?)")
+                self.assertEqual(count, 2)
+                self.assertEqual(client.execute(statement_id, [1, "alpha"]).affected, 1)
+                self.assertEqual(client.execute(statement_id, [2, "beta"]).affected, 1)
+                select_id, _ = client.prepare(
+                    "SELECT id, label FROM events WHERE id = ?")
+                self.assertEqual(client.execute(select_id, [2]).rows, [[2, "beta"]])
+                self.assertEqual(
+                    client.execute(select_id, [1], send_types=False).rows,
+                    [[1, "alpha"]])
+            finally:
+                client.close()
+
+    def test_prepared_zero_parameters_and_values_are_bound_not_interpolated(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                statement_id, count = client.prepare("SELECT 1 AS answer")
+                self.assertEqual(count, 0)
+                self.assertEqual(client.execute(statement_id, []).rows, [[1]])
+                bound_id, _ = client.prepare("SELECT ? AS value")
+                self.assertEqual(
+                    client.execute(bound_id, ["' OR 1=1 --"]).rows,
+                    [["' OR 1=1 --"]])
+            finally:
+                client.close()
+
+    def test_prepared_null_and_malformed_parameters(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                statement_id, _ = client.prepare("SELECT ? AS value")
+                self.assertEqual(client.execute(statement_id, [None]).rows, [[None]])
+                client.io.reset()
+                client.io.write_packet(
+                    bytes([wire.COM_STMT_EXECUTE]) + struct.pack("<I", statement_id)
+                    + b"\x00\x01\x00\x00\x00\x00")
+                malformed = client.io.read_packet()
+                self.assertEqual(malformed[0], 0xFF)
+                self.assertEqual(struct.unpack_from("<H", malformed, 1)[0], 1210)
+                unsupported = (bytes([wire.COM_STMT_EXECUTE])
+                               + struct.pack("<IBI", statement_id, 0, 1)
+                               + b"\x00\x01\xff\x00")
+                client.io.reset()
+                client.io.write_packet(unsupported)
+                unsupported_error = client.io.read_packet()
+                self.assertEqual(unsupported_error[0], 0xFF)
+                self.assertEqual(struct.unpack_from("<H", unsupported_error, 1)[0],
+                                 1235)
+                self.assertEqual(client.query("SELECT 1").rows, [["1"]])
+            finally:
+                client.close()
+
+    def test_prepared_reset_close_unknown_ids_and_session_isolation(self) -> None:
+        with DorisServer() as server:
+            first = server.connect()
+            second = server.connect()
+            try:
+                first_id, _ = first.prepare("SELECT ?")
+                with self.assertRaises(QueryError) as isolated:
+                    second.execute(first_id, [1])
+                self.assertEqual(isolated.exception.code, 1243)
+                second_id, _ = second.prepare("SELECT ?")
+                self.assertEqual(second.execute(second_id, [8]).rows, [[8]])
+                with self.assertRaises(QueryError) as unknown:
+                    first.execute(9999, [])
+                self.assertEqual(unknown.exception.code, 1243)
+                first.io.reset()
+                first.io.write_packet(bytes([wire.COM_STMT_RESET])
+                                      + struct.pack("<I", first_id))
+                self.assertEqual(first.io.read_packet()[0], 0x00)
+                self.assertEqual(first.execute(first_id, [7]).rows, [[7]])
+                first.io.reset()
+                first.io.write_packet(bytes([wire.COM_STMT_CLOSE])
+                                      + struct.pack("<I", first_id))
+                with self.assertRaises(QueryError):
+                    first.execute(first_id, [7])
+                self.assertEqual(second.execute(second_id, [8]).rows, [[8]])
+            finally:
+                first.close()
+                second.close()
+
+    def test_prepared_long_data_execute_and_reset(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                statement_id, _ = client.prepare("SELECT ? AS payload")
+                client.io.reset()
+                client.io.write_packet(
+                    bytes([wire.COM_STMT_SEND_LONG_DATA])
+                    + struct.pack("<IH", statement_id, 0) + b"payload")
+                execute = (bytes([wire.COM_STMT_EXECUTE])
+                           + struct.pack("<IBI", statement_id, 0, 1)
+                           + b"\x00\x01"
+                           + struct.pack("<H", wire.MYSQL_TYPE_VAR_STRING))
+                client.io.reset()
+                client.io.write_packet(execute)
+                result = client._read_result(binary=True)
+                self.assertEqual(result.rows, [["payload"]])
+
+                client.io.reset()
+                client.io.write_packet(bytes([wire.COM_STMT_SEND_LONG_DATA])
+                                       + struct.pack("<IH", statement_id, 0)
+                                       + b"discarded")
+                client.io.reset()
+                client.io.write_packet(bytes([wire.COM_STMT_RESET])
+                                       + struct.pack("<I", statement_id))
+                self.assertEqual(client.io.read_packet()[0], 0x00)
+                self.assertEqual(
+                    client.execute(statement_id, ["normal"]).rows,
+                    [["normal"]])
+            finally:
+                client.close()
+
+    def test_reset_connection_releases_prepared_statement_ids(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                statement_id, _ = client.prepare("SELECT ?")
+                client.reset_connection()
                 with self.assertRaises(QueryError) as raised:
-                    client.prepare("SELECT 1")
-                self.assertEqual(raised.exception.code, 1235)
-                client.ping()
+                    client.execute(statement_id, [1])
+                self.assertEqual(raised.exception.code, 1243)
+            finally:
+                client.close()
+
+    def test_prepared_insert_is_validated_without_mutation(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                with self.assertRaises(QueryError) as missing_table:
+                    client.prepare("INSERT INTO missing VALUES (?)")
+                self.assertEqual(missing_table.exception.code, 1146)
+                client.query("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+                with self.assertRaises(QueryError) as returning:
+                    client.prepare(
+                        "INSERT INTO events VALUES (?) RETURNING id")
+                self.assertEqual(returning.exception.code, 1235)
+                self.assertEqual(client.query("SELECT id FROM events").rows, [])
+            finally:
+                client.close()
+
+    def test_prepared_statement_memory_is_bounded_per_connection(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                with mock.patch("server.doris.core.MAX_PREPARED_STATEMENTS", 1):
+                    statement_id, _ = client.prepare("SELECT 1")
+                    with self.assertRaises(QueryError) as too_many:
+                        client.prepare("SELECT 2")
+                    self.assertEqual(too_many.exception.code, 1461)
+                    self.assertEqual(client.execute(statement_id, []).rows, [[1]])
+                with mock.patch("server.doris.core.MAX_PREPARED_SQL_BYTES", 5):
+                    with self.assertRaises(QueryError) as too_large:
+                        client.prepare("SELECT 123")
+                    self.assertEqual(too_large.exception.code, 1461)
+            finally:
+                client.close()
+
+    def test_prepared_long_data_has_a_connection_wide_limit(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                first_id, _ = client.prepare("SELECT ?")
+                second_id, _ = client.prepare("SELECT ?")
+                with mock.patch("server.doris.core.MAX_PREPARED_LONG_DATA_BYTES", 256):
+                    client.io.reset()
+                    client.io.write_packet(
+                        bytes([wire.COM_STMT_SEND_LONG_DATA])
+                        + struct.pack("<IH", first_id, 0) + b"1234")
+                    client.io.reset()
+                    client.io.write_packet(
+                        bytes([wire.COM_STMT_SEND_LONG_DATA])
+                        + struct.pack("<IH", second_id, 0) + b"x")
+                    execute = (bytes([wire.COM_STMT_EXECUTE])
+                               + struct.pack("<IBI", second_id, 0, 1)
+                               + b"\x00\x01"
+                               + struct.pack("<H", wire.MYSQL_TYPE_VAR_STRING))
+                    client.io.reset()
+                    client.io.write_packet(execute)
+                    over_limit = client.io.read_packet()
+                    self.assertEqual(over_limit[0], 0xFF)
+                    self.assertEqual(struct.unpack_from("<H", over_limit, 1)[0],
+                                     1406)
+            finally:
+                client.close()
+
+    def test_prepared_time_parameters_and_binary_time_results(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE moments (id INT, value TIME) DUPLICATE KEY(id)")
+                client.query("INSERT INTO moments VALUES (1, '49:02:03.123456')")
+                select_id, _ = client.prepare(
+                    "SELECT value FROM moments WHERE id = ?")
+                self.assertEqual(client.prepared_result_metadata[0][1],
+                                 wire.MYSQL_TYPE_TIME)
+                result = client.execute(select_id, [1])
+                self.assertEqual(result.column_types, [wire.MYSQL_TYPE_TIME])
+                self.assertEqual(result.rows, [["49:02:03.123456"]])
+
+                time_id, _ = client.prepare("SELECT ? AS value, ? AS extra")
+                with self.assertRaises(ValueError):
+                    wire.encode_binary_value("839:00:00", wire.MYSQL_TYPE_TIME)
+                with self.assertRaises(ValueError):
+                    wire.decode_binary_value(
+                        b"\x08" + struct.pack("<BI3B", 0, 35, 0, 0, 0),
+                        0, wire.MYSQL_TYPE_TIME)
+                values = [
+                    (0, 0, 12, 34, 56, 0, "12:34:56"),
+                    (1, 2, 1, 2, 3, 123456, "-49:02:03.123456"),
+                ]
+                for sign, days, hour, minute, second, micros, expected in values:
+                    with self.subTest(expected=expected):
+                        payload = (bytes([wire.COM_STMT_EXECUTE])
+                                   + struct.pack("<IBI", time_id, 0, 1)
+                                   + b"\x00\x01"
+                                   + struct.pack("<HH", wire.MYSQL_TYPE_TIME,
+                                                 wire.MYSQL_TYPE_LONGLONG))
+                        if micros:
+                            payload += b"\x0c" + struct.pack(
+                                "<BI3BI", sign, days, hour, minute, second, micros)
+                        else:
+                            payload += b"\x08" + struct.pack(
+                                "<BI3B", sign, days, hour, minute, second)
+                        payload += struct.pack("<q", 7)
+                        client.io.reset()
+                        client.io.write_packet(payload)
+                        self.assertEqual(
+                            client._read_result(binary=True).rows, [[expected, 7]])
+            finally:
+                client.close()
+
+    def test_prepared_datetime_fractional_seconds_round_trip(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE moments (id INT, value DATETIME) DUPLICATE KEY(id)")
+                client.query(
+                    "INSERT INTO moments VALUES (1, '2024-02-03 04:05:06.123456')")
+                statement_id, _ = client.prepare(
+                    "SELECT value FROM moments WHERE id = ?")
+                self.assertEqual(client.prepared_result_metadata[0][1],
+                                 wire.MYSQL_TYPE_DATETIME)
+                self.assertEqual(
+                    client.execute(statement_id, [1]).rows,
+                    [["2024-02-03 04:05:06.123456"]])
+
+                parameter_id, _ = client.prepare("SELECT ? AS value, ? AS extra")
+                datetime_value = (
+                    bytes([wire.COM_STMT_EXECUTE])
+                    + struct.pack("<IBI", parameter_id, 0, 1)
+                    + b"\x00\x01"
+                    + struct.pack("<HH", wire.MYSQL_TYPE_DATETIME,
+                                  wire.MYSQL_TYPE_LONGLONG)
+                    + b"\x0b"
+                    + struct.pack("<HBBBBBI", 2024, 2, 3, 4, 5, 6, 123456)
+                    + struct.pack("<q", 9)
+                )
+                client.io.reset()
+                client.io.write_packet(datetime_value)
+                self.assertEqual(
+                    client._read_result(binary=True).rows,
+                    [["2024-02-03 04:05:06.123456", 9]])
+            finally:
+                client.close()
+
+    def test_empty_long_data_entries_count_toward_memory_limit(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                statement_id, _ = client.prepare("SELECT ?, ?")
+                with mock.patch("server.doris.core.MAX_PREPARED_LONG_DATA_BYTES", 128):
+                    for parameter in (0, 1):
+                        client.io.reset()
+                        client.io.write_packet(
+                            bytes([wire.COM_STMT_SEND_LONG_DATA])
+                            + struct.pack("<IH", statement_id, parameter))
+                    execute = (bytes([wire.COM_STMT_EXECUTE])
+                               + struct.pack("<IBI", statement_id, 0, 1)
+                               + b"\x00\x01"
+                               + struct.pack("<HH", wire.MYSQL_TYPE_VAR_STRING,
+                                             wire.MYSQL_TYPE_VAR_STRING))
+                    client.io.reset()
+                    client.io.write_packet(execute)
+                    raised = client.io.read_packet()
+                    self.assertEqual(raised[0], 0xFF)
+                    self.assertEqual(struct.unpack_from("<H", raised, 1)[0], 1406)
+            finally:
+                client.close()
+
+    def test_prepared_date_parameter_round_trips_as_date(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE calendar (id INT, value DATE) DUPLICATE KEY(id)")
+                statement_id, _ = client.prepare(
+                    "INSERT INTO calendar VALUES (?, ?)")
+                payload = (bytes([wire.COM_STMT_EXECUTE])
+                           + struct.pack("<IBI", statement_id, 0, 1)
+                           + b"\x00\x01"
+                           + struct.pack("<HH", wire.MYSQL_TYPE_LONG, wire.MYSQL_TYPE_DATE)
+                           + struct.pack("<i", 1)
+                           + b"\x04"
+                           + struct.pack("<HBB", 2024, 2, 3))
+                client.io.reset()
+                client.io.write_packet(payload)
+                self.assertEqual(client.io.read_packet()[0], 0x00)
+                select_id, _ = client.prepare(
+                    "SELECT value FROM calendar WHERE id = ?")
+                self.assertEqual(client.prepared_result_metadata[0][1],
+                                 wire.MYSQL_TYPE_DATE)
+                self.assertEqual(
+                    client.execute(select_id, [1]).rows, [["2024-02-03"]])
+            finally:
+                client.close()
+
+    def test_prepared_binary_result_rejects_invalid_stored_date(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE calendar (id INT, value DATE) DUPLICATE KEY(id)")
+                client.query("INSERT INTO calendar VALUES (1, '2024-02-31')")
+                statement_id, _ = client.prepare(
+                    "SELECT value FROM calendar WHERE id = ?")
+                with self.assertRaises(QueryError) as raised:
+                    client.execute(statement_id, [1])
+                self.assertEqual(raised.exception.code, 1210)
+            finally:
+                client.close()
+
+    def test_prepared_binary_result_rejects_malformed_date_suffix(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE calendar (id INT, value DATE) DUPLICATE KEY(id)")
+                client.query("INSERT INTO calendar VALUES (1, '2024-02-03-99')")
+                statement_id, _ = client.prepare(
+                    "SELECT value FROM calendar WHERE id = ?")
+                with self.assertRaises(QueryError) as raised:
+                    client.execute(statement_id, [1])
+                self.assertEqual(raised.exception.code, 1210)
+            finally:
+                client.close()
+
+    def test_prepared_binary_date_rejects_malformed_suffix(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE calendar (id INT, value DATE) DUPLICATE KEY(id)")
+                client.query("INSERT INTO calendar VALUES (1, '2024-02-03 garbage')")
+                statement_id, _ = client.prepare(
+                    "SELECT value FROM calendar WHERE id = ?")
+                with self.assertRaises(QueryError) as raised:
+                    client.execute(statement_id, [1])
+                self.assertEqual(raised.exception.code, 1210)
+            finally:
+                client.close()
+
+    def test_prepared_insert_rejects_invalid_date_and_datetime_fields(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE moments (id INT, day DATE, value DATETIME) "
+                    "DUPLICATE KEY(id)")
+                statement_id, _ = client.prepare(
+                    "INSERT INTO moments VALUES (?, ?, ?)")
+                cases = (
+                    (1, (2024, 13, 1), (2024, 2, 3, 4, 5, 6)),
+                    (2, (2024, 2, 3), (2024, 2, 3, 24, 0, 0)),
+                )
+                for row_id, date_fields, datetime_fields in cases:
+                    payload = (
+                        bytes([wire.COM_STMT_EXECUTE])
+                        + struct.pack("<IBI", statement_id, 0, 1)
+                        + b"\x00\x01"
+                        + struct.pack("<HHH", wire.MYSQL_TYPE_LONG,
+                                      wire.MYSQL_TYPE_DATE,
+                                      wire.MYSQL_TYPE_DATETIME)
+                        + struct.pack("<i", row_id)
+                        + b"\x04" + struct.pack("<HBB", *date_fields)
+                        + b"\x07" + struct.pack("<HBBBBB", *datetime_fields)
+                    )
+                    client.io.reset()
+                    client.io.write_packet(payload)
+                    error = client.io.read_packet()
+                    self.assertEqual(error[0], 0xFF)
+                    self.assertEqual(struct.unpack_from("<H", error, 1)[0], 1210)
+                self.assertEqual(client.query("SELECT id FROM moments").rows, [])
+            finally:
+                client.close()
+
+    def test_prepared_integer_results_promote_when_sqlite_value_exceeds_declared_width(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE values_table (id INT, small_value TINYINT) "
+                    "DUPLICATE KEY(id)")
+                client.query("INSERT INTO values_table VALUES (1, 200)")
+                statement_id, _ = client.prepare(
+                    "SELECT small_value FROM values_table WHERE id = ?")
+                result = client.execute(statement_id, [1])
+                self.assertEqual(result.column_types, [wire.MYSQL_TYPE_SHORT])
+                self.assertEqual(result.rows, [[200]])
+                literal_id, _ = client.prepare("SELECT 2147483648 AS wide_value")
+                self.assertEqual(client.prepared_result_metadata[0][1],
+                                 wire.MYSQL_TYPE_LONGLONG)
+                literal = client.execute(literal_id, [])
+                self.assertEqual(literal.column_types, [wire.MYSQL_TYPE_LONGLONG])
+                self.assertEqual(literal.rows, [[2_147_483_648]])
+            finally:
+                client.close()
+
+    def test_prepared_protocol_rejects_future_update_delete(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                for sql in ("UPDATE t SET x = ?", "DELETE FROM t WHERE x = ?"):
+                    with self.subTest(sql=sql), self.assertRaises(QueryError) as raised:
+                        client.prepare(sql)
+                    self.assertEqual(raised.exception.code, 1235)
             finally:
                 client.close()
 

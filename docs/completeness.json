@@ -309,13 +309,13 @@
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
       "summary": "MySQL 文本协议的本地 Doris 子集；多逻辑库、Duplicate Key、带本地原子整行替换的 Unique Key、分析 SQL 和 JSON 文本复合类型。",
-      "tests": 116,
+      "tests": 135,
       "parity": 1,
       "capabilities": [
         {
           "name": "协议连接与鉴权",
           "status": "partial",
-          "note": "PyMySQL 文本协议已验证；9030 默认端口；本机默认无鉴权，非 loopback 必须配置非空密码的 mysql_native_password"
+          "note": "PyMySQL 文本协议和 MySQL COM_STMT SELECT/INSERT 子集已验证；9030 默认端口；本机默认无鉴权，非 loopback 必须配置非空密码的 mysql_native_password"
         },
         {
           "name": "事务与 autocommit",
@@ -351,7 +351,7 @@
       "gaps": [
         "服务端预处理语句、TLS、压缩",
         "Stream Load、Aggregate Key、BITMAP/HLL；Unique Key 的 partial updates、sequence columns、delete signs 和完整 Merge-on-Write 行为",
-        "UPDATE/DELETE、CTE、派生表子查询、UNION/INTERSECT/EXCEPT、窗口函数、服务端预处理语句",
+        "UPDATE/DELETE、prepared UPDATE/DELETE、游标/多结果集、CTE、派生表子查询、UNION/INTERSECT/EXCEPT、窗口函数",
         "USL storage-api 与高级 memory_block HTTP API",
         "HAVING/ORDER BY 不支持比较被 COALESCE 等函数包裹的 DECIMAL 聚合别名",
         "分布式存储、副本、分区管理、索引与 Rollup",
