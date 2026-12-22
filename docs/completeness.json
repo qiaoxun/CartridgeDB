@@ -308,8 +308,8 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、日期时间函数与有边界的原子 MODIFY COLUMN。",
-      "tests": 201,
+      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、日期时间与字符串函数、MurmurHash3、有边界的原子 MODIFY COLUMN。",
+      "tests": 207,
       "parity": 1,
       "capabilities": [
         {
@@ -346,6 +346,11 @@
           "name": "日期时间函数",
           "status": "partial",
           "note": "statement-stable NOW/CURRENT_TIMESTAMP；FROM_UNIXTIME 支持秒和有限 MySQL 格式码；TIMESTAMPDIFF/ADD 支持 USL 的秒到季度单位；Doris 顺序 DATE_TRUNC(datetime, unit)；固定 offset 默认 +08:00，未实现的格式/单位返回 NULL"
+        },
+        {
+          "name": "字符串与哈希函数",
+          "status": "partial",
+          "note": "兼容 LENGTH UTF-8 字节计数、LEFT/RIGHT 文本与二进制切片及对应 prepared 元数据、MURMUR_HASH3_64 x64_64 与 prepared BIGINT 元数据；SQLite LOWER 的非 ASCII 转换仍有差异"
         },
         {
           "name": "复杂类型",

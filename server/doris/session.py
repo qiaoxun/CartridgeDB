@@ -11,6 +11,7 @@ import time
 from decimal import Decimal, InvalidOperation, localcontext
 
 from .catalog import Catalog, ColumnMetadata, TableMetadata
+from .functions import doris_length, left, murmur_hash3_64, right
 from .sql import DorisError, Result, _value_size, execute
 
 INFORMATION_SCHEMA = "information_schema"
@@ -274,6 +275,10 @@ class DorisSession:
         conn.create_function("DATABASE", 0, lambda: self.database)
         conn.create_function("LAST_INSERT_ID", 0, lambda: self.last_insert_id)
         conn.create_function("VERSION", 0, lambda: "DorisCompat v1 (SQLiteAnything)")
+        conn.create_function("LENGTH", 1, doris_length)
+        conn.create_function("LEFT", 2, left)
+        conn.create_function("RIGHT", 2, right)
+        conn.create_function("MURMUR_HASH3_64", -1, murmur_hash3_64)
         conn.create_function("NOW", 0, self._current_timestamp)
         conn.create_function("CURRENT_TIMESTAMP", 0, self._current_timestamp)
         conn.create_function("DORIS_CURRENT_TIMESTAMP", 0, self._current_timestamp)

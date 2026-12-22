@@ -2803,6 +2803,19 @@ def _infer_expression_type(expression: str, tables, aliases) -> str | None:
     if head in {"NOW", "CURRENT_TIMESTAMP", "DORIS_CURRENT_TIMESTAMP",
                 "DATE_TRUNC", "TIMESTAMPADD"}:
         return "DATETIME"
+    if head in {"LEFT", "RIGHT"}:
+        if len(tokens) > 1 and tokens[1].value == "(":
+            arguments, _ = _parenthesized(expression, tokens[1].start)
+            if arguments:
+                input_type = _infer_expression_type(
+                    _split_top_level(arguments)[0].strip(), tables, aliases)
+                if input_type and _type_root(input_type) in {
+                        "BINARY", "VARBINARY", "BLOB", "TINYBLOB",
+                        "MEDIUMBLOB", "LONGBLOB"}:
+                    return "BLOB"
+        return "VARCHAR"
+    if head == "MURMUR_HASH3_64":
+        return "BIGINT"
     if head == "FROM_UNIXTIME":
         opening = next((index for index, token in enumerate(tokens)
                         if token.value == "("), None)

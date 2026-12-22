@@ -674,6 +674,54 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_string_functions_report_doris_result_types(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                statement_id, count = client.prepare(
+                    "SELECT LEFT(CAST(? AS VARCHAR), 2), "
+                    "RIGHT(CAST(? AS VARCHAR), 2), "
+                    "MURMUR_HASH3_64(CAST(? AS VARCHAR))")
+                self.assertEqual(count, 3)
+                self.assertEqual(client.prepared_result_metadata, [
+                    ("LEFT(CAST(? AS VARCHAR), 2)", wire.MYSQL_TYPE_VAR_STRING),
+                    ("RIGHT(CAST(? AS VARCHAR), 2)", wire.MYSQL_TYPE_VAR_STRING),
+                    ("MURMUR_HASH3_64(CAST(? AS VARCHAR))", wire.MYSQL_TYPE_LONGLONG),
+                ])
+                result = client.execute(statement_id, ["é🙂", "Aé🙂Z", "hello"])
+                self.assertEqual(result.rows, [["é🙂", "🙂Z", -3215607508166160593]])
+                self.assertEqual(
+                    client.execute(statement_id, [None, None, None]).rows,
+                    [[None, None, None]])
+
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE hash_inputs (value VARCHAR(20)) "
+                    "DUPLICATE KEY(value)")
+                client.query("INSERT INTO hash_inputs VALUES ('hello')")
+                generated_id, generated_count = client.prepare(
+                    "SELECT MURMUR_HASH3_64(CAST(value AS VARCHAR)) "
+                    "FROM hash_inputs")
+                self.assertEqual(generated_count, 0)
+                self.assertEqual(client.prepared_result_metadata[0][1],
+                                 wire.MYSQL_TYPE_LONGLONG)
+                self.assertEqual(client.execute(generated_id, []).rows,
+                                 [[-3215607508166160593]])
+
+                binary_id, binary_count = client.prepare(
+                    "SELECT LEFT(CAST(? AS BLOB), 2), "
+                    "RIGHT(CAST(? AS BLOB), 2)")
+                self.assertEqual(binary_count, 2)
+                self.assertEqual(client.prepared_result_metadata, [
+                    ("LEFT(CAST(? AS BLOB), 2)", wire.MYSQL_TYPE_BLOB),
+                    ("RIGHT(CAST(? AS BLOB), 2)", wire.MYSQL_TYPE_BLOB),
+                ])
+                binary_result = client.execute(binary_id, ["é🙂", "é🙂"])
+                self.assertEqual(binary_result.rows, [["é", b"\x99\x82"]])
+            finally:
+                client.close()
+
     def test_prepared_select_metadata_parameter_count_and_bound_execution(self) -> None:
         with DorisServer() as server:
             client = server.connect()

@@ -143,10 +143,12 @@ The behavior and regression tests are implemented, linted, reviewed, and committ
 
 ### 3.2 String and numeric functions
 
-- [ ] Verify and test `LOWER`, `CAST(... AS CHAR)`, `COALESCE`, `NULLIF`, `HEX`, `TRIM`, `LENGTH`, `FLOOR`, and `CASE` semantics.
-- [ ] Implement Doris-compatible `LEFT()` and `RIGHT()`.
-- [ ] Implement `MURMUR_HASH3_64()` deterministically.
-- [ ] Add NULL, Unicode, binary, overflow, and invalid-argument tests.
+- [x] Verified `LOWER`, `CAST(... AS CHAR)`, `COALESCE`, `NULLIF`, `HEX`, `TRIM`, `LENGTH`, `FLOOR`, and `CASE`; corrected `LENGTH` to Doris UTF-8 byte-count semantics, and documented SQLite's ASCII-only `LOWER` limitation.
+- [x] Implemented Doris-compatible `LEFT()` and `RIGHT()` for Unicode text and binary values, including NULL and zero/negative lengths; prepared metadata follows the inferred text/binary input type.
+- [x] Implemented deterministic `MURMUR_HASH3_64()` with x64_64 hashing, seed chaining, NULL propagation, and signed BIGINT output; official regression vectors and prepared metadata are tested.
+- [x] Added NULL, Unicode, binary, length-boundary, and official hash-vector tests. No dependencies added.
+
+Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://github.com/apache/doris/blob/38baec0c8aab34cdf813cdebbc2d987d26d2d7aa/docs/en/docs/sql-manual/sql-functions/hash-functions/murmur_hash3_64.md) and [implementation PR #14636](https://github.com/apache/doris/pull/14636). The description is paraphrased; the Python implementation is independently written.
 
 ### 3.3 Wider USL type declarations
 
