@@ -182,6 +182,10 @@ def execute(session: DorisSession, statement: str, *,
                 raise DorisError(str(exc), code=1105) from None
         return _execute_sqlite(session, text, max_rows=max_rows,
                                max_bytes=max_bytes, parameters=parameters)
+    if head == "UPDATE":
+        _update_statement_details(session, text)
+        session.begin_if_needed()
+        return _execute_sqlite(session, text, parameters=parameters)
     if head == "INSERT":
         if any(token.kind == "word" and token.value.upper() == "RETURNING"
                for token in tokens):
@@ -1174,10 +1178,166 @@ def _rewrite_string_literals(statement: str) -> str:
     return "".join(parts)
 
 
+def _update_statement_details(session: DorisSession, statement: str):
+    tokens = _tokens(statement)
+    if len(tokens) < 3 or tokens[0].value.upper() != "UPDATE":
+        raise DorisError("UPDATE 语法错误", code=1064, sqlstate="42000")
+    target_index = 1
+    if tokens[target_index].kind not in {"word", "identifier"}:
+        raise DorisError("UPDATE 目标表语法错误", code=1064, sqlstate="42000")
+    database = None
+    table_name = tokens[target_index].value
+    target_end_index = target_index
+    if (target_index + 2 < len(tokens) and tokens[target_index + 1].value == "."
+            and tokens[target_index + 2].kind in {"word", "identifier"}):
+        database = table_name
+        table_name = tokens[target_index + 2].value
+        target_end_index = target_index + 2
+
+    depth = 0
+    set_index = None
+    for index in range(target_end_index + 1, len(tokens)):
+        token = tokens[index]
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "SET"):
+            set_index = index
+            break
+    if set_index is None:
+        raise DorisError("UPDATE 缺少 SET", code=1064, sqlstate="42000")
+
+    target_modifiers = tokens[target_end_index + 1:set_index]
+    if any(token.kind == "word" and token.value.upper() == "PARTITION"
+           for token in tokens):
+        raise DorisError("DorisCompat v1 不支持分区 UPDATE", code=1235,
+                         sqlstate="42000")
+    if any(token.value == "," or token.kind == "word"
+           and token.value.upper() in {"JOIN", "FROM"}
+           for token in target_modifiers):
+        raise DorisError("DorisCompat v1 仅支持单表 UPDATE", code=1235,
+                         sqlstate="42000")
+    depth = 0
+    for token in tokens[set_index + 1:]:
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() in {"JOIN", "FROM"}):
+            raise DorisError("DorisCompat v1 仅支持单表 UPDATE", code=1235,
+                             sqlstate="42000")
+    if any(token.kind == "word" and token.value.upper() == "RETURNING"
+           for token in tokens[set_index + 1:]):
+        raise DorisError("DorisCompat v1 不支持 UPDATE RETURNING", code=1235,
+                         sqlstate="42000")
+
+    alias = table_name
+    if target_modifiers:
+        if (len(target_modifiers) == 1
+                and target_modifiers[0].kind in {"word", "identifier"}):
+            alias = target_modifiers[0].value
+        elif (len(target_modifiers) == 2
+              and target_modifiers[0].kind == "word"
+              and target_modifiers[0].value.upper() == "AS"
+              and target_modifiers[1].kind in {"word", "identifier"}):
+            alias = target_modifiers[1].value
+        else:
+            raise DorisError("UPDATE 目标表别名语法错误", code=1064,
+                             sqlstate="42000")
+    selected = _selected_database(session, database)
+    if selected.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    record = session.table_record(selected, table_name)
+    if record is None:
+        raise DorisError(f"表不存在：{selected}.{table_name}", code=1146,
+                         sqlstate="42S02")
+    target_end = tokens[target_end_index].end
+    replacement_end = (target_modifiers[-1].end if target_modifiers else target_end)
+    return (tokens[1].start, target_end, replacement_end, set_index,
+            selected, table_name, alias, record)
+
+
+def _rewrite_update_statement(session: DorisSession, statement: str) -> str:
+    (target_start, _target_end, replacement_end, set_index,
+     database, table_name, alias, record) = _update_statement_details(
+         session, statement)
+    tokens = _tokens(statement)
+    assignments = set()
+    depth = 0
+    segment_start = set_index + 1
+    for index in range(segment_start, len(tokens) + 1):
+        token = tokens[index] if index < len(tokens) else None
+        if token is not None and token.value == "(":
+            depth += 1
+        elif token is not None and token.value == ")":
+            depth = max(0, depth - 1)
+        boundary = (token is None or depth == 0 and (
+            token.value == "," or token.kind == "word"
+            and token.value.upper() in {"WHERE", "ORDER", "LIMIT"}))
+        if not boundary:
+            continue
+        end_index = index
+        equals = next((candidate for candidate in range(segment_start, end_index)
+                       if tokens[candidate].value == "="), None)
+        if equals is not None:
+            lhs = tokens[segment_start:equals]
+            if len(lhs) in {3, 5} and all(
+                    (part.kind in {"word", "identifier"} if offset % 2 == 0
+                     else part.value == ".")
+                    for offset, part in enumerate(lhs)):
+                qualifier_matches = (
+                    len(lhs) == 3 and lhs[0].value.casefold() in {
+                        alias.casefold(), table_name.casefold()}
+                    or len(lhs) == 5 and database is not None
+                    and lhs[0].value.casefold() == database.casefold()
+                    and lhs[2].value.casefold() == table_name.casefold())
+                if qualifier_matches:
+                    assignments.add(segment_start)
+        if token is not None and token.value == ",":
+            segment_start = index + 1
+        elif token is not None:
+            break
+
+    replacements = [(target_start, replacement_end,
+                     f"{_quote(record['physical'])} AS {_quote(alias)}")]
+    target_database = database.casefold() if database else None
+    for index, token in enumerate(tokens):
+        if token.start < replacement_end or token.kind not in {"word", "identifier"}:
+            continue
+        if (index + 4 < len(tokens)
+                and tokens[index + 1].value == "."
+                and tokens[index + 2].kind in {"word", "identifier"}
+                and tokens[index + 3].value == "."
+                and tokens[index + 4].kind in {"word", "identifier"}
+                and target_database == token.value.casefold()
+                and table_name.casefold() == tokens[index + 2].value.casefold()):
+            if index in assignments:
+                replacements.append((token.start, tokens[index + 3].end, ""))
+            else:
+                replacements.append((token.start, tokens[index + 2].end,
+                                     _quote(alias)))
+        elif (index + 2 < len(tokens)
+              and tokens[index + 1].value == "."
+              and tokens[index + 2].kind in {"word", "identifier"}
+              and token.value.casefold() in {
+                  alias.casefold(), table_name.casefold()}):
+            if index in assignments:
+                replacements.append((token.start, tokens[index + 1].end, ""))
+            elif token.value.casefold() != alias.casefold():
+                replacements.append((token.start, token.end, _quote(alias)))
+    return _apply_replacements(statement, replacements)
+
+
 def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
                               bound_parameters: bool = False) -> str:
     _validate_like_patterns(statement, bound_parameters=bound_parameters)
     rewritten = _rewrite_string_literals(statement)
+    if first_keyword(statement) == "UPDATE":
+        rewritten = _rewrite_update_statement(session, rewritten)
     if first_keyword(statement) == "SELECT":
         rewritten = _rewrite_database_qualified_columns(session, rewritten)
     if first_keyword(statement) == "INSERT":
@@ -1222,6 +1382,21 @@ def validate_prepared_insert(session: DorisSession, statement: str,
                          code=1235, sqlstate="42000")
     _reject_sqlite_insert_conflict_syntax(tokens)
     rewritten = _rewrite_sqlite_statement(session, text)
+    try:
+        cursor = session.conn.execute(
+            f"EXPLAIN {rewritten}", (0,) * parameter_count)
+        cursor.close()
+    except sqlite3.Error as exc:
+        raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+
+
+def validate_prepared_update(session: DorisSession, statement: str,
+                             parameter_count: int) -> None:
+    """Compile an UPDATE with EXPLAIN so PREPARE never applies its writes."""
+    text = statement.strip().removesuffix(";").rstrip()
+    _update_statement_details(session, text)
+    rewritten = _rewrite_sqlite_statement(
+        session, text, bound_parameters=True)
     try:
         cursor = session.conn.execute(
             f"EXPLAIN {rewritten}", (0,) * parameter_count)
@@ -1520,6 +1695,11 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
                       last_insert_id=int(cursor.lastrowid or 0))
     except DorisError:
         raise
+    except sqlite3.IntegrityError as exc:
+        message = str(exc)
+        if "UNIQUE constraint failed" in message or "PRIMARY KEY" in message:
+            raise DorisError(message, code=1062, sqlstate="23000") from None
+        raise DorisError(message, code=1064, sqlstate="42000") from None
     except sqlite3.Error as exc:
         message = str(exc)
         if "interrupted" in message.lower():

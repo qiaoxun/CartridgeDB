@@ -723,6 +723,105 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(result.columns, ["answer"])
         self.assertEqual(result.rows, [(1,)])
 
+    def test_update_supports_unqualified_and_qualified_alias_targets(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE events (id INT, revision INT, label VARCHAR(32)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO events VALUES (1, 10, 'one'), (2, 20, 'two')")
+
+        unqualified = self.session.execute(
+            "UPDATE events SET revision = revision + 1 WHERE id = 1")
+        qualified = self.session.execute(
+            "UPDATE analytics.events t SET t.revision = t.revision + ?, "
+            "label = 't.id' WHERE t.id = ? /* t.revision */",
+            parameters=(5, 2))
+
+        self.assertEqual(unqualified.affected_rows, 1)
+        self.assertEqual(qualified.affected_rows, 1)
+        self.assertEqual(self.session.execute(
+            "SELECT id, revision, label FROM events ORDER BY id").rows,
+            [(1, 11, "one"), (2, 25, "t.id")])
+
+    def test_single_target_update_allows_scalar_subquery_from(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE events (id INT, value INT) DUPLICATE KEY(id)")
+        self.session.execute("CREATE TABLE source (id INT, value INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO events VALUES (1, 0)")
+        self.session.execute("INSERT INTO source VALUES (1, 99)")
+
+        result = self.session.execute(
+            "UPDATE events e SET value = (SELECT source.value FROM source "
+            "WHERE source.id = e.id) WHERE e.id = 1")
+
+        self.assertEqual(result.affected_rows, 1)
+        self.assertEqual(self.session.execute("SELECT value FROM events").rows, [(99,)])
+
+    def test_update_reports_matched_rows_and_zero_for_no_match(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE events (id INT, value INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO events VALUES (1, 7)")
+
+        matched = self.session.execute("UPDATE events SET value = 7 WHERE id = 1")
+        unmatched = self.session.execute("UPDATE events SET value = 8 WHERE id = 9")
+
+        self.assertEqual(matched.affected_rows, 1)
+        self.assertEqual(unmatched.affected_rows, 0)
+
+    def test_update_participates_in_commit_and_rollback(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE events (id INT, value INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO events VALUES (1, 10)")
+        self.session.execute("SET AUTOCOMMIT = 0")
+
+        self.session.execute("UPDATE events SET value = 20 WHERE id = 1")
+        self.session.execute("ROLLBACK")
+        self.assertEqual(self.session.execute("SELECT value FROM events").rows, [(10,)])
+        self.session.execute("UPDATE events SET value = 30 WHERE id = 1")
+        self.session.execute("COMMIT")
+        self.assertEqual(self.session.execute("SELECT value FROM events").rows, [(30,)])
+
+    def test_update_preserves_unique_key_and_rejects_conflicting_key_change(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE settings (id INT NOT NULL, value VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO settings VALUES (1, 'first'), (2, 'second')")
+
+        changed = self.session.execute(
+            "UPDATE settings SET value = 'renamed' WHERE id = 1")
+        moved = self.session.execute("UPDATE settings SET id = 3 WHERE id = 2")
+        with self.assertRaises(DorisError) as conflict:
+            self.session.execute("UPDATE settings SET id = 1 WHERE id = 3")
+        self.assertEqual(conflict.exception.code, 1062)
+
+        self.assertEqual(changed.affected_rows, 1)
+        self.assertEqual(moved.affected_rows, 1)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM settings ORDER BY id").rows,
+            [(1, "renamed"), (3, "second")])
+
+    def test_update_rejects_information_schema_multi_table_and_partition_forms(self) -> None:
+        with self.assertRaises(DorisError) as read_only:
+            self.session.execute(
+                "UPDATE information_schema.tables SET TABLE_NAME = 'x'")
+        self.assertEqual(read_only.exception.code, 1044)
+
+        for statement in (
+                ("UPDATE events e JOIN events other ON e.id = other.id "
+                 "SET e.value = 2"),
+                "UPDATE events, other SET value = 2",
+                "UPDATE events SET value = 2 FROM other",
+                "UPDATE events PARTITION (p0) SET value = 2"):
+            with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
+                self.session.execute(statement)
+            self.assertEqual(raised.exception.code, 1235)
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -87,11 +87,13 @@
 
 ### 2.2 `UPDATE`
 
-- [ ] Implement single-table `UPDATE` with qualified names and optional aliases.
-- [ ] Support prepared assignments, arithmetic such as `revision = revision + 1`, and `NOW()` values.
-- [ ] Rewrite Doris/MySQL alias syntax to valid SQLite without changing predicates.
-- [ ] Return accurate affected-row counts and participate in transactions.
-- [ ] Explicitly reject unsupported multi-table or partition updates.
+- [x] Implement single-table `UPDATE` with unqualified and database-qualified names and optional aliases.
+- [x] Support prepared assignment/predicate parameters and arithmetic such as `revision = revision + 1`.
+- [x] Rewrite Doris/MySQL alias syntax token-wise without changing predicates, literals, comments, or bound values.
+- [x] Return SQLite matched-row counts and participate in existing transaction commit/rollback behavior.
+- [x] Explicitly reject updates to `information_schema`, multi-table targets, top-level `UPDATE FROM`, partition, and `RETURNING` forms.
+
+`NOW()` is not required for these update shapes and remains a separate Milestone 3.1 item.
 
 ### 2.3 `DELETE`
 

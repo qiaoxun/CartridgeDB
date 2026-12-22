@@ -17,7 +17,12 @@ from ..version import __version__
 from .catalog import Catalog
 from .prepared import PreparedStatement, count_parameters
 from .session import DorisError, DorisSession, Result
-from .sql import describe_select, first_keyword, validate_prepared_insert
+from .sql import (
+    describe_select,
+    first_keyword,
+    validate_prepared_insert,
+    validate_prepared_update,
+)
 
 SERVER_VERSION = f"5.7.99-DorisCompat-v1-SQLiteAnything-{__version__}"
 AUTH_PLUGIN = auth.MYSQL_NATIVE_PASSWORD
@@ -322,15 +327,17 @@ class DorisHandler(Handler):
                 raise DorisError("prepared statement 连接内存上限已达到",
                                  code=1461, sqlstate="42000")
             head = first_keyword(statement)
-            if head not in {"SELECT", "INSERT"}:
+            if head not in {"SELECT", "INSERT", "UPDATE"}:
                 raise DorisError(
-                    "DorisCompat v1 预处理仅支持 SELECT 和 INSERT",
+                    "DorisCompat v1 预处理仅支持 SELECT、INSERT 和 UPDATE",
                     code=1235, sqlstate="42000")
             parameter_count = count_parameters(statement)
             result = (describe_select(self.session, statement, parameter_count)
                       if head == "SELECT" else Result([], []))
             if head == "INSERT":
                 validate_prepared_insert(self.session, statement, parameter_count)
+            elif head == "UPDATE":
+                validate_prepared_update(self.session, statement, parameter_count)
             statement_id = next(self._statement_ids)
             self.prepared[statement_id] = PreparedStatement(
                 statement_id, statement, parameter_count)

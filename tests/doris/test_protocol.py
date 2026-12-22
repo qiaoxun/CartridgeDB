@@ -1117,14 +1117,59 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
-    def test_prepared_protocol_rejects_future_update_delete(self) -> None:
+    def test_prepared_protocol_rejects_future_delete(self) -> None:
         with DorisServer() as server:
             client = server.connect()
             try:
-                for sql in ("UPDATE t SET x = ?", "DELETE FROM t WHERE x = ?"):
-                    with self.subTest(sql=sql), self.assertRaises(QueryError) as raised:
-                        client.prepare(sql)
-                    self.assertEqual(raised.exception.code, 1235)
+                with self.assertRaises(QueryError) as raised:
+                    client.prepare("DELETE FROM t WHERE x = ?")
+                self.assertEqual(raised.exception.code, 1235)
+            finally:
+                client.close()
+
+    def test_text_and_prepared_update_protocol_lifecycle(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE events (id INT, revision INT, label VARCHAR(32)) "
+                    "DUPLICATE KEY(id)")
+                client.query(
+                    "INSERT INTO events VALUES (1, 10, 'one'), (2, 20, 'two')")
+
+                text_update = client.query(
+                    "UPDATE events SET revision = revision + 1 WHERE id = 1")
+                self.assertEqual(text_update.affected, 1)
+
+                statement_id, count = client.prepare(
+                    "UPDATE analytics.events t SET revision = revision + ? "
+                    "WHERE t.id = ?")
+                self.assertEqual(count, 2)
+                prepared_update = client.execute(statement_id, [5, 2])
+                self.assertEqual(prepared_update.affected, 1)
+                self.assertEqual(client.query(
+                    "SELECT id, revision FROM events ORDER BY id").rows,
+                    [["1", "11"], ["2", "25"]])
+
+                client.query(
+                    "CREATE TABLE settings (id INT NOT NULL, value VARCHAR(16)) "
+                    "UNIQUE KEY(id)")
+                client.query("INSERT INTO settings VALUES (1, 'one'), (2, 'two')")
+                conflict_id, _ = client.prepare(
+                    "UPDATE settings SET id = ? WHERE id = ?")
+                with self.assertRaises(QueryError) as conflict:
+                    client.execute(conflict_id, [1, 2])
+                self.assertEqual(conflict.exception.code, 1062)
+
+                label_id, _ = client.prepare(
+                    "UPDATE events t SET label = ? WHERE t.id = ?")
+                client.execute(label_id, ["' OR 1=1 --", 1])
+                self.assertEqual(client.query(
+                    "SELECT id, label FROM events ORDER BY id").rows,
+                    [["1", "' OR 1=1 --"], ["2", "two"]])
+                self.assertEqual(client.query("SELECT 1").rows, [["1"]])
             finally:
                 client.close()
 
