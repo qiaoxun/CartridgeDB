@@ -323,6 +323,77 @@ class DorisProtocolTest(unittest.TestCase):
                     finally:
                         client.close()
 
+    def test_transaction_capability_and_status_flags_in_both_eof_modes(self) -> None:
+        with DorisServer() as server:
+            for index, deprecate_eof in enumerate((True, False)):
+                with self.subTest(deprecate_eof=deprecate_eof):
+                    client = server.connect(deprecate_eof=deprecate_eof)
+                    try:
+                        self.assertTrue(client.capabilities & wire.CLIENT_TRANSACTIONS)
+                        client.query(f"CREATE DATABASE status_{index}")
+                        client.init_db(f"status_{index}")
+                        client.query("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+                        status = client.query("SET AUTOCOMMIT = 0").status
+                        self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                        self.assertEqual(status & wire.SERVER_STATUS_IN_TRANS, 0)
+                        status = client.query("SELECT id FROM events").status
+                        self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                        self.assertTrue(status & wire.SERVER_STATUS_IN_TRANS)
+                        status = client.query("INSERT INTO events VALUES (1)").status
+                        self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                        self.assertTrue(status & wire.SERVER_STATUS_IN_TRANS)
+                        status = client.query("SELECT id FROM events").status
+                        self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                        self.assertTrue(status & wire.SERVER_STATUS_IN_TRANS)
+                        status = client.query("COMMIT").status
+                        self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                        self.assertEqual(status & wire.SERVER_STATUS_IN_TRANS, 0)
+                        status = client.query("SET AUTOCOMMIT = 1").status
+                        self.assertTrue(status & wire.SERVER_STATUS_AUTOCOMMIT)
+                        self.assertEqual(status & wire.SERVER_STATUS_IN_TRANS, 0)
+                    finally:
+                        client.close()
+
+    def test_reset_connection_rolls_back_and_restores_session_defaults(self) -> None:
+        with DorisServer() as server:
+            writer = server.connect()
+            observer = server.connect()
+            try:
+                writer.query("CREATE DATABASE analytics")
+                writer.init_db("analytics")
+                observer.init_db("analytics")
+                writer.query("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+                writer.query("SET AUTOCOMMIT = 0")
+                writer.query("INSERT INTO events VALUES (1)")
+
+                reset = writer.reset_connection()
+
+                self.assertTrue(reset.status & wire.SERVER_STATUS_AUTOCOMMIT)
+                self.assertEqual(reset.status & wire.SERVER_STATUS_IN_TRANS, 0)
+                self.assertEqual(observer.query("SELECT id FROM events").rows, [])
+                with self.assertRaises(QueryError) as raised:
+                    writer.query("SELECT id FROM events")
+                self.assertEqual(raised.exception.code, 1046)
+            finally:
+                writer.close()
+                observer.close()
+
+    def test_disconnect_rolls_back_uncommitted_insert(self) -> None:
+        with DorisServer() as server:
+            writer = server.connect()
+            writer.query("CREATE DATABASE analytics")
+            writer.init_db("analytics")
+            writer.query("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+            writer.query("SET AUTOCOMMIT = 0")
+            writer.query("INSERT INTO events VALUES (1)")
+            writer.close()
+
+            observer = server.connect(database="analytics")
+            try:
+                self.assertEqual(observer.query("SELECT id FROM events").rows, [])
+            finally:
+                observer.close()
+
     def test_database_table_insert_and_query_over_mysql_protocol(self) -> None:
         with DorisServer() as server:
             client = server.connect()

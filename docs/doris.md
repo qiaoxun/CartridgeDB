@@ -46,7 +46,7 @@ finally:
     conn.close()
 ```
 
-示例使用 `autocommit=True`。首版不模拟 `AUTOCOMMIT=0`、`BEGIN`、`COMMIT` 或 `ROLLBACK`；数据语句各自执行。不要依赖 Python 连接关闭时回滚尚未提交的修改。
+示例使用 `autocommit=True`。服务也支持 MySQL 会话的 `AUTOCOMMIT=0`、`BEGIN` / `START TRANSACTION`、`COMMIT` 和 `ROLLBACK`。关闭 autocommit 后，DML、DDL 和 SELECT 使用当前 SQLite 事务；断开连接或 `COM_RESET_CONNECTION` 会回滚未提交更改。事务只覆盖本地单个 `doris.db`，不提供 Doris FE/BE 分布式事务语义。
 
 安装了 MySQL 命令行客户端时，可以连接并执行文本 SQL：
 
@@ -95,7 +95,8 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 
 - Aggregate Key、BITMAP、HLL；Unique Key 不支持 partial updates、sequence columns、delete signs 或完整 Merge-on-Write 行为。
 - Stream Load、分区管理、分桶/副本实际分布、索引、Rollup、物化视图。
-- `UPDATE`、`DELETE`、CTE、派生表子查询、UNION / INTERSECT / EXCEPT、窗口函数、通用事务、服务端预处理语句、TLS、压缩、完整系统变量与完整 catalog。
+- `UPDATE`、`DELETE`、CTE、派生表子查询、UNION / INTERSECT / EXCEPT、窗口函数、服务端预处理语句、TLS、压缩、完整系统变量与完整 catalog。
+- 事务是单个 SQLite 文件内的本地事务，不模拟 Doris FE/BE 的分布式事务、两阶段提交或副本协调。
 - 不提供 USL `storage-api` 或高级 `memory_block` HTTP API；Unique Key 仅移除了使用该类元数据表时最早的建表/插入阻塞。
 - DECIMAL 聚合比较只支持数值/字符串字面量；`50 + 1` 等运算式及函数包裹的聚合会明确报错。HAVING / ORDER BY 中暂不支持比较 `COALESCE` 等标量函数包裹的聚合别名。
 - `LIKE` 模式仅支持字符串字面量；动态模式及反斜杠转义 `%` / `_` 的写法会明确报错。

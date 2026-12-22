@@ -234,6 +234,7 @@ class MyClient:
             if payload[0] == 0xFF:
                 raise _parse_err(payload)
             if payload[0] == 0xFE and len(payload) <= 5:
+                result.warnings, result.status = struct.unpack_from("<HH", payload, 1)
                 break
             if payload[0] == 0xFE:
                 # DEPRECATE_EOF 的 OK 结束包
@@ -328,6 +329,14 @@ class MyClient:
         self.io.reset()
         self.io.write_packet(bytes(payload))
         return self._read_result(binary=True)
+
+    def reset_connection(self) -> QueryResult:
+        self.io.reset()
+        self.io.write_packet(bytes([wire.COM_RESET_CONNECTION]))
+        payload = self.io.read_packet()
+        if payload[0] == 0xFF:
+            raise _parse_err(payload)
+        return _parse_ok(payload)
 
     def close(self) -> None:
         try:

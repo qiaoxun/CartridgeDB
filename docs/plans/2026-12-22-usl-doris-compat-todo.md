@@ -31,18 +31,18 @@
 
 ### 1.1 Real transactions and autocommit
 
-- [ ] Add per-`DorisSession` `autocommit` state and transaction state.
-- [ ] Implement `SET [SESSION] AUTOCOMMIT=0|1`.
-- [ ] Implement lazy transaction start for supported DDL/DML while autocommit is off.
-- [ ] Implement `BEGIN`, `START TRANSACTION`, `COMMIT`, and `ROLLBACK`.
-- [ ] Commit an active transaction when switching autocommit from 0 to 1.
-- [ ] Roll back on disconnect and `COM_RESET_CONNECTION`; reset database and session state.
-- [ ] Advertise `CLIENT_TRANSACTIONS` and emit accurate `AUTOCOMMIT`/`IN_TRANS` status flags in OK and EOF packets.
-- [ ] Add two-connection visibility, rollback, DDL, Unique Key, disconnect, reset, and unchanged-PyMySQL-default tests.
+- [x] Add per-`DorisSession` `autocommit` state and transaction state.
+- [x] Implement `SET [SESSION] AUTOCOMMIT=0|1`.
+- [x] Implement lazy transaction start for supported DDL/DML/SELECT while autocommit is off.
+- [x] Implement `BEGIN`, `START TRANSACTION`, `COMMIT`, and `ROLLBACK`.
+- [x] Commit an active transaction when switching autocommit from 0 to 1.
+- [x] Roll back on disconnect and `COM_RESET_CONNECTION`; reset database and session state.
+- [x] Advertise `CLIENT_TRANSACTIONS` and emit accurate `AUTOCOMMIT`/`IN_TRANS` status flags in OK and EOF packets.
+- [x] Add two-connection visibility/repeatable-read, rollback, DDL, Unique Key, disconnect, reset, and unchanged-PyMySQL-default tests.
 
-**Files:** `server/doris/session.py`, `server/doris/sql.py`, `server/doris/core.py`, `server/mysql/wire.py`, `tests/doris/test_session.py`, `tests/doris/test_protocol.py`, `tests/e2e/test_doris.py`.
+**Files:** `server/doris/session.py`, `server/doris/sql.py`, `server/doris/core.py`, `tests/mysql/helper.py`, `tests/doris/test_session.py`, `tests/doris/test_protocol.py`, `tests/e2e/test_doris.py`, `docs/doris.md`, `docs/completeness.json`, `docs/completeness.md`.
 
-**Acceptance:** Unchanged USL `DorisSync` can connect with PyMySQL defaults and its explicit `commit()` calls persist each batch atomically.
+**Acceptance:** Unchanged USL `DorisSync` can connect with PyMySQL defaults and its explicit `commit()` calls persist each batch atomically. Transactions provide local single-file SQLite isolation only; no FE/BE distributed transaction semantics are claimed.
 
 ### 1.2 MySQL prepared statements
 

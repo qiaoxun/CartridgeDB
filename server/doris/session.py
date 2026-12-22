@@ -62,6 +62,7 @@ class DorisSession:
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES)
         self.catalog = Catalog(conn)
         self.database: str | None = None
+        self.autocommit = True
         conn.create_function("DATABASE", 0, lambda: self.database)
         conn.create_function("VERSION", 0, lambda: "DorisCompat v1 (SQLiteAnything)")
         conn.create_function("ARRAY_CONTAINS", 2, _array_contains)
@@ -190,6 +191,47 @@ class DorisSession:
                 "INSERT INTO temp._doris_info_columns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 column_rows)
 
+    @property
+    def in_transaction(self) -> bool:
+        return self.conn.in_transaction
+
+    def begin_if_needed(self) -> None:
+        if not self.autocommit and not self.in_transaction:
+            self._transaction_command("BEGIN")
+
+    def begin(self) -> None:
+        if self.in_transaction:
+            self._transaction_command("COMMIT")
+        self._transaction_command("BEGIN")
+
+    def commit(self) -> None:
+        if self.in_transaction:
+            self._transaction_command("COMMIT")
+
+    def rollback(self) -> None:
+        if self.in_transaction:
+            self._transaction_command("ROLLBACK")
+        if (self.database is not None
+                and self.database.casefold() != INFORMATION_SCHEMA
+                and not self.catalog.has_database(self.database)):
+            self.database = None
+
+    def set_autocommit(self, enabled: bool) -> None:
+        if enabled and not self.autocommit:
+            self.commit()
+        self.autocommit = enabled
+
+    def reset(self) -> None:
+        self.rollback()
+        self.autocommit = True
+        self.database = None
+
+    def _transaction_command(self, command: str) -> None:
+        try:
+            self.conn.execute(command)
+        except sqlite3.Error as exc:
+            raise DorisError(str(exc), code=1105) from None
+
     def execute(self, statement: str, *, max_rows: int | None = None,
                 max_bytes: int | None = None, timeout: float | None = 30.0) -> Result:
         if timeout is not None:
@@ -204,7 +246,10 @@ class DorisSession:
                 self.conn.set_progress_handler(None, 0)
 
     def close(self) -> None:
-        self.conn.close()
+        try:
+            self.rollback()
+        finally:
+            self.conn.close()
 
 
 def _bound_result(result: Result, max_rows: int | None,

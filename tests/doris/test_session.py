@@ -277,7 +277,7 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(raised.exception.code, 1235)
         self.assertEqual(self.session.execute("SELECT * FROM events").rows, [])
 
-    def test_cte_windows_and_explicit_transactions_fail_explicitly(self) -> None:
+    def test_cte_windows_and_unsupported_queries_fail_explicitly(self) -> None:
         for statement in (
                 "WITH x AS (SELECT 1) SELECT * FROM x",
                 "SELECT * FROM (SELECT 1) AS nested",
@@ -286,10 +286,7 @@ class DorisSessionTest(unittest.TestCase):
                 "SELECT 1 INTERSECT SELECT 2",
                 "SELECT 1 EXCEPT VALUES (2)",
                 "VALUES (1)",
-                "SELECT ROW_NUMBER() OVER ()",
-                "BEGIN",
-                "COMMIT",
-                "ROLLBACK"):
+                "SELECT ROW_NUMBER() OVER ()"):
             with self.subTest(statement=statement):
                 with self.assertRaises(DorisError) as raised:
                     self.session.execute(statement)
@@ -311,15 +308,125 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(result.columns, [])
         self.assertEqual(result.rows, [])
 
-    def test_set_autocommit_one_is_accepted_as_client_setup(self) -> None:
-        result = self.session.execute("SET AUTOCOMMIT = 1")
-        self.assertEqual(result.columns, [])
-        self.assertEqual(result.rows, [])
+    def test_autocommit_state_and_explicit_transaction_commands(self) -> None:
+        self.assertTrue(self.session.autocommit)
+        self.assertFalse(self.session.in_transaction)
 
-    def test_set_autocommit_zero_is_rejected_without_transactions(self) -> None:
-        with self.assertRaises(DorisError) as raised:
-            self.session.execute("SET AUTOCOMMIT = 0")
-        self.assertEqual(raised.exception.code, 1235)
+        self.session.execute("SET SESSION AUTOCOMMIT = 0")
+        self.assertFalse(self.session.autocommit)
+        self.assertFalse(self.session.in_transaction)
+        self.session.execute("BEGIN")
+        self.assertTrue(self.session.in_transaction)
+        self.session.execute("COMMIT")
+        self.assertFalse(self.session.in_transaction)
+        self.session.execute("START TRANSACTION")
+        self.assertTrue(self.session.in_transaction)
+        self.session.execute("ROLLBACK")
+        self.assertFalse(self.session.in_transaction)
+        self.session.execute("SET AUTOCOMMIT = 1")
+        self.assertTrue(self.session.autocommit)
+
+    def test_lazy_transaction_visibility_commit_rollback_and_set_one(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_transactions_") as tmp:
+            path = Path(tmp) / "doris.db"
+            first = DorisSession(sqlite3.connect(path, isolation_level=None))
+            second = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                first.execute("CREATE DATABASE analytics")
+                first.execute("USE analytics")
+                second.execute("USE analytics")
+                first.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+                first.execute("SET AUTOCOMMIT = 0")
+                first.execute("INSERT INTO events VALUES (1)")
+                self.assertTrue(first.in_transaction)
+                self.assertEqual(first.execute("SELECT id FROM events").rows, [(1,)])
+                self.assertEqual(second.execute("SELECT id FROM events").rows, [])
+
+                first.execute("COMMIT")
+                self.assertFalse(first.in_transaction)
+                self.assertEqual(second.execute("SELECT id FROM events").rows, [(1,)])
+                first.execute("INSERT INTO events VALUES (2)")
+                first.execute("ROLLBACK")
+                self.assertEqual(second.execute("SELECT id FROM events").rows, [(1,)])
+                first.execute("INSERT INTO events VALUES (3)")
+                first.execute("SET AUTOCOMMIT = 1")
+                self.assertTrue(first.autocommit)
+                self.assertFalse(first.in_transaction)
+                self.assertEqual(
+                    second.execute("SELECT id FROM events ORDER BY id").rows,
+                    [(1,), (3,)])
+            finally:
+                first.close()
+                second.close()
+
+    def test_autocommit_off_select_starts_repeatable_read_transaction(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_read_tx_") as tmp:
+            path = Path(tmp) / "doris.db"
+            setup = sqlite3.connect(path, isolation_level=None)
+            setup.execute("PRAGMA journal_mode=WAL")
+            setup.close()
+            first = DorisSession(sqlite3.connect(path, isolation_level=None))
+            second = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                first.execute("CREATE DATABASE analytics")
+                first.execute("USE analytics")
+                second.execute("USE analytics")
+                first.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+                first.execute("SET AUTOCOMMIT = 0")
+
+                self.assertEqual(first.execute("SELECT id FROM events").rows, [])
+                self.assertTrue(first.in_transaction)
+                second.execute("INSERT INTO events VALUES (1)")
+                self.assertEqual(first.execute("SELECT id FROM events").rows, [])
+
+                first.execute("COMMIT")
+                self.assertEqual(first.execute("SELECT id FROM events").rows, [(1,)])
+            finally:
+                first.close()
+                second.close()
+
+    def test_ddl_and_unique_key_replacement_roll_back(self) -> None:
+        self.session.execute("SET AUTOCOMMIT = 0")
+        self.session.execute("CREATE DATABASE transient")
+        self.session.execute("USE transient")
+        self.session.execute(
+            "CREATE TABLE settings (id INT NOT NULL, value VARCHAR(20)) UNIQUE KEY(id)")
+        self.assertTrue(self.session.in_transaction)
+        self.session.execute("ROLLBACK")
+        self.assertFalse(self.session.catalog.has_database("transient"))
+        self.assertIsNone(self.session.database)
+        self.assertEqual(self.session.execute("SELECT DATABASE()").rows, [(None,)])
+
+        self.session.execute("SET AUTOCOMMIT = 1")
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE settings (id INT NOT NULL, value VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO settings VALUES (1, 'old')")
+        self.session.execute("SET AUTOCOMMIT = 0")
+        self.session.execute("INSERT INTO settings VALUES (1, 'new')")
+        self.session.execute("ROLLBACK")
+        self.assertEqual(
+            self.session.execute("SELECT id, value FROM settings").rows,
+            [(1, "old")])
+
+    def test_close_rolls_back_active_transaction(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_transactions_") as tmp:
+            path = Path(tmp) / "doris.db"
+            first = DorisSession(sqlite3.connect(path, isolation_level=None))
+            first.execute("CREATE DATABASE analytics")
+            first.execute("USE analytics")
+            first.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+            first.execute("SET AUTOCOMMIT = 0")
+            first.execute("INSERT INTO events VALUES (1)")
+            first.close()
+
+            reopened = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                reopened.execute("USE analytics")
+                self.assertEqual(reopened.execute("SELECT id FROM events").rows, [])
+            finally:
+                reopened.close()
 
     def test_query_deadline_interrupts_expensive_sql(self) -> None:
         self.session.execute("CREATE DATABASE analytics")

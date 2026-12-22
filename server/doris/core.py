@@ -19,8 +19,7 @@ from .session import DorisError, DorisSession, Result
 SERVER_VERSION = f"5.7.99-DorisCompat-v1-SQLiteAnything-{__version__}"
 AUTH_PLUGIN = auth.MYSQL_NATIVE_PASSWORD
 SERVER_CAPABILITIES = wire.SERVER_CAPABILITIES & ~(
-    wire.CLIENT_TRANSACTIONS
-    | wire.CLIENT_PS_MULTI_RESULTS
+    wire.CLIENT_PS_MULTI_RESULTS
     | wire.CLIENT_MULTI_STATEMENTS
 )
 MAX_PROTOCOL_ROWS = 100_000
@@ -185,7 +184,7 @@ class DorisHandler(Handler):
             self._close_session()
             return False
         self._write(wire.build_ok(
-            status=wire.SERVER_STATUS_AUTOCOMMIT,
+            status=self._status_flags(),
             capabilities=self.capabilities,
         ))
         if self.mw.verbose:
@@ -239,7 +238,7 @@ class DorisHandler(Handler):
                 continue
             if command == wire.COM_RESET_CONNECTION:
                 if self.session is not None:
-                    self.session.database = None
+                    self.session.reset()
                 self._send_ok()
                 continue
             if command == wire.COM_QUERY:
@@ -313,9 +312,11 @@ class DorisHandler(Handler):
             for name, type_code in zip(result.columns, type_codes)
         ]
         column_count = wire.lenenc_int(len(result.columns))
+        status = self._status_flags()
         eof_packets = ([] if self.capabilities & wire.CLIENT_DEPRECATE_EOF else
-                       [wire.build_eof(capabilities=self.capabilities)])
-        eof_packets.append(wire.build_eof(capabilities=self.capabilities))
+                       [wire.build_eof(status=status, capabilities=self.capabilities)])
+        eof_packets.append(wire.build_eof(
+            status=status, capabilities=self.capabilities))
         response_bytes = len(column_count) + 4
         response_bytes += sum(len(packet) + 4 for packet in column_packets)
         response_bytes += sum(len(packet) + 4 for packet in eof_packets)
@@ -341,11 +342,19 @@ class DorisHandler(Handler):
             self._write(packet)
         self._write(eof_packets[-1])
 
+    def _status_flags(self) -> int:
+        status = 0
+        if self.session is None or self.session.autocommit:
+            status |= wire.SERVER_STATUS_AUTOCOMMIT
+        if self.session is not None and self.session.in_transaction:
+            status |= wire.SERVER_STATUS_IN_TRANS
+        return status
+
     def _send_ok(self, affected_rows: int = 0, last_insert_id: int = 0) -> None:
         self._write(wire.build_ok(
             affected_rows=affected_rows,
             last_insert_id=last_insert_id,
-            status=wire.SERVER_STATUS_AUTOCOMMIT,
+            status=self._status_flags(),
             capabilities=self.capabilities,
         ))
 
@@ -359,7 +368,7 @@ class DorisHandler(Handler):
         if self.session is not None:
             try:
                 self.session.close()
-            except sqlite3.Error:
+            except (sqlite3.Error, DorisError):
                 pass
             self.session = None
 

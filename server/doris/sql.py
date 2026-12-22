@@ -81,8 +81,10 @@ def execute(session: DorisSession, statement: str, *,
     head = tokens[0].value.upper()
     second = tokens[1].value.upper() if len(tokens) > 1 and tokens[1].kind == "word" else ""
     if head == "CREATE" and second == "DATABASE":
+        session.begin_if_needed()
         return _create_database(session, text)
     if head == "DROP" and second == "DATABASE":
+        session.begin_if_needed()
         return _drop_database(session, text)
     if head == "USE":
         return _use_database(session, text)
@@ -110,23 +112,37 @@ def execute(session: DorisSession, statement: str, *,
         autocommit = re.fullmatch(
             r"(?is)SET\s+(?:SESSION\s+)?AUTOCOMMIT\s*=\s*([01])", text)
         if autocommit:
-            if autocommit.group(1) == "0":
-                raise DorisError("DorisCompat v1 不支持关闭自动提交；请使用 autocommit=True",
-                                 code=1235, sqlstate="42000")
+            session.set_autocommit(autocommit.group(1) == "1")
             return Result([], [])
         raise DorisError(f"DorisCompat v1 暂不支持设置：{text}", code=1235,
                          sqlstate="42000")
     if head == "CREATE" and second == "TABLE":
+        session.begin_if_needed()
         return _create_table(session, text)
     if head == "DROP" and second == "TABLE":
+        session.begin_if_needed()
         return _drop_table(session, text)
     if head == "TRUNCATE":
+        session.begin_if_needed()
         return _truncate_table(session, text)
     if head == "ALTER" and second == "TABLE":
+        session.begin_if_needed()
         return _alter_table(session, text)
+    if head == "BEGIN" and re.fullmatch(r"(?is)BEGIN(?:\s+WORK)?", text):
+        session.begin()
+        return Result([], [])
+    if head == "START" and re.fullmatch(
+            r"(?is)START\s+TRANSACTION", text):
+        session.begin()
+        return Result([], [])
+    if head == "COMMIT" and re.fullmatch(r"(?is)COMMIT(?:\s+WORK)?", text):
+        session.commit()
+        return Result([], [])
+    if head == "ROLLBACK" and re.fullmatch(r"(?is)ROLLBACK(?:\s+WORK)?", text):
+        session.rollback()
+        return Result([], [])
     if head in {"BEGIN", "COMMIT", "ROLLBACK", "START"}:
-        raise DorisError("DorisCompat v1 不支持显式事务", code=1235,
-                         sqlstate="42000")
+        raise DorisError("事务语句语法错误", code=1064, sqlstate="42000")
     if head == "WITH" or any(
             token.kind == "word" and token.value.upper() == "OVER" for token in tokens):
         raise DorisError("DorisCompat v1 不支持 CTE 或窗口函数", code=1235,
@@ -142,6 +158,7 @@ def execute(session: DorisSession, statement: str, *,
         raise DorisError("DorisCompat v1 暂不支持子查询或集合查询",
                          code=1235, sqlstate="42000")
     if head == "SELECT":
+        session.begin_if_needed()
         references_information_schema = any(
             token.kind in {"word", "identifier"}
             and token.value.casefold() == INFORMATION_SCHEMA
@@ -164,6 +181,7 @@ def execute(session: DorisSession, statement: str, *,
             raise DorisError("DorisCompat v1 不支持 INSERT RETURNING",
                              code=1235, sqlstate="42000")
         _reject_sqlite_insert_conflict_syntax(tokens)
+        session.begin_if_needed()
         return _execute_sqlite(session, text)
     raise DorisError(f"DorisCompat v1 暂不支持语句：{head}", code=1235,
                      sqlstate="42000")
