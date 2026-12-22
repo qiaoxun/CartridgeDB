@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .catalog import CatalogError, ColumnMetadata
+from .catalog import CatalogError, ColumnMetadata, TableMetadata
 
 if TYPE_CHECKING:
     from .session import DorisSession
@@ -21,6 +21,10 @@ MAX_SQL_NESTING = 32
 MAX_SQL_TOKENS = 4096
 MAX_DECIMAL_REWRITE_WORK_CHARS = 4 * 1024 * 1024
 _DECIMAL_TYPES = {"DECIMAL", "DECIMALV2", "DECIMALV3", "NUMERIC"}
+_AUTO_INCREMENT_INTEGER_TYPES = {
+    "TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "INT1", "INT2",
+    "INT4", "INT8", "YEAR",
+}
 _DECIMAL_LITERAL_PATTERN = re.compile(
     r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _DECIMAL_LITERAL_CHARS = frozenset("0123456789.eE+-")
@@ -184,7 +188,8 @@ def execute(session: DorisSession, statement: str, *,
             raise DorisError("DorisCompat v1 不支持 INSERT RETURNING",
                              code=1235, sqlstate="42000")
         _reject_sqlite_insert_conflict_syntax(tokens)
-        session.begin_if_needed()
+        auto_target = _auto_increment_insert_target(session, text)
+        session.begin_if_needed(immediate=auto_target is not None)
         return _execute_sqlite(session, text, parameters=parameters)
     raise DorisError(f"DorisCompat v1 暂不支持语句：{head}", code=1235,
                      sqlstate="42000")
@@ -332,11 +337,13 @@ def _show_columns(session: DorisSession, statement: str) -> Result:
                          sqlstate="42S02")
     rows = []
     for column in record["columns"]:
-        rows.append((
-            column["name"], column["type"],
-            "YES" if column["nullable"] else "NO",
-            "true" if column["name"] in record["key_columns"] else "false",
-            column["default"], "", column.get("comment", "")))
+            rows.append((
+                column["name"], column["type"],
+                "YES" if column["nullable"] else "NO",
+                "true" if column["name"] in record["key_columns"] else "false",
+                column["default"],
+                "auto_increment" if column.get("auto_increment") else "",
+                column.get("comment", "")))
     return Result(["Field", "Type", "Null", "Key", "Default", "Extra", "Comment"], rows)
 
 
@@ -364,6 +371,13 @@ def _create_table(session: DorisSession, statement: str) -> Result:
         raise DorisError("CREATE TABLE 缺少列定义", code=1064, sqlstate="42000")
     column_text, end = _parenthesized(statement, position)
     columns, definitions = _parse_columns(column_text)
+    auto_columns = [index for index, column in enumerate(columns)
+                    if column.get("auto_increment", False)]
+    if len(auto_columns) > 1:
+        raise DorisError("每张表最多支持一个 AUTO_INCREMENT 列", code=1235,
+                         sqlstate="42000")
+    for index in auto_columns:
+        definitions[index] = definitions[index].removesuffix(" NOT NULL")
     key_model, key_columns, _tail = _parse_create_tail(statement[end:])
     declared = {column["name"].casefold(): column for column in columns}
     if any(column.casefold() not in declared for column in key_columns):
@@ -399,6 +413,8 @@ def _create_table(session: DorisSession, statement: str) -> Result:
         definitions_sql = ", ".join(definitions)
         session.conn.execute(
             f"CREATE TABLE {_quote(physical)} ({definitions_sql})")
+        if auto_columns:
+            session.catalog.create_auto_increment(physical)
         session.conn.execute("RELEASE SAVEPOINT doris_create_table")
     except CatalogError as exc:
         session.conn.execute("ROLLBACK TO SAVEPOINT doris_create_table")
@@ -471,15 +487,20 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                                  sqlstate="42S02")
             columns = [dict(column) for column in record["columns"]]
             key_columns = list(record["key_columns"])
+            create_options = _create_table_option_segments(record["create_sql"])
             add = re.match(r"(?is)^ADD\s+(?:COLUMN\s+)?", action)
             drop = re.match(r"(?is)^DROP\s+COLUMN\s+", action)
             rename = re.match(r"(?is)^RENAME\s+COLUMN\s+", action)
+            table_rename = re.match(r"(?is)^RENAME\s+(?:TO\s+)?", action)
             if add:
                 new_columns, definitions = _parse_columns(action[add.end():])
                 if len(new_columns) != 1:
                     raise DorisError("一次只支持新增一列", code=1235,
                                      sqlstate="42000")
                 new_column = new_columns[0]
+                if new_column.get("auto_increment"):
+                    raise DorisError("ALTER TABLE ADD AUTO_INCREMENT 列暂不支持",
+                                     code=1235, sqlstate="42000")
                 if any(column["name"].casefold() == new_column["name"].casefold()
                        for column in columns):
                     raise DorisError(f"列已存在：{new_column['name']}", code=1060,
@@ -498,6 +519,9 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                     raise DorisError(f"列不存在：{column_name}", code=1091,
                                      sqlstate="42000")
                 canonical_name = column["name"]
+                if column.get("auto_increment"):
+                    raise DorisError("不能删除 AUTO_INCREMENT 列", code=1235,
+                                     sqlstate="42000")
                 if any(name.casefold() == canonical_name.casefold()
                        for name in key_columns):
                     raise DorisError("不能删除 Duplicate Key 列", code=1235,
@@ -527,6 +551,8 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                        for item in columns):
                     raise DorisError(f"列已存在：{new_name}", code=1060,
                                      sqlstate="42S21")
+                create_options = _rename_create_option_columns(
+                    create_options, canonical_name, new_name)
                 session.conn.execute(
                     f"ALTER TABLE {_quote(record['physical'])} "
                     f"RENAME COLUMN {_quote(canonical_name)} TO {_quote(new_name)}")
@@ -535,10 +561,32 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                            else item for item in columns]
                 key_columns = [new_name if name.casefold() == canonical_name.casefold()
                                else name for name in key_columns]
+            elif table_rename and not rename:
+                new_name, end = _read_identifier(action, table_rename.end())
+                if action[end:].strip():
+                    raise DorisError("RENAME TABLE 后有多余内容", code=1064,
+                                     sqlstate="42000")
+                if new_name == table_name:
+                    return Result([], [])
+                if session.catalog.table(database, new_name) is not None:
+                    raise DorisError(f"表已存在：{database}.{new_name}", code=1050,
+                                     sqlstate="42S01")
+                renamed_sql = _render_create_sql(
+                    new_name, columns, key_columns, record["key_model"],
+                    create_options=create_options)
+
+                def rename_physical(old_physical: str, new_physical: str) -> None:
+                    session.conn.execute(
+                        f"ALTER TABLE {_quote(old_physical)} "
+                        f"RENAME TO {_quote(new_physical)}")
+
+                session.catalog.rename_table(
+                    database, table_name, new_name, renamed_sql,
+                    rename_physical=rename_physical)
+                table_name = new_name
             else:
                 raise DorisError(f"ALTER TABLE 操作暂不支持：{action}", code=1235,
                                  sqlstate="42000")
-            create_options = _create_table_option_segments(record["create_sql"])
             create_sql = _render_create_sql(
                 table_name, columns, key_columns, record["key_model"],
                 create_options=create_options)
@@ -547,7 +595,8 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
     except DorisError:
         raise
     except CatalogError as exc:
-        raise DorisError(str(exc), code=1146, sqlstate="42S02") from None
+        code = 1050 if "表已存在" in str(exc) else 1146
+        raise DorisError(str(exc), code=code, sqlstate="42S02") from None
     except sqlite3.Error as exc:
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
     return Result([], [])
@@ -586,6 +635,29 @@ def _create_table_option_segments(create_sql: str) -> tuple[str, str]:
     return tail[:key_match.start()].strip(), tail[key_end:].strip()
 
 
+def _rename_create_option_columns(options: tuple[str, str], old_name: str,
+                                  new_name: str) -> tuple[str, str]:
+    def replace(text: str, pattern: str) -> str:
+        replacements = []
+        replacement = (new_name if re.fullmatch(r"[\w$]+", new_name, re.UNICODE)
+                       else "`" + new_name.replace("`", "``") + "`")
+        for match in re.finditer(pattern, text):
+            opening = text.find("(", match.start(), match.end())
+            contents, _ = _parenthesized(text, opening)
+            for token in _tokens(contents):
+                if (token.kind in {"word", "identifier"}
+                        and token.value.casefold() == old_name.casefold()):
+                    replacements.append((opening + 1 + token.start,
+                                         opening + 1 + token.end, replacement))
+        return _apply_replacements(text, replacements)
+
+    def rewrite(text: str) -> str:
+        text = replace(text, r"(?is)\bPARTITION\s+BY\s+RANGE\s*\(")
+        return replace(text, r"(?is)\bDISTRIBUTED\s+BY\s+HASH\s*\(")
+
+    return rewrite(options[0]), rewrite(options[1])
+
+
 def _render_create_sql(table_name: str, columns: list[ColumnMetadata],
                        key_columns: list[str], key_model: str, *,
                        create_options: tuple[str, str] = ("", "")) -> str:
@@ -596,6 +668,8 @@ def _render_create_sql(table_name: str, columns: list[ColumnMetadata],
             declaration += " NOT NULL"
         if column["default"] is not None:
             declaration += f" DEFAULT {column['default']}"
+        if column.get("auto_increment"):
+            declaration += " AUTO_INCREMENT"
         if comment := column.get("comment"):
             declaration += " COMMENT '" + comment.replace("'", "''") + "'"
         declarations.append(declaration)
@@ -641,14 +715,33 @@ def _parse_columns(text: str) -> tuple[list[ColumnMetadata], list[str]]:
         type_name = match.group(1).strip().upper()
         sql_type = _sqlite_type(type_name)
         suffix = match.group(2).strip()
+        suffix_tokens = _tokens(suffix)
+        auto_tokens = [token for token in suffix_tokens
+                       if token.kind == "word"
+                       and token.value.upper() == "AUTO_INCREMENT"]
+        if len(auto_tokens) > 1:
+            raise DorisError("AUTO_INCREMENT 列定义重复", code=1235,
+                             sqlstate="42000")
+        auto_increment = bool(auto_tokens)
+        if auto_increment and _type_root(type_name) not in _AUTO_INCREMENT_INTEGER_TYPES:
+            raise DorisError("AUTO_INCREMENT 只支持标量整数类型", code=1235,
+                             sqlstate="42000")
+        if auto_increment:
+            token = auto_tokens[0]
+            suffix = suffix[:token.start] + suffix[token.end:]
         comment, suffix = _extract_column_comment(suffix)
         not_null, default = _parse_column_suffix(suffix)
+        if auto_increment and default is not None:
+            raise DorisError("AUTO_INCREMENT 列不支持 DEFAULT", code=1235,
+                             sqlstate="42000")
         column: ColumnMetadata = {
             "name": name,
             "type": type_name,
-            "nullable": not not_null,
+            "nullable": not not_null and not auto_increment,
             "default": default,
         }
+        if auto_increment:
+            column["auto_increment"] = True
         if comment is not None:
             column["comment"] = comment
         metadata.append(column)
@@ -1137,14 +1230,271 @@ def validate_prepared_insert(session: DorisSession, statement: str,
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
 
 
+def _auto_increment_insert_target(
+        session: DorisSession, statement: str
+        ) -> tuple[TableMetadata, ColumnMetadata] | None:
+    tokens = _tokens(statement)
+    if (len(tokens) < 3 or tokens[0].kind != "word"
+            or tokens[0].value.upper() != "INSERT"
+            or tokens[1].kind != "word" or tokens[1].value.upper() != "INTO"):
+        return None
+    database, table_name, position = _read_qualified_identifier(
+        statement, tokens[1].end)
+    database = _selected_database(session, database)
+    record = session.table_record(database, table_name)
+    if record is None:
+        return None
+    column = next((column for column in record["columns"]
+                   if column.get("auto_increment")), None)
+    if column is None:
+        return None
+    position = _skip_space(statement, position)
+    if position < len(statement) and statement[position] == "(":
+        columns_text, _ = _parenthesized(statement, position)
+        declared = {item["name"].casefold() for item in record["columns"]}
+        hidden_rowids = {"rowid", "_rowid_", "oid"} - declared
+        for item in _split_top_level(columns_text):
+            column_name, end = _read_identifier(item, 0)
+            if item[end:].strip():
+                raise DorisError("INSERT 列列表语法错误", code=1064,
+                                 sqlstate="42000")
+            if column_name.casefold() in hidden_rowids:
+                raise DorisError(
+                    "AUTO_INCREMENT INSERT 不支持显式指定 SQLite rowid 别名",
+                    code=1235, sqlstate="42000")
+    return record, column
+
+
+def _rowid_alias(columns: list[ColumnMetadata]) -> str:
+    names = {column["name"].casefold() for column in columns}
+    alias = next((name for name in ("rowid", "_rowid_", "oid")
+                  if name.casefold() not in names), None)
+    if alias is None:
+        raise DorisError(
+            "AUTO_INCREMENT 暂不支持同时声明 rowid、_rowid_ 和 oid 列",
+            code=1235, sqlstate="42000")
+    return alias
+
+
+def _prepare_auto_increment_values(
+        statement: str, bindings: tuple, record: TableMetadata,
+        column: ColumnMetadata) -> tuple[str, tuple]:
+    tokens = _tokens(statement)
+    _, _, position = _read_qualified_identifier(statement, tokens[1].end)
+    position = _skip_space(statement, position)
+    if position < len(statement) and statement[position] == "(":
+        column_text, position = _parenthesized(statement, position)
+        insert_columns = [_read_identifier(item, 0)[0]
+                          for item in _split_top_level(column_text)]
+    else:
+        insert_columns = [item["name"] for item in record["columns"]]
+    auto_index = next((index for index, name in enumerate(insert_columns)
+                       if name.casefold() == column["name"].casefold()), None)
+    if auto_index is None:
+        return statement, bindings
+    values = next((token for token in tokens
+                   if token.start >= position and token.kind == "word"
+                   and token.value.upper() == "VALUES"), None)
+    if values is None:
+        return _prepare_auto_increment_select(statement, position, auto_index), bindings
+
+    parameter_positions = {}
+    parameter_index = 0
+    for token in tokens:
+        if token.kind == "symbol" and token.value == "?":
+            parameter_positions[token.start] = parameter_index
+            parameter_index += 1
+    updated_bindings = list(bindings)
+    replacements = []
+    position = _skip_sql_trivia(statement, values.end)
+    while position < len(statement) and statement[position] == "(":
+        contents, end = _parenthesized(statement, position)
+        spans = _split_top_level_spans(contents)
+        if auto_index < len(spans):
+            start, stop = spans[auto_index]
+            raw_value = contents[start:stop]
+            left_trim = len(raw_value) - len(raw_value.lstrip())
+            right_trim = len(raw_value.rstrip())
+            expression = raw_value.strip()
+            absolute_start = position + 1 + start + left_trim
+            absolute_end = position + 1 + start + right_trim
+            unwrapped = expression
+            while unwrapped.startswith("("):
+                try:
+                    inner, closing = _parenthesized(unwrapped, 0)
+                except DorisError:
+                    break
+                if unwrapped[closing:].strip():
+                    break
+                unwrapped = inner.strip()
+            if re.fullmatch(
+                    r"[+-]?(?:0+(?:\.0*)?|\.0+)(?:[eE][+-]?\d+)?",
+                    unwrapped):
+                replacements.append((absolute_start, absolute_end, "NULL"))
+            else:
+                expression_tokens = _tokens(expression)
+                parameter_value = (
+                    parameter_positions.get(absolute_start)
+                    if len(expression_tokens) == 1
+                    and expression_tokens[0].kind == "symbol"
+                    and expression_tokens[0].value == "?" else None)
+                if (parameter_value is not None
+                        and parameter_value < len(updated_bindings)
+                        and isinstance(updated_bindings[parameter_value], (int, float))
+                        and updated_bindings[parameter_value] == 0):
+                    updated_bindings[parameter_value] = None
+                elif unwrapped.upper() != "NULL":
+                    replacements.append((
+                        absolute_start, absolute_end,
+                        f"NULLIF({expression}, 0)"))
+        position = _skip_sql_trivia(statement, end)
+        if position >= len(statement) or statement[position] != ",":
+            break
+        position = _skip_sql_trivia(statement, position + 1)
+    return _apply_replacements(statement, replacements), tuple(updated_bindings)
+
+
+def _prepare_auto_increment_select(statement: str, position: int,
+                                  auto_index: int) -> str:
+    tokens = _tokens(statement)
+    select = next((token for token in tokens
+                   if token.start >= position and token.kind == "word"
+                   and token.value.upper() == "SELECT"), None)
+    if select is None:
+        return statement
+    depth = 0
+    from_start = len(statement)
+    for token in tokens:
+        if token.start < select.end:
+            continue
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "FROM"):
+            from_start = token.start
+            break
+    projection_start = select.end
+    first_projection_tokens = _tokens(statement[projection_start:from_start])
+    if (first_projection_tokens and first_projection_tokens[0].kind == "word"
+            and first_projection_tokens[0].value.upper() == "DISTINCT"):
+        projection_start += first_projection_tokens[0].end
+    spans = _split_top_level_spans(statement[projection_start:from_start])
+    if auto_index >= len(spans):
+        return statement
+    start, stop = spans[auto_index]
+    text = statement[projection_start + start:projection_start + stop]
+    left = len(text) - len(text.lstrip())
+    right = len(text.rstrip())
+    expression = text.strip()
+    expression_tokens = _tokens(expression)
+    depth = 0
+    alias_start = None
+    for token in expression_tokens:
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth -= 1
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "AS"):
+            alias_start = token.start
+            break
+    if alias_start is None and len(expression_tokens) > 1:
+        last = expression_tokens[-1]
+        previous = expression_tokens[-2]
+        reserved = {"END", "NULL", "TRUE", "FALSE", "ASC", "DESC", "COLLATE"}
+        if (last.kind in {"word", "identifier"}
+                and last.value.upper() not in reserved
+                and not last.value.isdigit()
+                and previous.value not in {".", "+", "-", "*", "/", "%", "="}):
+            alias_start = last.start
+    value_expression = (expression if alias_start is None
+                        else expression[:alias_start].rstrip())
+    alias = ("" if alias_start is None
+             else " " + expression[alias_start:].strip())
+    replacement = f"NULLIF({value_expression}, 0){alias}"
+    return _apply_replacements(statement, [(
+        projection_start + start + left,
+        projection_start + start + right,
+        replacement)])
+
+
+def _execute_auto_increment_insert(session: DorisSession, statement: str,
+                                   bindings: tuple, record: TableMetadata,
+                                   column: ColumnMetadata) -> Result:
+    physical = record["physical"]
+    auto_name = column["name"]
+    rowid = _rowid_alias(record["columns"])
+    tokens = _tokens(statement)
+    insertion = tokens[-1].end
+    rewritten = (statement[:insertion]
+                 + f" RETURNING {_quote(rowid)}, {_quote(auto_name)}"
+                 + statement[insertion:])
+    try:
+        with _savepoint(session.conn, "doris_auto_increment_insert"):
+            session.conn.execute(
+                "UPDATE _doris_catalog_autoincrement "
+                "SET high_watermark = high_watermark WHERE physical = ?",
+                (physical,))
+            high_watermark = session.catalog.auto_increment_high_watermark(physical)
+            prior_max = session.conn.execute(
+                f"SELECT MAX({_quote(auto_name)}) FROM {_quote(physical)}"
+            ).fetchone()[0]
+            if prior_max is not None:
+                if not isinstance(prior_max, int):
+                    raise DorisError("AUTO_INCREMENT 存量值必须为整数",
+                                     code=1235, sqlstate="42000")
+                high_watermark = max(high_watermark, prior_max)
+            cursor = session.conn.execute(rewritten, bindings)
+            returned = sorted(cursor.fetchall(), key=lambda row: int(row[0]))
+            affected = max(0, int(cursor.rowcount))
+            if not returned:
+                return Result([], [], affected_rows=affected)
+            generated_ids = []
+            inserted_ids = []
+            for rowid_value, value in returned:
+                if value is None or value == 0:
+                    if high_watermark >= (1 << 63) - 1:
+                        raise DorisError("AUTO_INCREMENT 已达到 SQLite 整数上限",
+                                         code=1467, sqlstate="HY000")
+                    high_watermark += 1
+                    session.conn.execute(
+                        f"UPDATE {_quote(physical)} SET {_quote(auto_name)} = ? "
+                        f"WHERE {_quote(rowid)} = ?", (high_watermark, rowid_value))
+                    generated_ids.append(high_watermark)
+                    inserted_ids.append(high_watermark)
+                elif isinstance(value, int):
+                    high_watermark = max(high_watermark, value)
+                    inserted_ids.append(value)
+                else:
+                    raise DorisError("AUTO_INCREMENT 值必须为整数",
+                                     code=1235, sqlstate="42000")
+            session.catalog.set_auto_increment_high_watermark(
+                physical, high_watermark)
+            insert_id = generated_ids[0] if generated_ids else inserted_ids[0]
+    except CatalogError as exc:
+        raise DorisError(str(exc), code=1105) from None
+    session.last_insert_id = insert_id
+    return Result([], [], affected_rows=affected, last_insert_id=insert_id)
+
+
 def _execute_sqlite(session: DorisSession, statement: str, *,
                     max_rows: int | None = None,
                     max_bytes: int | None = None,
                     parameters: Sequence | None = None) -> Result:
+    auto_target = (_auto_increment_insert_target(session, statement)
+                   if first_keyword(statement) == "INSERT" else None)
+    bindings = tuple(parameters or ())
+    if auto_target is not None:
+        statement, bindings = _prepare_auto_increment_values(
+            statement, bindings, auto_target[0], auto_target[1])
     rewritten = _rewrite_sqlite_statement(
         session, statement, bound_parameters=parameters is not None)
-    bindings = tuple(parameters or ())
     try:
+        if auto_target is not None:
+            return _execute_auto_increment_insert(
+                session, rewritten, bindings, auto_target[0], auto_target[1])
         if max_bytes is not None and first_keyword(statement) == "SELECT":
             probe = session.conn.execute(
                 f"SELECT * FROM ({rewritten}) LIMIT 0", bindings)

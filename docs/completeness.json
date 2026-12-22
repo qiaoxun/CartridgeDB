@@ -308,8 +308,8 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本协议的本地 Doris 子集；多逻辑库、Duplicate Key、带本地原子整行替换的 Unique Key、分析 SQL 和 JSON 文本复合类型。",
-      "tests": 136,
+      "summary": "MySQL 文本/COM_STMT 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、AUTO_INCREMENT 与分析 SQL。",
+      "tests": 156,
       "parity": 1,
       "capabilities": [
         {
@@ -320,7 +320,7 @@
         {
           "name": "事务与 autocommit",
           "status": "partial",
-          "note": "SET AUTOCOMMIT、BEGIN/START TRANSACTION、COMMIT/ROLLBACK、断连回滚；仅本地 SQLite 单文件事务，不提供 Doris FE/BE 分布式事务"
+          "note": "SET AUTOCOMMIT、BEGIN/START TRANSACTION、COMMIT/ROLLBACK、断连回滚；AUTO_INCREMENT 高水位与行更新原子提交；仅本地 SQLite 单文件事务，不提供 Doris FE/BE 分布式事务"
         },
         {
           "name": "数据库与目录",
@@ -330,7 +330,7 @@
         {
           "name": "表模型与 DDL",
           "status": "partial",
-          "note": "Duplicate Key 保留重复行；Unique Key 对标量 NOT NULL 键执行本地原子整行替换，省略列取默认值或 NULL；创建/删除/清空及基础列 ALTER；分区/分桶/副本仅解析、不模拟"
+          "note": "Duplicate Key 保留重复行；Unique Key 对标量 NOT NULL 键执行本地原子整行替换；每表一个整数 AUTO_INCREMENT，高水位持久化并参与事务；创建/删除/清空、表与列重命名及普通列 ALTER；分区/分桶/副本仅解析、不模拟"
         },
         {
           "name": "分析 SQL",

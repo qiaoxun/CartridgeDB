@@ -47,6 +47,7 @@ _SYSTEM_TABLES: dict[str, TableMetadata] = {
             _system_column("DATA_TYPE", "VARCHAR(32)"),
             _system_column("COLUMN_TYPE", "VARCHAR(256)"),
             _system_column("COLUMN_COMMENT", "VARCHAR(1024)"),
+            _system_column("EXTRA", "VARCHAR(256)"),
         ],
         "key_columns": [],
         "create_sql": "",
@@ -63,7 +64,9 @@ class DorisSession:
         self.catalog = Catalog(conn)
         self.database: str | None = None
         self.autocommit = True
+        self.last_insert_id = 0
         conn.create_function("DATABASE", 0, lambda: self.database)
+        conn.create_function("LAST_INSERT_ID", 0, lambda: self.last_insert_id)
         conn.create_function("VERSION", 0, lambda: "DorisCompat v1 (SQLiteAnything)")
         conn.create_function("ARRAY_CONTAINS", 2, _array_contains)
         conn.create_function("ARRAY_LENGTH", 1, _array_length)
@@ -81,7 +84,7 @@ class DorisSession:
             "CREATE TEMP TABLE IF NOT EXISTS _doris_info_columns ("
             "TABLE_SCHEMA TEXT, TABLE_NAME TEXT, COLUMN_NAME TEXT, ORDINAL_POSITION INTEGER, "
             "COLUMN_DEFAULT TEXT, IS_NULLABLE TEXT, DATA_TYPE TEXT, COLUMN_TYPE TEXT, "
-            "COLUMN_COMMENT TEXT)")
+            "COLUMN_COMMENT TEXT, EXTRA TEXT)")
 
     def list_databases(self, limit: int | None = None) -> list[str]:
         if limit is not None:
@@ -165,7 +168,8 @@ class DorisSession:
                     column_row = (
                         database, table["name"], column["name"], ordinal,
                         column["default"], "YES" if column["nullable"] else "NO",
-                        data_type, type_name, column.get("comment", ""))
+                        data_type, type_name, column.get("comment", ""),
+                        "auto_increment" if column.get("auto_increment") else "")
                     column_rows.append(column_row)
                     column_bytes = sum(_value_size(value) for value in column_row)
                     column_batch_bytes += column_bytes
@@ -179,7 +183,7 @@ class DorisSession:
                     if len(column_rows) >= 128 or column_batch_bytes >= 1024 * 1024:
                         self.conn.executemany(
                             "INSERT INTO temp._doris_info_columns "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", column_rows)
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", column_rows)
                         column_rows.clear()
                         column_batch_bytes = 0
         if table_rows:
@@ -188,16 +192,16 @@ class DorisSession:
                 table_rows)
         if column_rows:
             self.conn.executemany(
-                "INSERT INTO temp._doris_info_columns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                column_rows)
+                "INSERT INTO temp._doris_info_columns "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", column_rows)
 
     @property
     def in_transaction(self) -> bool:
         return self.conn.in_transaction
 
-    def begin_if_needed(self) -> None:
+    def begin_if_needed(self, *, immediate: bool = False) -> None:
         if not self.autocommit and not self.in_transaction:
-            self._transaction_command("BEGIN")
+            self._transaction_command("BEGIN IMMEDIATE" if immediate else "BEGIN")
 
     def begin(self) -> None:
         if self.in_transaction:
@@ -225,6 +229,7 @@ class DorisSession:
         self.rollback()
         self.autocommit = True
         self.database = None
+        self.last_insert_id = 0
 
     def _transaction_command(self, command: str) -> None:
         try:

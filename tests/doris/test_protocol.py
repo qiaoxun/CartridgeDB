@@ -411,6 +411,40 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_auto_increment_and_last_insert_id_over_text_and_prepared_protocols(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+                    "DUPLICATE KEY(id)")
+                inserted = client.query(
+                    "INSERT INTO generated (value) VALUES (10)")
+                self.assertEqual(inserted.insert_id, 1)
+                self.assertEqual(client.query("SELECT LAST_INSERT_ID()").rows, [["1"]])
+
+                statement_id, count = client.prepare(
+                    "INSERT INTO generated (value) VALUES (?)")
+                self.assertEqual(count, 1)
+                prepared = client.execute(statement_id, [20])
+                self.assertEqual(prepared.insert_id, 2)
+                self.assertEqual(client.query("SELECT LAST_INSERT_ID()").rows, [["2"]])
+                zero_id, zero_count = client.prepare(
+                    "INSERT INTO generated (id, value) VALUES (?, ?)")
+                self.assertEqual(zero_count, 2)
+                zero_insert = client.execute(zero_id, [0, 30])
+                self.assertEqual(zero_insert.insert_id, 3)
+                self.assertEqual(client.query("SELECT LAST_INSERT_ID()").rows, [["3"]])
+                self.assertEqual(client.query(
+                    "SELECT id, value FROM generated ORDER BY id").rows,
+                    [["1", "10"], ["2", "20"], ["3", "30"]])
+                client.reset_connection()
+                self.assertEqual(client.query("SELECT LAST_INSERT_ID()").rows, [["0"]])
+            finally:
+                client.close()
+
     def test_unique_key_replaces_row_over_mysql_protocol(self) -> None:
         with DorisServer() as server:
             client = server.connect()

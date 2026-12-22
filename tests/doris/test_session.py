@@ -69,6 +69,267 @@ class DorisSessionTest(unittest.TestCase):
             self.session.execute("SELECT id, label, rank FROM items").rows,
             [(1, "second", 7)])
 
+    def test_auto_increment_generates_ids_tracks_explicit_ids_and_last_insert_id(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "DUPLICATE KEY(id)")
+
+        first = self.session.execute("INSERT INTO generated (value) VALUES (10)")
+        explicit = self.session.execute(
+            "INSERT INTO generated (id, value) VALUES (40, 20)")
+        following = self.session.execute("INSERT INTO generated (value) VALUES (30)")
+
+        self.assertEqual(first.last_insert_id, 1)
+        self.assertEqual(explicit.last_insert_id, 40)
+        self.assertEqual(following.last_insert_id, 41)
+        bulk = self.session.execute(
+            "INSERT INTO generated (value) VALUES (50), (60)")
+        self.assertEqual(bulk.last_insert_id, 42)
+        null_value = self.session.execute(
+            "INSERT INTO generated (id, value) VALUES (NULL, 70)")
+        self.assertEqual(null_value.last_insert_id, 44)
+        zero_value = self.session.execute(
+            "INSERT INTO generated (id, value) VALUES (0, 80)")
+        self.assertEqual(zero_value.last_insert_id, 45)
+        self.assertEqual(self.session.execute("SELECT LAST_INSERT_ID()").rows, [(45,)])
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM generated ORDER BY id").rows,
+            [(1, 10), (40, 20), (41, 30), (42, 50), (43, 60),
+             (44, 70), (45, 80)])
+
+    def test_auto_increment_survives_reopen_and_rollback_is_atomic(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_auto_") as tmp:
+            path = Path(tmp) / "doris.db"
+            first = DorisSession(sqlite3.connect(path, isolation_level=None))
+            first.execute("CREATE DATABASE analytics")
+            first.execute("USE analytics")
+            first.execute(
+                "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+                "DUPLICATE KEY(id)")
+            self.assertEqual(first.execute(
+                "INSERT INTO generated (value) VALUES (1)").last_insert_id, 1)
+            first.execute("SET AUTOCOMMIT=0")
+            self.assertEqual(first.execute(
+                "INSERT INTO generated (value) VALUES (2)").last_insert_id, 2)
+            first.execute("ROLLBACK")
+            first.close()
+
+            reopened = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                reopened.execute("USE analytics")
+                result = reopened.execute(
+                    "INSERT INTO generated (value) VALUES (3)")
+                self.assertEqual(result.last_insert_id, 2)
+                self.assertEqual(reopened.execute(
+                    "SELECT id, value FROM generated ORDER BY id").rows,
+                    [(1, 1), (2, 3)])
+                record = reopened.catalog.table("analytics", "generated")
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertTrue(record["columns"][0]["auto_increment"])
+            finally:
+                reopened.close()
+
+    def test_auto_increment_insert_select_generates_ids(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE source (value INT) DUPLICATE KEY(value)")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO source VALUES (20), (10)")
+
+        inserted = self.session.execute(
+            "INSERT INTO generated (value) SELECT value FROM source ORDER BY value")
+
+        self.assertEqual(inserted.affected_rows, 2)
+        self.assertEqual(inserted.last_insert_id, 1)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM generated ORDER BY id").rows,
+            [(1, 10), (2, 20)])
+
+    def test_auto_increment_allocations_are_unique_across_connections(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_auto_race_") as tmp:
+            path = str(Path(tmp) / "doris.db")
+            setup = DorisSession(sqlite3.connect(path, isolation_level=None))
+            setup.execute("CREATE DATABASE analytics")
+            setup.execute("USE analytics")
+            setup.execute(
+                "CREATE TABLE generated (id BIGINT AUTO_INCREMENT, value INT) "
+                "DUPLICATE KEY(id)")
+            setup.close()
+            barrier = threading.Barrier(2)
+            generated_ids: list[int] = []
+            errors: list[BaseException] = []
+            lock = threading.Lock()
+
+            def insert(value: int) -> None:
+                session = DorisSession(sqlite3.connect(path, isolation_level=None, timeout=5))
+                try:
+                    session.execute("USE analytics")
+                    session.execute("SET AUTOCOMMIT=0")
+                    barrier.wait(timeout=3)
+                    generated_id = session.execute(
+                        f"INSERT INTO generated (value) VALUES ({value})").last_insert_id
+                    session.commit()
+                    with lock:
+                        generated_ids.append(generated_id)
+                except BaseException as exc:  # noqa: BLE001 - report worker failures
+                    with lock:
+                        errors.append(exc)
+                finally:
+                    session.close()
+
+            workers = [threading.Thread(target=insert, args=(value,))
+                       for value in (1, 2)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=10)
+
+            self.assertEqual([worker.is_alive() for worker in workers], [False, False])
+            self.assertEqual(errors, [])
+            self.assertEqual(sorted(generated_ids), [1, 2])
+
+    def test_auto_increment_explicit_values_advance_in_multirow_order(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "DUPLICATE KEY(id)")
+
+        inserted = self.session.execute(
+            "INSERT INTO generated (id, value) VALUES "
+            "(NULL, 1), (100, 2), (NULL, 3)")
+
+        self.assertEqual(inserted.last_insert_id, 1)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM generated ORDER BY value").rows,
+            [(1, 1), (100, 2), (101, 3)])
+
+    def test_auto_increment_rejects_hidden_rowid_in_insert_column_list(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT AUTO_INCREMENT, value INT) "
+            "DUPLICATE KEY(id)")
+
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                "INSERT INTO generated (rowid, value) VALUES (100, 1)")
+
+        self.assertEqual(raised.exception.code, 1235)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM generated").rows, [])
+
+    def test_duplicate_auto_increment_table_keeps_duplicate_key_rows(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO generated (id, value) VALUES (7, 1), (7, 2)")
+
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM generated ORDER BY value").rows,
+            [(7, 1), (7, 2)])
+        self.assertEqual(self.session.execute(
+            "INSERT INTO generated (value) VALUES (3)").last_insert_id, 8)
+
+    def test_autocommit_auto_increment_allocations_are_unique_across_connections(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_auto_race_") as tmp:
+            path = str(Path(tmp) / "doris.db")
+            setup = DorisSession(sqlite3.connect(path, isolation_level=None))
+            setup.execute("CREATE DATABASE analytics")
+            setup.execute("USE analytics")
+            setup.execute(
+                "CREATE TABLE generated (id BIGINT AUTO_INCREMENT, value INT) "
+                "DUPLICATE KEY(id)")
+            setup.close()
+            barrier = threading.Barrier(2)
+            generated_ids: list[int] = []
+            errors: list[BaseException] = []
+            lock = threading.Lock()
+
+            def insert(value: int) -> None:
+                session = DorisSession(sqlite3.connect(path, isolation_level=None, timeout=5))
+                try:
+                    session.execute("USE analytics")
+                    barrier.wait(timeout=3)
+                    generated_id = session.execute(
+                        f"INSERT INTO generated (value) VALUES ({value})").last_insert_id
+                    with lock:
+                        generated_ids.append(generated_id)
+                except BaseException as exc:  # noqa: BLE001 - report worker failures
+                    with lock:
+                        errors.append(exc)
+                finally:
+                    session.close()
+
+            workers = [threading.Thread(target=insert, args=(value,))
+                       for value in (1, 2)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=10)
+
+            self.assertEqual([worker.is_alive() for worker in workers], [False, False])
+            self.assertEqual(errors, [])
+            self.assertEqual(sorted(generated_ids), [1, 2])
+
+    def test_multirow_zero_ids_generate_distinct_unique_ids(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "UNIQUE KEY(id)")
+
+        inserted = self.session.execute(
+            "INSERT INTO generated (id, value) VALUES (0, 10), (0, 20)")
+
+        self.assertEqual(inserted.affected_rows, 2)
+        self.assertEqual(inserted.last_insert_id, 1)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM generated ORDER BY id").rows,
+            [(1, 10), (2, 20)])
+
+    def test_insert_select_zero_ids_generate_distinct_unique_ids(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE source (id INT, value INT) DUPLICATE KEY(id)")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO source VALUES (0, 10), (0, 20)")
+
+        inserted = self.session.execute(
+            "INSERT INTO generated (id, value) "
+            "SELECT id, value FROM source ORDER BY value")
+
+        self.assertEqual(inserted.affected_rows, 2)
+        self.assertEqual(inserted.last_insert_id, 1)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM generated ORDER BY id").rows,
+            [(1, 10), (2, 20)])
+
+    def test_unique_auto_increment_keeps_unique_key_replacement_semantics(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO generated (id, value) VALUES (5, 1)")
+        self.session.execute("INSERT INTO generated (id, value) VALUES (5, 2)")
+
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM generated").rows, [(5, 2)])
+        self.assertEqual(self.session.execute(
+            "INSERT INTO generated (value) VALUES (3)").last_insert_id, 6)
+
     def test_unique_key_persists_after_file_backed_session_reopens(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sqliteany_doris_unique_") as tmp:
             path = Path(tmp) / "doris.db"

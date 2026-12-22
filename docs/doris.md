@@ -77,7 +77,9 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 - 多个逻辑数据库共存在一个项目的 `doris.db` 中；不同项目使用不同文件。
 - 支持 `CREATE/DROP DATABASE`、`SHOW DATABASES`、`USE`。未选库时访问未限定表名返回错误。
 - 支持 `DUPLICATE KEY` 和 `UNIQUE KEY` 表。Duplicate Key 的键列仅保留在元数据中，不作为唯一约束，重复键行都保留。Unique Key 仅接受标量且声明为 `NOT NULL` 的键列；普通 `INSERT` 对相同键执行本地 SQLite 原子整行替换。后续插入省略的非键列会取 SQLite 默认值或 `NULL`，不会保留旧行的值。
-- 支持 `CREATE/DROP/TRUNCATE TABLE`、添加/删除/重命名列。
+- 支持每表一个标量整数 `AUTO_INCREMENT` 列（`TINYINT`、`SMALLINT`、`INT`、`INTEGER`、`BIGINT`、`INT1/2/4/8`、`YEAR`）。省略列、插入 `NULL` 或默认模式下插入 `0` 时由 DorisCompat 从私有 SQLite catalog 高水位分配 ID；显式非零整数 ID 会按插入顺序推进后续分配。高水位与行处于同一 SQLite 写事务，重启后保留，回滚会撤销未提交分配；SQLite 写锁负责并发分配。文本和 prepared INSERT 的 OK 包返回本次插入第一条生成 ID（若本次全为显式非零值则返回第一行 ID），`LAST_INSERT_ID()` 返回当前连接最近一次含该列插入的对应 ID。`DESC`、`SHOW CREATE TABLE` 和 `information_schema.columns.EXTRA` 显示 `auto_increment`。DUPLICATE KEY 表不会因 AUTO_INCREMENT 列增加唯一约束；UNIQUE KEY 仍只按声明的唯一键执行替换。
+- 支持 `CREATE/DROP/TRUNCATE TABLE`、`ALTER TABLE ... RENAME [TO] ...`，以及添加/删除/重命名普通列；这些操作会保留 AUTO_INCREMENT 元数据和序列。
+- AUTO_INCREMENT 仅属于 SQLiteAnything 的 DorisCompat 层；没有修改 USL 仓库或启用 USL 写入。
 - 支持常见 `ENGINE=OLAP`、`DISTRIBUTED BY ... BUCKETS ...`、`PARTITION BY RANGE ...` 和 `PROPERTIES(...)` 建表选项的语法解析；这些物理设置不会在 SQLite 中生效。
 
 ### 查询与类型
@@ -94,6 +96,7 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 ## 4. 明确不支持
 
 - Aggregate Key、BITMAP、HLL；Unique Key 不支持 partial updates、sequence columns、delete signs 或完整 Merge-on-Write 行为。
+- AUTO_INCREMENT 不支持多列、非整数/复合类型、列 DEFAULT、建表后 ADD/DROP AUTO_INCREMENT 列，或修改列触发的表重建；暂不支持通过重命名以外的表 swap/recovery 工作流。自动分配值单调递增；显式重复 ID 仍遵循表的键模型，DUPLICATE KEY 允许重复，UNIQUE KEY 按声明的键约束处理。AUTO_INCREMENT INSERT 不允许显式指定 SQLite 隐藏 `rowid` / `_rowid_` / `oid` 列名；若表声明了全部三个名称，则无法分配并会返回 Doris 错误。序列使用 SQLite 有符号 64 位范围，不模拟较窄 Doris 整数类型的溢出边界；零值始终表示生成 ID，不支持 `NO_AUTO_VALUE_ON_ZERO`。
 - Stream Load、分区管理、分桶/副本实际分布、索引、Rollup、物化视图。
 - `UPDATE`、`DELETE`、CTE、派生表子查询、UNION / INTERSECT / EXCEPT、窗口函数、prepared UPDATE/DELETE、游标与多结果集、TLS、压缩、完整系统变量与完整 catalog。
 - 事务是单个 SQLite 文件内的本地事务，不模拟 Doris FE/BE 的分布式事务、两阶段提交或副本协调。

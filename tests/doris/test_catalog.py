@@ -185,6 +185,22 @@ class CatalogTest(unittest.TestCase):
             finally:
                 check.close()
 
+    def test_auto_increment_sequence_is_removed_with_table(self) -> None:
+        self.catalog.create_database("analytics")
+        physical = self.catalog.register_table(
+            "analytics", "items",
+            [{"name": "id", "type": "BIGINT", "nullable": False,
+              "default": None, "auto_increment": True}],
+            [], "ddl")
+        self.catalog.create_auto_increment(physical)
+        self.catalog.set_auto_increment_high_watermark(physical, 17)
+
+        self.catalog.drop_table("analytics", "items")
+
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM _doris_catalog_autoincrement "
+            "WHERE physical = ?", (physical,)).fetchone()[0], 0)
+
     def test_register_table_requires_existing_database(self) -> None:
         with self.assertRaises(CatalogError):
             self.catalog.register_table(
@@ -289,6 +305,25 @@ class CatalogTest(unittest.TestCase):
         self.assertIsNotNone(record)
         assert record is not None
         self.assertEqual(record["key_model"], "UNIQUE")
+
+    def test_auto_increment_column_metadata_is_stable_and_optional(self) -> None:
+        self.catalog.create_database("analytics")
+        columns = [
+            {"name": "id", "type": "BIGINT", "nullable": False,
+             "default": None, "auto_increment": True},
+            {"name": "value", "type": "INT", "nullable": True,
+             "default": None},
+        ]
+        self.catalog.register_table(
+            "analytics", "items", columns, ["id"],
+            "CREATE TABLE items (id BIGINT AUTO_INCREMENT) DUPLICATE KEY(id)")
+
+        record = self.catalog.table("analytics", "items")
+
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertTrue(record["columns"][0]["auto_increment"])
+        self.assertNotIn("auto_increment", record["columns"][1])
 
     def test_register_table_rejects_unknown_key_model(self) -> None:
         self.catalog.create_database("analytics")

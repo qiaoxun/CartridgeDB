@@ -52,6 +52,150 @@ class DorisDdlTest(unittest.TestCase):
         self.assertEqual(self.session.execute("SELECT category FROM events").rows,
                          [("kept",)])
 
+    def test_auto_increment_metadata_and_show_create_survive_column_rename(self) -> None:
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "DUPLICATE KEY(id)")
+        record = self.session.catalog.table("analytics", "generated")
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertTrue(record["columns"][0]["auto_increment"])
+        self.assertIn("auto_increment", self.session.execute(
+            "DESC generated").rows[0][5])
+        self.assertEqual(self.session.execute(
+            "SELECT EXTRA FROM information_schema.columns "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='generated' "
+            "AND COLUMN_NAME='id'").rows, [("auto_increment",)])
+
+        self.session.execute("ALTER TABLE generated RENAME COLUMN id TO generated_id")
+
+        record = self.session.catalog.table("analytics", "generated")
+        assert record is not None
+        self.assertTrue(record["columns"][0]["auto_increment"])
+        self.assertIn("AUTO_INCREMENT", self.session.execute(
+            "SHOW CREATE TABLE generated").rows[0][1])
+        self.session.execute("ALTER TABLE generated ADD COLUMN note INT")
+        self.assertTrue(self.session.catalog.table(
+            "analytics", "generated")["columns"][0]["auto_increment"])
+        self.assertEqual(self.session.execute(
+            "INSERT INTO generated (value, note) VALUES (9, 3)").last_insert_id, 1)
+        self.session.execute("ALTER TABLE generated DROP COLUMN note")
+        self.assertEqual(self.session.execute(
+            "INSERT INTO generated (value) VALUES (10)").last_insert_id, 2)
+
+    def test_auto_increment_sequence_survives_table_rename(self) -> None:
+        self.session.execute(
+            "CREATE TABLE old_generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "UNIQUE KEY(id)")
+        self.session.execute(
+            "INSERT INTO old_generated (id, value) VALUES (25, 1)")
+        self.session.execute("ALTER TABLE old_generated RENAME TO renamed_generated")
+
+        self.assertIsNone(self.session.catalog.table("analytics", "old_generated"))
+        renamed = self.session.catalog.table("analytics", "renamed_generated")
+        self.assertIsNotNone(renamed)
+        assert renamed is not None
+        self.assertTrue(renamed["columns"][0]["auto_increment"])
+        self.assertEqual(renamed["key_model"], "UNIQUE")
+        self.assertIn("`renamed_generated`", self.session.execute(
+            "SHOW CREATE TABLE renamed_generated").rows[0][1])
+        self.assertEqual(self.session.execute(
+            "INSERT INTO renamed_generated (value) VALUES (2)").last_insert_id, 26)
+
+    def test_auto_increment_rejects_noninteger_and_multiple_columns(self) -> None:
+        statements = (
+            "CREATE TABLE bad_text (id VARCHAR(10) AUTO_INCREMENT) DUPLICATE KEY(id)",
+            "CREATE TABLE bad_decimal (id DECIMAL(10,0) AUTO_INCREMENT) DUPLICATE KEY(id)",
+            "CREATE TABLE bad_complex (id ARRAY<INT> AUTO_INCREMENT) DUPLICATE KEY(id)",
+            ("CREATE TABLE bad_many (a INT AUTO_INCREMENT, b BIGINT AUTO_INCREMENT) "
+             "DUPLICATE KEY(a)"),
+        )
+        for statement in statements:
+            with self.subTest(statement=statement):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(statement)
+                self.assertEqual(raised.exception.code, 1235)
+
+    def test_auto_increment_column_cannot_be_dropped_or_added_late(self) -> None:
+        self.session.execute(
+            "CREATE TABLE generated (id INT AUTO_INCREMENT) DUPLICATE KEY(id)")
+        for statement in (
+                "ALTER TABLE generated DROP COLUMN id",
+                "ALTER TABLE generated ADD COLUMN next_id INT AUTO_INCREMENT"):
+            with self.subTest(statement=statement):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(statement)
+                self.assertEqual(raised.exception.code, 1235)
+
+    def test_usl_metadata_auto_increment_table_definitions(self) -> None:
+        statements = (
+            (
+                "CREATE TABLE _meta_object_type ("
+                "object_type_id VARCHAR(255) NOT NULL, id BIGINT NOT NULL AUTO_INCREMENT, "
+                "table_name VARCHAR(255) NOT NULL, id_column VARCHAR(255) NOT NULL, "
+                "description STRING NULL, domain_id VARCHAR(255) NOT NULL) "
+                "UNIQUE KEY(object_type_id) DISTRIBUTED BY HASH(object_type_id) BUCKETS 1 "
+                "PROPERTIES ('replication_num'='1')"),
+            (
+                "CREATE TABLE _meta_object_type_field ("
+                "object_type_id VARCHAR(255) NOT NULL, field_name VARCHAR(255) NOT NULL, "
+                "id BIGINT NOT NULL AUTO_INCREMENT, column_name VARCHAR(255) NOT NULL, "
+                "column_type VARCHAR(255) NOT NULL, categorical TINYINT NOT NULL DEFAULT 0, "
+                "description STRING NULL) UNIQUE KEY(object_type_id, field_name)"),
+            (
+                "CREATE TABLE _meta_link_type ("
+                "link_type_id VARCHAR(255) NOT NULL, id BIGINT NOT NULL AUTO_INCREMENT, "
+                "table_name VARCHAR(255) NOT NULL, src_column VARCHAR(255) NOT NULL, "
+                "dst_column VARCHAR(255) NOT NULL, src_object_type_id VARCHAR(255) NOT NULL, "
+                "dst_object_type_id VARCHAR(255) NOT NULL, storage_kind VARCHAR(32) NOT NULL, "
+                "fk_object_type_id VARCHAR(255) NULL, fk_column VARCHAR(255) NULL, "
+                "description STRING NULL, domain_id VARCHAR(255) NOT NULL) "
+                "UNIQUE KEY(link_type_id)"),
+            (
+                "CREATE TABLE _meta_link_type_field ("
+                "link_type_id VARCHAR(255) NOT NULL, field_name VARCHAR(255) NOT NULL, "
+                "id BIGINT NOT NULL AUTO_INCREMENT, column_name VARCHAR(255) NOT NULL, "
+                "column_type VARCHAR(255) NOT NULL, description STRING NULL) "
+                "UNIQUE KEY(link_type_id, field_name)"),
+        )
+        for statement in statements:
+            self.session.execute(statement)
+
+        self.assertEqual(self.session.execute(
+            "INSERT INTO _meta_object_type "
+            "(object_type_id, table_name, id_column, description, domain_id) "
+            "VALUES ('plant', 'plant', 'id', NULL, 'domain')").last_insert_id, 1)
+        self.assertEqual(self.session.execute(
+            "INSERT INTO _meta_object_type_field "
+            "(object_type_id, field_name, column_name, column_type) "
+            "VALUES ('plant', 'name', 'name', 'VARCHAR')").last_insert_id, 1)
+        self.assertEqual(self.session.execute(
+            "INSERT INTO _meta_link_type "
+            "(link_type_id, table_name, src_column, dst_column, src_object_type_id, "
+            "dst_object_type_id, storage_kind, domain_id) "
+            "VALUES ('owns', 'owns', 'src', 'dst', 'plant', 'line', 'join', 'domain')"
+        ).last_insert_id, 1)
+        self.assertEqual(self.session.execute(
+            "INSERT INTO _meta_link_type_field "
+            "(link_type_id, field_name, column_name, column_type) "
+            "VALUES ('owns', 'since', 'since', 'DATE')").last_insert_id, 1)
+
+    def test_column_rename_updates_preserved_partition_and_distribution_columns(self) -> None:
+        self.session.execute(
+            "CREATE TABLE daily (id INT, day DATE) DUPLICATE KEY(id) "
+            "PARTITION BY RANGE(day) "
+            "(PARTITION p1 VALUES LESS THAN ('2025-01-01')) "
+            "DISTRIBUTED BY HASH(id) BUCKETS 4")
+
+        self.session.execute("ALTER TABLE daily RENAME COLUMN day TO event_day")
+        self.session.execute("ALTER TABLE daily RENAME COLUMN id TO row_id")
+
+        create_sql = self.session.execute("SHOW CREATE TABLE daily").rows[0][1]
+        self.assertIn("PARTITION BY RANGE(event_day)", create_sql)
+        self.assertIn("DISTRIBUTED BY HASH(row_id)", create_sql)
+        self.assertNotIn("RANGE(day)", create_sql)
+        self.assertNotIn("HASH(id)", create_sql)
+
     def test_default_string_keywords_are_not_parsed_as_constraints(self) -> None:
         self.session.execute(
             "CREATE TABLE defaults (id INT, value VARCHAR(80) "

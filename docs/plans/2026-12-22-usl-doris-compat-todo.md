@@ -74,12 +74,16 @@
 
 ### 2.1 `AUTO_INCREMENT`
 
-- [ ] Parse and persist one scalar integer `AUTO_INCREMENT` column per table.
-- [ ] Implement durable, concurrent ID allocation compatible with omitted and explicit IDs.
-- [ ] Return `last_insert_id` over text and prepared protocols.
-- [ ] Preserve auto-increment metadata across reopen, rename, and schema rebuild.
-- [ ] Report `auto_increment` in `DESC`, `SHOW CREATE TABLE`, and `information_schema`.
-- [ ] Add tests based on USL `_meta_object_type`, `_meta_object_type_field`, `_meta_link_type`, and `_meta_link_type_field` definitions.
+- [x] Parse and persist one scalar integer `AUTO_INCREMENT` column per table in column catalog metadata.
+- [x] Use a private SQLite catalog high-water mark for durable, SQLite-serialized allocation; omitted and `NULL` values generate IDs, explicit IDs advance the sequence in row order.
+- [x] Return the first inserted ID over text and prepared protocol OK packets; expose it through session-scoped `LAST_INSERT_ID()`.
+- [x] Preserve metadata and sequence through reopen, table rename, and supported ordinary-column add/drop/rename operations.
+- [ ] Preserve metadata through schema rebuild. `MODIFY COLUMN` rebuild is not supported yet (see Task 2.5).
+- [x] Report `auto_increment` in `DESC`, `SHOW CREATE TABLE`, and `information_schema.columns.EXTRA`.
+- [x] Add tests based on USL `_meta_object_type`, `_meta_object_type_field`, `_meta_link_type`, and `_meta_link_type_field` definitions. The USL repository remains unchanged and read-only.
+
+**Compatibility edges:** Only one scalar integer auto column is accepted. Noninteger/complex types, multiple auto columns, defaults, and late ADD/DROP of the auto column are rejected. Omitted, NULL, and zero values generate IDs; nonzero explicit IDs advance the sequence in insertion order. Duplicate Key tables retain duplicate rows and explicit IDs; generated IDs are allocated above the committed high-water mark. UNIQUE KEY replacement follows its declared key. Rollbacks undo the row and uncommitted sequence advance; SQLite locking serializes concurrent inserts. Explicit use of SQLite's hidden `rowid`, `_rowid_`, or `oid` target columns is rejected; declaring all three names also prevents allocation. Allocation uses signed 64-bit values without narrower Doris integer overflow checks, and `NO_AUTO_VALUE_ON_ZERO` is not supported.
+
 
 ### 2.2 `UPDATE`
 
@@ -112,8 +116,8 @@
 
 ### 2.6 Table rename and swap
 
-- [ ] Implement `ALTER TABLE old RENAME new` with logical and physical catalog updates.
-- [ ] Preserve data, key model, metadata, and dependent local objects.
+- [x] Implement `ALTER TABLE old RENAME new` with logical and physical catalog updates.
+- [x] Preserve data, key model, metadata, and dependent local objects.
 - [ ] Support USL temporary-table build, drop-target, rename-to-target flow.
 - [ ] Add crash/failure cleanup and recovery tests.
 

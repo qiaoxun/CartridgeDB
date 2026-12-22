@@ -18,6 +18,7 @@ class _RequiredColumnMetadata(TypedDict):
 
 class ColumnMetadata(_RequiredColumnMetadata, total=False):
     comment: str
+    auto_increment: bool
 
 
 class TableMetadata(TypedDict):
@@ -47,6 +48,9 @@ class Catalog:
             "columns_json TEXT NOT NULL, key_columns_json TEXT NOT NULL, create_sql TEXT NOT NULL, "
             "key_model TEXT NOT NULL DEFAULT 'DUPLICATE', "
             "PRIMARY KEY(database_name, name))")
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS _doris_catalog_autoincrement ("
+            "physical TEXT PRIMARY KEY, high_watermark INTEGER NOT NULL DEFAULT 0)")
         if not self._has_key_model_column():
             try:
                 self.conn.execute(
@@ -104,6 +108,10 @@ class Catalog:
                 else:
                     drop_physical(table_name)
             self.conn.execute(
+                "DELETE FROM _doris_catalog_autoincrement WHERE physical IN "
+                "(SELECT physical FROM _doris_catalog_tables WHERE database_name = ?)",
+                (name,))
+            self.conn.execute(
                 "DELETE FROM _doris_catalog_tables WHERE database_name = ?", (name,))
             self.conn.execute(
                 "DELETE FROM _doris_catalog_databases WHERE name = ?", (name,))
@@ -143,6 +151,26 @@ class Catalog:
             "FROM _doris_catalog_tables WHERE database_name = ? AND name = ?",
             (database, name)).fetchone()
         return self._decode_table(row) if row is not None else None
+
+    def create_auto_increment(self, physical: str) -> None:
+        self.conn.execute(
+            "INSERT INTO _doris_catalog_autoincrement(physical, high_watermark) "
+            "VALUES (?, 0)", (physical,))
+
+    def auto_increment_high_watermark(self, physical: str) -> int:
+        row = self.conn.execute(
+            "SELECT high_watermark FROM _doris_catalog_autoincrement "
+            "WHERE physical = ?", (physical,)).fetchone()
+        if row is None:
+            raise CatalogError("AUTO_INCREMENT 序列元数据不存在")
+        return int(row[0])
+
+    def set_auto_increment_high_watermark(self, physical: str, value: int) -> None:
+        cursor = self.conn.execute(
+            "UPDATE _doris_catalog_autoincrement SET high_watermark = ? "
+            "WHERE physical = ?", (value, physical))
+        if cursor.rowcount != 1:
+            raise CatalogError("AUTO_INCREMENT 序列元数据不存在")
 
     def iter_tables(self, database: str,
                     limit: int | None = None) -> Iterator[TableMetadata]:
@@ -206,6 +234,27 @@ class Catalog:
             if cursor.rowcount != 1:
                 raise CatalogError(f"表不存在：{database}.{name}")
 
+    def rename_table(self, database: str, old_name: str, new_name: str,
+                     create_sql: str, *,
+                     rename_physical: Callable[[str, str], None]) -> None:
+        with self._savepoint("doris_rename_table"):
+            table = self.table(database, old_name)
+            if table is None:
+                raise CatalogError(f"表不存在：{database}.{old_name}")
+            if self.table(database, new_name) is not None:
+                raise CatalogError(f"表已存在：{database}.{new_name}")
+            new_physical = self._physical_name(database, new_name)
+            rename_physical(table["physical"], new_physical)
+            cursor = self.conn.execute(
+                "UPDATE _doris_catalog_tables SET name = ?, physical = ?, create_sql = ? "
+                "WHERE database_name = ? AND name = ?",
+                (new_name, new_physical, create_sql, database, old_name))
+            if cursor.rowcount != 1:
+                raise CatalogError(f"表不存在：{database}.{old_name}")
+            self.conn.execute(
+                "UPDATE _doris_catalog_autoincrement SET physical = ? WHERE physical = ?",
+                (new_physical, table["physical"]))
+
     def drop_table(self, database: str, name: str, *,
                    if_exists: bool = False) -> str | None:
         with self._savepoint("doris_drop_table"):
@@ -217,6 +266,9 @@ class Catalog:
             self.conn.execute(
                 "DELETE FROM _doris_catalog_tables WHERE database_name = ? AND name = ?",
                 (database, name))
+            self.conn.execute(
+                "DELETE FROM _doris_catalog_autoincrement WHERE physical = ?",
+                (table["physical"],))
             return table["physical"]
 
     def _database_exists(self, name: str) -> bool:
@@ -243,6 +295,8 @@ class Catalog:
                          or isinstance(column.get("default"), str))
                     and ("comment" not in column
                          or isinstance(column["comment"], str))
+                    and ("auto_increment" not in column
+                         or isinstance(column["auto_increment"], bool))
                     for column in columns):
                 raise ValueError("列元数据格式错误")
             if not isinstance(key_columns, list) or not all(
