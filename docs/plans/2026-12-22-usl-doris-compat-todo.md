@@ -1,0 +1,319 @@
+# USL ↔ DorisCompat Compatibility TODO
+
+**Goal:** Run unchanged `universal-semantic-layer` Doris workloads against SQLiteAnything by implementing their observable requirements in DorisCompat.
+
+**Execution rule:** Complete tasks in order. Dispatch a fresh implementation subagent for each checkbox group, require tests first, run a separate code-review subagent, fix findings, then commit that task before starting the next one.
+
+**External repository rule:** `/Users/joeyqiao/bot/projects/universal-semantic-layer` is read-only. Do not create, modify, or commit files there. Integration fixtures and Compose files belong in SQLiteAnything.
+
+**Compatibility boundary:** Implement faithful local behavior where SQLite can provide the same client-visible result. Distributed storage, replicas, FE/BE scheduling, and high availability cannot be made real inside SQLite; expose only the single-node responses USL observes, and document the missing distributed guarantees.
+
+## Status legend
+
+- `[ ]` not started
+- `[-]` in progress
+- `[x]` implemented, reviewed, tested, and committed
+- `[!]` blocked by a named prerequisite
+
+## Milestone 0 — Reproducible unchanged-USL harness
+
+### 0.1 USL compatibility fixtures
+
+- [ ] Add `realenv/usl/README.md` describing the unchanged-USL contract and test commands.
+- [ ] Add `realenv/usl/docker-compose.yml` that starts SQLiteAnything plus a read-only USL client image built from `${USL_ROOT}/dw` or `${USL_ROOT}/ontology-storage/ontology-api`.
+- [ ] Add an isolated DorisCompat config and named test volume; publish no database ports to the host.
+- [ ] Add `tests/usl/` fixtures copied from USL SQL behavior, with source comments and paths but no dependency on modifying USL.
+- [ ] Add a smoke command that proves the external USL Git worktree remains clean before and after tests.
+
+**Acceptance:** Compose validates, only SQLiteAnything-owned files change, and a baseline run records each current failure without hiding unsupported behavior.
+
+## Milestone 1 — MySQL session and wire blockers
+
+### 1.1 Real transactions and autocommit
+
+- [ ] Add per-`DorisSession` `autocommit` state and transaction state.
+- [ ] Implement `SET [SESSION] AUTOCOMMIT=0|1`.
+- [ ] Implement lazy transaction start for supported DDL/DML while autocommit is off.
+- [ ] Implement `BEGIN`, `START TRANSACTION`, `COMMIT`, and `ROLLBACK`.
+- [ ] Commit an active transaction when switching autocommit from 0 to 1.
+- [ ] Roll back on disconnect and `COM_RESET_CONNECTION`; reset database and session state.
+- [ ] Advertise `CLIENT_TRANSACTIONS` and emit accurate `AUTOCOMMIT`/`IN_TRANS` status flags in OK and EOF packets.
+- [ ] Add two-connection visibility, rollback, DDL, Unique Key, disconnect, reset, and unchanged-PyMySQL-default tests.
+
+**Files:** `server/doris/session.py`, `server/doris/sql.py`, `server/doris/core.py`, `server/mysql/wire.py`, `tests/doris/test_session.py`, `tests/doris/test_protocol.py`, `tests/e2e/test_doris.py`.
+
+**Acceptance:** Unchanged USL `DorisSync` can connect with PyMySQL defaults and its explicit `commit()` calls persist each batch atomically.
+
+### 1.2 MySQL prepared statements
+
+- [ ] Implement per-session statement IDs and lifecycle state.
+- [ ] Implement `COM_STMT_PREPARE`, including placeholder counting outside comments/literals and parameter/result metadata.
+- [ ] Implement `COM_STMT_EXECUTE` null bitmap, type codes, signedness, repeated execution, and bound values.
+- [ ] Implement binary result rows and declared Doris/MySQL column types.
+- [ ] Implement `COM_STMT_SEND_LONG_DATA`, `COM_STMT_RESET`, and `COM_STMT_CLOSE` semantics.
+- [ ] Preserve bound parameters through every SQL rewrite; never interpolate values.
+- [ ] Release prepared statements on reset and disconnect.
+- [ ] Add real `mysql_async` integration tests using unchanged USL query shapes.
+
+**Files:** `server/doris/core.py`, `server/mysql/wire.py`, new `server/doris/prepared.py`, `server/doris/session.py`, tests under `tests/doris/` and `tests/usl/`.
+
+**Acceptance:** USL `mysql_async::exec`, `exec_first`, and `exec_drop` work for SELECT, INSERT, UPDATE, and DELETE without connection poisoning.
+
+### 1.3 Parameterized predicates
+
+- [ ] Allow bound parameters in `LIKE`, including `LOWER(CAST(col AS CHAR)) LIKE LOWER(?)`.
+- [ ] Support prepared `IN (...)`, null comparisons, range predicates, limits, and ordering values used by USL.
+- [ ] Preserve parameter order through nested queries and rewrites.
+- [ ] Keep literal-only safety checks for unbound dynamic SQL.
+
+**Acceptance:** USL search/filter SQL executes through prepared statements with correct wildcard and NULL semantics.
+
+## Milestone 2 — Startup-critical DDL and DML
+
+### 2.1 `AUTO_INCREMENT`
+
+- [ ] Parse and persist one scalar integer `AUTO_INCREMENT` column per table.
+- [ ] Implement durable, concurrent ID allocation compatible with omitted and explicit IDs.
+- [ ] Return `last_insert_id` over text and prepared protocols.
+- [ ] Preserve auto-increment metadata across reopen, rename, and schema rebuild.
+- [ ] Report `auto_increment` in `DESC`, `SHOW CREATE TABLE`, and `information_schema`.
+- [ ] Add tests based on USL `_meta_object_type`, `_meta_object_type_field`, `_meta_link_type`, and `_meta_link_type_field` definitions.
+
+### 2.2 `UPDATE`
+
+- [ ] Implement single-table `UPDATE` with qualified names and optional aliases.
+- [ ] Support prepared assignments, arithmetic such as `revision = revision + 1`, and `NOW()` values.
+- [ ] Rewrite Doris/MySQL alias syntax to valid SQLite without changing predicates.
+- [ ] Return accurate affected-row counts and participate in transactions.
+- [ ] Explicitly reject unsupported multi-table or partition updates.
+
+### 2.3 `DELETE`
+
+- [ ] Implement single-table `DELETE` with qualified names and optional aliases.
+- [ ] Support prepared predicates, affected rows, transaction rollback, and `information_schema` protection.
+- [ ] Explicitly reject unsupported multi-table and partition deletes.
+
+### 2.4 Constraint DDL
+
+- [ ] Implement `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE (...)`.
+- [ ] Treat a constraint identical to the existing Doris `UNIQUE KEY` as idempotent while preserving its name in metadata.
+- [ ] Create and enforce additional local unique constraints when representable.
+- [ ] Reject unsupported constraint kinds with stable Doris errors rather than SQLite syntax errors.
+
+### 2.5 Column modification
+
+- [ ] Implement `ALTER TABLE ... MODIFY COLUMN` through an atomic SQLite table rebuild.
+- [ ] Support USL nullability relaxation and compatible type/default changes.
+- [ ] Validate all existing rows before narrowing or adding `NOT NULL`.
+- [ ] Preserve key model, constraints, auto-increment, comments, data, and catalog metadata.
+- [ ] Roll back the complete rebuild on any failure.
+
+### 2.6 Table rename and swap
+
+- [ ] Implement `ALTER TABLE old RENAME new` with logical and physical catalog updates.
+- [ ] Preserve data, key model, metadata, and dependent local objects.
+- [ ] Support USL temporary-table build, drop-target, rename-to-target flow.
+- [ ] Add crash/failure cleanup and recovery tests.
+
+**Acceptance for Milestone 2:** USL `init.sql` and migrations run through all DDL/DML statements that have faithful local equivalents.
+
+## Milestone 3 — Required functions and types
+
+### 3.1 Date/time functions
+
+- [ ] Implement statement-stable `NOW()`.
+- [ ] Implement `FROM_UNIXTIME()`.
+- [ ] Implement `TIMESTAMPDIFF()` and `TIMESTAMPADD()` for USL-used units.
+- [ ] Implement `DATE_TRUNC()` with Doris argument order and timezone behavior.
+- [ ] Accept `CURRENT_TIMESTAMP()` as well as keyword form.
+- [ ] Match USL `DORIS_TIMEZONE_OFFSET` expectations for naive DATETIME values.
+
+### 3.2 String and numeric functions
+
+- [ ] Verify and test `LOWER`, `CAST(... AS CHAR)`, `COALESCE`, `NULLIF`, `HEX`, `TRIM`, `LENGTH`, `FLOOR`, and `CASE` semantics.
+- [ ] Implement Doris-compatible `LEFT()` and `RIGHT()`.
+- [ ] Implement `MURMUR_HASH3_64()` deterministically.
+- [ ] Add NULL, Unicode, binary, overflow, and invalid-argument tests.
+
+### 3.3 Wider USL type declarations
+
+- [ ] Add executable or metadata-preserving mappings for `LARGEINT`, `JSONB`, `IPV4`, `IPV6`, `VARIANT`, `TIMEV2`, `DECIMAL32`, `DECIMAL64`, `DECIMAL128`, and `DECIMAL256`.
+- [ ] Keep original type, precision, scale, and nullability in catalog metadata.
+- [ ] Define deterministic local serialization and validation for non-native types.
+- [ ] Reserve `HLL`, `BITMAP`, and `QUANTILE_STATE` for their dedicated emulation task.
+- [ ] Document width, collation, coercion, and overflow differences that SQLite cannot enforce identically.
+
+## Milestone 4 — Query shapes generated by USL
+
+### 4.1 Nested and correlated queries
+
+- [ ] Remove blanket multi-`SELECT` rejection.
+- [ ] Make table, decimal, complex-type, and qualified-name rewrites scope-aware.
+- [ ] Support derived tables, scalar subqueries, `EXISTS`, `NOT EXISTS`, and correlated references.
+- [ ] Add USL ABAC, relation traversal, migration seed, and count-query fixtures.
+
+### 4.2 CTEs
+
+- [ ] Support non-recursive CTEs used by USL feature and dbt SQL.
+- [ ] Preserve CTE names so they are not rewritten as physical tables.
+- [ ] Support prepared parameters inside CTE bodies.
+- [ ] Explicitly reject recursive CTE variants until separately tested.
+
+### 4.3 Window functions
+
+- [ ] Support `ROW_NUMBER() OVER (ORDER BY ...)` and USL-used partition/frame variants.
+- [ ] Preserve exact ordering and NULL behavior.
+- [ ] Reject unsupported Doris-only frames with stable errors.
+
+### 4.4 Set operations
+
+- [ ] Support `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT` where SQLite behavior matches.
+- [ ] Preserve column metadata and prepared parameters across branches.
+
+### 4.5 CTAS and overwrite
+
+- [ ] Implement Doris-style `CREATE TABLE ... KEY ... DISTRIBUTED ... PROPERTIES ... AS SELECT`.
+- [ ] Infer and persist output-column metadata.
+- [ ] Implement whole-table `INSERT OVERWRITE` atomically.
+- [ ] Support USL append/incremental behavior that has a faithful local row-level equivalent.
+- [ ] Reject physical partition/tablet overwrite semantics explicitly.
+
+**Acceptance:** Representative USL `sql_gen.rs` and dbt model fixtures execute unchanged and return expected rows.
+
+## Milestone 5 — Metadata, dbt, and external catalog compatibility
+
+### 5.1 Expand metadata surfaces
+
+- [ ] Add required `information_schema` tables/columns for dbt-doris and mysql_async metadata discovery.
+- [ ] Add keys, constraints, indexes, auto-increment, schemas, catalogs, views, and functions metadata.
+- [ ] Support required `SHOW` variants and filters with deterministic ordering.
+- [ ] Keep metadata synchronized after ALTER, CTAS, rename, and drop.
+
+### 5.2 dbt-doris adapter compatibility
+
+- [ ] Capture every startup/introspection/session SQL statement emitted by the pinned dbt-doris version.
+- [ ] Implement supported session variables and relation-management statements.
+- [ ] Add unchanged dbt compile/run tests for representative USL models.
+- [ ] Cover table, append incremental, Unique Key, and insert-overwrite paths.
+
+### 5.3 PostgreSQL JDBC catalog emulation
+
+- [ ] Implement configured external catalog metadata and three-part `catalog.database.table` resolution.
+- [ ] Add a PostgreSQL source adapter without modifying USL; keep credentials out of logs.
+- [ ] Push down supported SELECTs or materialize bounded results locally with strict row/byte/time limits.
+- [ ] Support the `pg_salesforce` source patterns used by USL dbt models.
+- [ ] Reject unsupported cross-engine writes and distributed pushdown explicitly.
+
+**Acceptance:** Unchanged USL dbt models can read their PostgreSQL source and materialize supported Doris targets locally.
+
+## Milestone 6 — Bitmap and custom memory-block path
+
+### 6.1 Bitmap type and functions
+
+- [ ] Add deterministic local `BITMAP` storage.
+- [ ] Implement `BITMAP_AGG()` and `BITMAP_CONTAINS()`.
+- [ ] Add bounded memory use, serialization validation, aggregate, NULL, and concurrency tests.
+- [ ] Document that local serialization is not Doris binary wire/storage format.
+
+### 6.2 Memory-block store
+
+- [ ] Add an authenticated HTTP listener for USL-compatible port/configuration.
+- [ ] Implement `PUT /api/memory_block/{session}/{name}`.
+- [ ] Implement block and session `DELETE` endpoints.
+- [ ] Validate session/block names, schema, types, payload shape, row/byte limits, and auth token.
+- [ ] Make lifecycle cleanup deterministic on success, failure, timeout, and restart.
+
+### 6.3 `memory_block` table-valued function
+
+- [ ] Parse `memory_block("session_id"=..., "name"=...)` in `FROM`.
+- [ ] Materialize the referenced block safely into query-local SQLite state.
+- [ ] Integrate with bitmap aggregation and guided-scan SQL.
+- [ ] Preserve isolation between sessions and reject missing/expired blocks clearly.
+
+**Acceptance:** Unchanged USL deep multi-hop load and linked-factor scoring tests pass locally.
+
+## Milestone 7 — FE facade and administrative compatibility
+
+### 7.1 FE health/bootstrap HTTP
+
+- [ ] Add the `/api/bootstrap` response required by USL health checks.
+- [ ] Bind it to a separate configurable FE HTTP port without exposing the management console.
+- [ ] Share authentication, lifecycle, health, and version state with Doris middleware.
+
+### 7.2 Single-node backend administration
+
+- [ ] Implement `SHOW BACKENDS` with one deterministic local backend row.
+- [ ] Implement idempotent `ALTER SYSTEM ADD BACKEND` behavior sufficient for unchanged USL bootstrap.
+- [ ] Keep true replica placement, heartbeat, and distributed scheduling explicitly local-only.
+
+### 7.3 Catalog administration
+
+- [ ] Implement the catalog statements emitted by `doris-fe-entrypoint.sh` and dbt.
+- [ ] Connect them to the PostgreSQL external-catalog adapter.
+- [ ] Preserve secrets securely and redact them from logs, metadata, and errors.
+
+## Milestone 8 — Operational compatibility and safeguards
+
+### 8.1 Limits and generated SQL
+
+- [ ] Measure real USL query sizes, token counts, nesting, column counts, result sizes, and durations.
+- [ ] Replace arbitrary blockers such as the four-column complex-query cap with bounded streaming where safe.
+- [ ] Make limits configurable and return stable Doris-compatible errors.
+- [ ] Add adversarial tests preventing memory, CPU, and disk exhaustion.
+
+### 8.2 Concurrency
+
+- [ ] Stress pooled mysql_async and PyMySQL sessions over SQLite WAL.
+- [ ] Add bounded writer admission and deterministic busy/timeout handling.
+- [ ] Verify schema writer serialization and table-swap recovery.
+- [ ] Document single-writer throughput and unsupported distributed concurrency guarantees.
+
+### 8.3 Authentication and transport
+
+- [ ] Support the unchanged USL root-style account on private networks.
+- [ ] Add multiple local users/roles only if unchanged USL or dbt requires them.
+- [ ] Add TLS before claiming safe untrusted-network deployment.
+- [ ] Keep compression, LDAP, Kerberos, and distributed RBAC explicitly unsupported until required and tested.
+
+## Milestone 9 — End-to-end acceptance
+
+### 9.1 Unchanged `DorisSync`
+
+- [ ] Run unchanged USL `dw/core/doris_sync.py` against pgwire and DorisCompat.
+- [ ] Verify schema discovery, table creation, batching, commit/rollback, values, aggregates, cleanup, and repeatability.
+
+### 9.2 Unchanged `storage-api`
+
+- [ ] Build and run unchanged Rust `storage-api` against DorisCompat.
+- [ ] Pass database bootstrap, `init.sql`, all migrations, metadata loading, basic CRUD, authz, PAT, schema lifecycle, and recovery suites.
+
+### 9.3 Unchanged dbt workflows
+
+- [ ] Run pinned dbt-doris against representative unchanged USL projects.
+- [ ] Pass PostgreSQL-catalog source reads, table models, Unique Key models, append, overwrite, windows, CTEs, and swaps.
+
+### 9.4 Advanced ontology workflows
+
+- [ ] Pass search, load, aggregate, relation count, deep multi-hop, linked-factor scoring, and feature-table output against unchanged USL clients.
+
+### 9.5 Regression and documentation
+
+- [ ] Run all SQLiteAnything Doris, MySQL, console, e2e, packaging, and security tests.
+- [ ] Run clean-volume and repeated-run USL acceptance tests.
+- [ ] Update `docs/doris.md`, `docs/completeness.json`, `docs/completeness.md`, and real-environment reports after each supported milestone.
+- [ ] Keep distributed-only Doris behavior explicitly documented as local emulation rather than production equivalence.
+
+## Explicit non-goals that cannot be made real inside SQLite
+
+These remain documented single-node limitations even after all observable USL tests pass:
+
+- Real FE/BE distributed execution
+- Tablet and replica placement
+- Replication and failover
+- Distributed transaction coordination
+- Doris compaction and storage-engine behavior
+- Physical partition pruning and bucket scheduling
+- Production-scale parallel query execution
+- Binary compatibility with Doris internal BITMAP/HLL storage
+
+They must never be silently represented as production-equivalent behavior.
