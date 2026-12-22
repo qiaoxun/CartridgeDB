@@ -73,14 +73,164 @@ class _Token:
 
 def first_keyword(statement: str) -> str:
     tokens = _tokens(str(statement or "").strip())
-    return tokens[0].value.upper() if tokens and tokens[0].kind == "word" else ""
+    if not tokens:
+        return ""
+    if tokens[0].kind == "word" and tokens[0].value.upper() == "WITH":
+        _cte_relation_indexes(statement, tokens)
+        return "SELECT"
+    return tokens[0].value.upper() if tokens[0].kind == "word" else ""
 
 
-def _validate_select_subset(head: str, tokens: list[_Token]) -> None:
-    if any(token.kind == "word"
-           and token.value.upper() in {"WITH", "OVER"} for token in tokens):
-        raise DorisError("DorisCompat v1 不支持 CTE 或窗口函数", code=1235,
+def _cte_relation_indexes(statement: str,
+                          tokens: list[_Token] | None = None) -> set[int]:
+    """Return table-reference token indexes resolved to an in-scope CTE."""
+    tokens = _tokens(statement) if tokens is None else tokens
+    if not any(token.kind == "word" and token.value.upper() == "WITH"
+               for token in tokens):
+        return set()
+
+    cte_references: set[int] = set()
+    parsed_with: set[int] = set()
+
+    def syntax_error(detail: str, *, unsupported: bool = False) -> None:
+        code = 1235 if unsupported else 1064
+        raise DorisError(f"CTE 语法错误或暂不支持：{detail}", code=code,
                          sqlstate="42000")
+
+    def matching_close(opening: int, end: int) -> int:
+        depth = 0
+        for index in range(opening, end):
+            if tokens[index].value == "(":
+                depth += 1
+            elif tokens[index].value == ")":
+                depth -= 1
+                if depth == 0:
+                    return index
+        syntax_error("括号不匹配")
+        raise AssertionError("unreachable")
+
+    def scan_query(start: int, end: int, visible: frozenset[str], *,
+                   required: bool = False) -> None:
+        if start >= end:
+            if required:
+                syntax_error("缺少查询")
+            return
+        first = tokens[start]
+        if first.kind == "word" and first.value.upper() == "WITH":
+            parsed_with.add(start)
+            position = start + 1
+            if (position < end and tokens[position].kind == "word"
+                    and tokens[position].value.upper() == "RECURSIVE"):
+                raise DorisError("DorisCompat v1 不支持递归 CTE", code=1235,
+                                 sqlstate="42000")
+            declared_names: set[str] = set()
+            definitions: list[tuple[int, int]] = []
+            while True:
+                if (position >= end
+                        or tokens[position].kind not in {"word", "identifier"}):
+                    syntax_error("缺少 CTE 名称")
+                name = tokens[position].value.casefold()
+                if name in declared_names:
+                    syntax_error("CTE 名称不能重复")
+                declared_names.add(name)
+                position += 1
+                if position < end and tokens[position].value == "(":
+                    columns_end = matching_close(position, end)
+                    column_tokens = tokens[position + 1:columns_end]
+                    if not column_tokens:
+                        syntax_error("CTE 列名不能为空")
+                    expect_name = True
+                    column_names = set()
+                    for column_token in column_tokens:
+                        if expect_name:
+                            if column_token.kind not in {"word", "identifier"}:
+                                syntax_error("CTE 列定义必须是标识符")
+                            column_name = column_token.value.casefold()
+                            if column_name in column_names:
+                                syntax_error("CTE 列名不能重复")
+                            column_names.add(column_name)
+                        elif column_token.value != ",":
+                            syntax_error("CTE 列定义语法无效")
+                        expect_name = not expect_name
+                    if expect_name:
+                        syntax_error("CTE 列定义语法无效")
+                    position = columns_end + 1
+                if (position >= end or tokens[position].kind != "word"
+                        or tokens[position].value.upper() != "AS"):
+                    syntax_error("CTE 名称后必须是 AS")
+                position += 1
+                if (position < end and tokens[position].kind == "word"
+                        and tokens[position].value.upper() in {"MATERIALIZED", "NOT"}):
+                    syntax_error("MATERIALIZED 选项暂不支持", unsupported=True)
+                if position >= end or tokens[position].value != "(":
+                    syntax_error("AS 后必须是括号内查询")
+                close = matching_close(position, end)
+                if position + 1 >= close:
+                    syntax_error("CTE 查询不能为空")
+                definitions.append((position + 1, close))
+                position = close + 1
+                if position < end and tokens[position].value == ",":
+                    position += 1
+                    continue
+                break
+            if (position >= end or tokens[position].kind != "word"
+                    or tokens[position].value.upper() != "SELECT"):
+                syntax_error("CTE 后仅支持 SELECT 查询", unsupported=True)
+            available = frozenset(set(visible) | declared_names)
+            for body_start, body_end in definitions:
+                scan_query(body_start, body_end, available, required=True)
+            scan_query(position, end, available, required=True)
+            return
+
+        if first.kind != "word" or first.value.upper() != "SELECT":
+            if required:
+                syntax_error("CTE 内容必须是 SELECT 查询", unsupported=True)
+            return
+
+        index = start
+        while index < end:
+            token = tokens[index]
+            if (token.kind == "word"
+                    and token.value.upper() in {"FROM", "JOIN"}
+                    and index + 1 < end):
+                relation_index = index + 1
+                relation = tokens[relation_index]
+                if (relation.kind in {"word", "identifier"}
+                        and relation.value.casefold() in visible
+                        and not (relation_index + 1 < end
+                                 and tokens[relation_index + 1].value == ".")):
+                    cte_references.add(relation_index)
+            if token.value == "(":
+                close = matching_close(index, end)
+                nested_start = index + 1
+                if (nested_start < close and tokens[nested_start].kind == "word"
+                        and tokens[nested_start].value.upper() in {"SELECT", "WITH"}):
+                    scan_query(nested_start, close, visible)
+                index = close + 1
+            else:
+                index += 1
+
+    if tokens[0].kind != "word" or tokens[0].value.upper() != "WITH":
+        scan_query(0, len(tokens), frozenset())
+    else:
+        scan_query(0, len(tokens), frozenset(), required=True)
+    unparsed_with = next((token for index, token in enumerate(tokens)
+                          if token.kind == "word" and token.value.upper() == "WITH"
+                          and index not in parsed_with), None)
+    if unparsed_with is not None:
+        syntax_error("WITH 必须开始一条查询")
+    return cte_references
+
+
+def _validate_select_subset(head: str, tokens: list[_Token],
+                            statement: str) -> None:
+    if any(token.kind == "word" and token.value.upper() == "OVER"
+           for token in tokens):
+        raise DorisError("DorisCompat v1 不支持窗口函数", code=1235,
+                         sqlstate="42000")
+    if any(token.kind == "word" and token.value.upper() == "WITH"
+           for token in tokens):
+        _cte_relation_indexes(statement, tokens)
     if head == "SELECT" and any(
             token.kind == "word" and token.value.upper() in {
                 "UNION", "INTERSECT", "EXCEPT"} for token in tokens):
@@ -103,9 +253,9 @@ def execute(session: DorisSession, statement: str, *,
     if not tokens or tokens[0].kind != "word":
         raise DorisError("无法解析 SQL 语句", code=1064, sqlstate="42000")
 
-    head = tokens[0].value.upper()
+    head = first_keyword(text)
     second = tokens[1].value.upper() if len(tokens) > 1 and tokens[1].kind == "word" else ""
-    _validate_select_subset(head, tokens)
+    _validate_select_subset(head, tokens, text)
     if head == "CREATE" and second == "DATABASE":
         session.begin_if_needed()
         return _create_database(session, text)
@@ -1833,11 +1983,12 @@ def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
 
 
 def describe_select(session: DorisSession, statement: str,
-                    parameter_count: int) -> Result:
+                    parameter_count: int, *,
+                    cte_outputs: dict[str, list[tuple[str, str | None]]] | None = None) -> Result:
     """Return SELECT metadata without fetching rows or starting a transaction."""
     text = statement.strip().removesuffix(";").rstrip()
     tokens = _tokens(text)
-    _validate_select_subset(first_keyword(text), tokens)
+    _validate_select_subset(first_keyword(text), tokens, text)
     rewritten = _rewrite_sqlite_statement(
         session, text, bound_parameters=True)
     try:
@@ -1848,7 +1999,8 @@ def describe_select(session: DorisSession, statement: str,
     except sqlite3.Error as exc:
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
     return Result(columns, [], column_types=_infer_projection_types(
-        session, text, columns))
+        session, text, columns,
+        cte_outputs={} if cte_outputs is None else cte_outputs))
 
 
 def validate_prepared_insert(session: DorisSession, statement: str,
@@ -2904,10 +3056,73 @@ def _expression_column_type(tokens, tables, aliases) -> str | None:
     return None
 
 
+def _cte_projection_column_type(expression: str, aliases) -> tuple[bool, str | None]:
+    tokens = _tokens(expression.strip())
+    if len(tokens) == 1 and tokens[0].kind in {"word", "identifier"}:
+        name = tokens[0].value.casefold()
+        matches = [column for record in aliases.values()
+                   if record.get("_cte")
+                   for column in record["columns"]
+                   if column["name"].casefold() == name]
+        if len(matches) == 1:
+            return True, matches[0]["type"] or "VARCHAR"
+    if (len(tokens) == 3 and tokens[0].kind in {"word", "identifier"}
+            and tokens[1].value == "."
+            and tokens[2].kind in {"word", "identifier"}):
+        record = aliases.get(tokens[0].value.casefold())
+        if record and record.get("_cte"):
+            column = next((item for item in record["columns"]
+                           if item["name"].casefold() == tokens[2].value.casefold()), None)
+            if column is not None:
+                return True, column["type"] or "VARCHAR"
+    return False, None
+
+
 def _infer_projection_types(session: DorisSession, statement: str,
-                            column_names: list[str]) -> list[str | None]:
+                            column_names: list[str], *,
+                            cte_outputs: dict[str, list[tuple[str, str | None]]] | None = None,
+                            cte_source_statement: str | None = None
+                            ) -> list[str | None]:
     tokens = _tokens(statement)
-    if not tokens or tokens[0].value.upper() != "SELECT":
+    if not tokens:
+        return [None] * len(column_names)
+    if (tokens[0].kind == "word" and tokens[0].value.upper() == "WITH"):
+        position = 1
+        name = tokens[position].value.casefold()
+        position += 1
+        output_names = None
+        if tokens[position].value == "(":
+            close = next(index for index in range(position, len(tokens))
+                         if tokens[index].value == ")")
+            output_names = [token.value for token in tokens[position + 1:close]
+                            if token.kind in {"word", "identifier"}]
+            position = close + 1
+        position += 1  # AS
+        opening = position
+        depth = 0
+        while position < len(tokens):
+            if tokens[position].value == "(":
+                depth += 1
+            elif tokens[position].value == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            position += 1
+        if position + 1 < len(tokens) and tokens[position + 1].value == ",":
+            return [None] * len(column_names)
+        body = statement[tokens[opening].end:tokens[position].start]
+        body_parameter_count = sum(
+            token.kind == "symbol" and token.value == "?"
+            for token in _tokens(body))
+        body_result = describe_select(session, body, body_parameter_count)
+        outputs = dict(cte_outputs or {})
+        outputs[name] = list(zip(
+            output_names or body_result.columns, body_result.column_types))
+        outer = statement[tokens[position + 1].start:]
+        return _infer_projection_types(
+            session, outer, column_names, cte_outputs=outputs,
+            cte_source_statement=cte_source_statement or statement)
+    if tokens[0].kind != "word" or tokens[0].value.upper() != "SELECT":
         return [None] * len(column_names)
     depth = 0
     from_token = None
@@ -2923,10 +3138,57 @@ def _infer_projection_types(session: DorisSession, statement: str,
     projection = statement[tokens[0].end:projection_end].strip()
     projection = re.sub(r"(?is)^DISTINCT\s+", "", projection)
     expressions = _split_top_level(projection)
-    tables, aliases = _referenced_tables(session, statement)
+    tables, aliases = _referenced_tables(
+        session, cte_source_statement or statement)
+    if cte_outputs:
+        depth = 0
+        outer_cte_records = []
+        outer_relation_count = 0
+        for index, token in enumerate(tokens):
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth -= 1
+            elif (depth == 0 and token.kind == "word"
+                  and token.value.upper() in {"FROM", "JOIN"}
+                  and index + 1 < len(tokens)):
+                relation = tokens[index + 1]
+                if relation.kind not in {"word", "identifier"}:
+                    continue
+                outer_relation_count += 1
+                output = cte_outputs.get(relation.value.casefold())
+                if output is None:
+                    continue
+                record = {"columns": [
+                    {"name": name, "type": type_name}
+                    for name, type_name in output],
+                    "_cte": True}
+                tables.append(record)
+                outer_cte_records.append(record)
+                alias_index = index + 2
+                if (alias_index < len(tokens) and tokens[alias_index].kind == "word"
+                        and tokens[alias_index].value.upper() == "AS"):
+                    alias_index += 1
+                alias = relation.value
+                if (alias_index < len(tokens)
+                        and tokens[alias_index].kind in {"word", "identifier"}
+                        and tokens[alias_index].value.upper() not in {
+                            "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL",
+                            "INNER", "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT"}):
+                    alias = tokens[alias_index].value
+                aliases[alias.casefold()] = record
     inferred = []
     for expression in expressions:
-        wildcard_types = _wildcard_types(expression.strip(), tables, aliases)
+        is_cte_column, cte_type = _cte_projection_column_type(expression, aliases)
+        if is_cte_column:
+            inferred.append(cte_type)
+            continue
+        if (expression.strip() == "*" and cte_outputs
+                and outer_relation_count == 1 and len(outer_cte_records) == 1):
+            wildcard_types = [column["type"]
+                              for column in outer_cte_records[0]["columns"]]
+        else:
+            wildcard_types = _wildcard_types(expression.strip(), tables, aliases)
         if wildcard_types is not None:
             inferred.extend(wildcard_types)
         else:
@@ -3105,6 +3367,7 @@ def _rewrite_complex_access(session: DorisSession, statement: str) -> str:
 
 def _referenced_tables(session: DorisSession, statement: str):
     tokens = _tokens(statement)
+    cte_references = _cte_relation_indexes(statement, tokens)
     tables = []
     aliases = {}
     reserved = {"AS", "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER",
@@ -3115,6 +3378,8 @@ def _referenced_tables(session: DorisSession, statement: str):
             continue
         first_index = index + 1
         if first_index >= len(tokens) or tokens[first_index].value == "(":
+            continue
+        if first_index in cte_references:
             continue
         first = tokens[first_index]
         if first.kind not in {"word", "identifier"}:
@@ -3262,12 +3527,15 @@ def _rewrite_unique_key_insert(session: DorisSession, statement: str) -> str:
 def _rewrite_table_references(session: DorisSession, statement: str,
                               keywords: set[str]) -> str:
     tokens = _tokens(statement)
+    cte_references = _cte_relation_indexes(statement, tokens)
     replacements: list[tuple[int, int, str]] = []
     for index, token in enumerate(tokens):
         if token.kind != "word" or token.value.upper() not in keywords:
             continue
         first_index = index + 1
         if first_index >= len(tokens) or tokens[first_index].value == "(":
+            continue
+        if first_index in cte_references:
             continue
         first = tokens[first_index]
         if first.kind not in {"word", "identifier"}:
@@ -3330,12 +3598,15 @@ def _rewrite_database_qualified_columns(session: DorisSession,
                 "INNER", "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT",
                 "UNION", "INTERSECT", "EXCEPT", "SET", "VALUES", "DUPLICATE",
                 "DISTRIBUTED", "PARTITION", "PROPERTIES", "USING"}
+    cte_references = _cte_relation_indexes(statement, tokens)
     relations: dict[tuple[str, str], str | None] = {}
     for index, token in enumerate(tokens):
         if token.kind != "word" or token.value.upper() not in {"FROM", "JOIN"}:
             continue
         first_index = index + 1
         if first_index >= len(tokens) or tokens[first_index].value == "(":
+            continue
+        if first_index in cte_references:
             continue
         first = tokens[first_index]
         if first.kind not in {"word", "identifier"}:

@@ -81,18 +81,19 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(inserted.affected_rows, 2)
         self.assertEqual(result.rows, [(7, "alpha"), (7, "gamma")])
 
-    def test_nested_cte_is_rejected_instead_of_rewriting_its_name_as_a_table(self) -> None:
+    def test_nested_cte_name_collision_resolves_to_the_cte(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
         self.session.execute("USE analytics")
         self.session.execute("CREATE TABLE x (id INT) DUPLICATE KEY(id)")
         self.session.execute("INSERT INTO x VALUES (1)")
 
-        with self.assertRaises(DorisError) as raised:
-            self.session.execute(
-                "SELECT d.id FROM (WITH x AS (SELECT 2 AS id) "
-                "SELECT id FROM x) d")
+        result = self.session.execute(
+            "SELECT d.id FROM (WITH x AS (SELECT 2 AS id) "
+            "SELECT id FROM x) d")
 
-        self.assertEqual(raised.exception.code, 1235)
+        self.assertEqual(result.rows, [(2,)])
+        with self.assertRaises(DorisError):
+            self.session.execute("WITH x AS (SELECT id FROM x) SELECT id FROM x")
 
     def test_unique_key_insert_replaces_entire_row(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
@@ -605,19 +606,120 @@ class DorisSessionTest(unittest.TestCase):
 
         self.assertEqual(result.rows, [(1, "one", 1), (3, "three", 1)])
 
-    def test_cte_windows_and_unsupported_queries_fail_explicitly(self) -> None:
-        for statement in (
-                "WITH x AS (SELECT 1) SELECT * FROM x",
-                "SELECT 1 UNION SELECT 2",
-                "SELECT 1 UNION VALUES (2)",
-                "SELECT 1 INTERSECT SELECT 2",
-                "SELECT 1 EXCEPT VALUES (2)",
-                "VALUES (1)",
-                "SELECT ROW_NUMBER() OVER ()"):
+    def test_single_and_multiple_ctes_resolve_names_before_catalog_tables(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE source (id INT, label VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute(
+            "CREATE TABLE records (id INT, label VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("CREATE TABLE later_rows (id INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO source VALUES (1, 'base'), (2, 'next')")
+        self.session.execute("INSERT INTO records VALUES (9, 'catalog')")
+        self.session.execute("INSERT INTO later_rows VALUES (9)")
+
+        result = self.session.execute(
+            "WITH records AS (SELECT id, label FROM analytics.source), "
+            "selected AS (SELECT id, label FROM records WHERE id = 2) "
+            "SELECT id, label FROM selected")
+        forward_reference = self.session.execute(
+            "WITH first_rows AS (SELECT id FROM later_rows), "
+            "later_rows AS (SELECT id FROM source WHERE id = 1) "
+            "SELECT id FROM first_rows")
+
+        self.assertEqual(result.rows, [(2, "next")])
+        self.assertEqual(forward_reference.rows, [(1,)])
+
+    def test_nested_ctes_derived_queries_and_correlated_sources(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE events (id INT, group_id INT, label VARCHAR(20)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO events VALUES (1, 7, 'one'), (2, 7, 'two')")
+
+        nested = self.session.execute(
+            "SELECT d.id FROM (WITH local_rows AS ("
+            "SELECT id FROM analytics.events WHERE group_id = 7) "
+            "SELECT id FROM local_rows) AS d ORDER BY d.id")
+        correlated = self.session.execute(
+            "SELECT outer_row.id, (WITH local_row AS ("
+            "SELECT label FROM analytics.events e WHERE e.id = outer_row.id) "
+            "SELECT label FROM local_row) AS label "
+            "FROM analytics.events AS outer_row WHERE outer_row.id = 1")
+
+        self.assertEqual(nested.rows, [(1,), (2,)])
+        self.assertEqual(correlated.rows, [(1, "one")])
+
+    def test_nested_cte_scope_shadows_outer_cte_only_inside_nested_query(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO source VALUES (1)")
+
+        result = self.session.execute(
+            "WITH rows AS (SELECT id FROM source) "
+            "SELECT outer_rows.id, (WITH rows AS (SELECT 9 AS id) "
+            "SELECT id FROM rows) AS shadowed FROM rows AS outer_rows")
+
+        self.assertEqual(result.rows, [(1, 9)])
+
+    def test_cte_rows_obey_result_limits(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE values_table (id INT, value VARCHAR(5)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO values_table VALUES (1, '12345'), (2, '67890')")
+        limited_rows = self.session.execute(
+            "WITH values_cte AS (SELECT id FROM values_table) "
+            "SELECT id FROM values_cte ORDER BY id", max_rows=1)
+        limited_bytes = self.session.execute(
+            "WITH values_cte AS (SELECT value FROM values_table) "
+            "SELECT value FROM values_cte ORDER BY value", max_bytes=14)
+
+        self.assertEqual(limited_rows.rows, [(1,)])
+        self.assertTrue(limited_rows.truncated)
+        self.assertEqual(limited_bytes.rows, [("12345",)])
+        self.assertTrue(limited_bytes.truncated)
+
+    def test_recursive_and_malformed_ctes_are_rejected_without_mutation(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+        statements = (
+            (("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq) "
+              "SELECT n FROM seq"), "递归"),
+            ("SELECT (WITH RECURSIVE seq AS (SELECT 1) SELECT * FROM seq)", "递归"),
+            ("WITH missing_as (SELECT 1) SELECT * FROM missing_as", "CTE"),
+            ("WITH bad AS SELECT 1 SELECT * FROM bad", "CTE"),
+            (("WITH repeated AS (SELECT 1), repeated AS (SELECT 2) "
+              "SELECT * FROM repeated"), "CTE"),
+        )
+        for statement, message in statements:
             with self.subTest(statement=statement):
                 with self.assertRaises(DorisError) as raised:
                     self.session.execute(statement)
-                self.assertEqual(raised.exception.code, 1235)
+                self.assertEqual(raised.exception.code, 1235 if "递归" in message else 1064)
+                if "递归" in message:
+                    self.assertIn("递归", raised.exception.message)
+
+        with self.assertRaises(DorisError) as rejected_write:
+            self.session.execute(
+                "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq) "
+                "INSERT INTO events SELECT n FROM seq")
+        self.assertEqual(rejected_write.exception.code, 1235)
+        self.assertEqual(self.session.execute("SELECT id FROM events").rows, [])
+
+    def test_set_operations_and_window_functions_remain_rejected_in_ctes(self) -> None:
+        for statement in (
+                ("WITH values_cte AS (SELECT 1 UNION SELECT 2) "
+                 "SELECT * FROM values_cte"),
+                ("WITH values_cte AS (SELECT ROW_NUMBER() OVER () AS n) "
+                 "SELECT * FROM values_cte")):
+            with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
+                self.session.execute(statement)
+            self.assertEqual(raised.exception.code, 1235)
 
     def test_unqualified_table_requires_selected_database(self) -> None:
         with self.assertRaises(DorisError) as raised:
@@ -767,6 +869,12 @@ class DorisSessionTest(unittest.TestCase):
             self.session.execute(
                 "SELECT COUNT(*) FROM samples a JOIN samples b", timeout=0.0)
         self.assertEqual(raised.exception.code, 3024)
+        with self.assertRaises(DorisError) as cte_raised:
+            self.session.execute(
+                "WITH sample_rows AS (SELECT id FROM samples) "
+                "SELECT COUNT(*) FROM sample_rows a JOIN sample_rows b",
+                timeout=0.0)
+        self.assertEqual(cte_raised.exception.code, 3024)
 
     def test_oversized_sqlite_value_is_rejected_before_fetch(self) -> None:
         with self.assertRaises(DorisError) as raised:

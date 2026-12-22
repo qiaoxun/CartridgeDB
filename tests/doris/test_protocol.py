@@ -749,6 +749,66 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_cte_result_metadata_preserves_source_column_types(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE source (label VARCHAR(20), id BIGINT) "
+                    "DUPLICATE KEY(id)")
+                client.query("INSERT INTO source VALUES ('x', 2)")
+
+                statements = (
+                    ("WITH c AS (SELECT id AS renamed FROM source) "
+                     "SELECT renamed FROM c WHERE 0"),
+                    ("WITH c (renamed) AS (SELECT id FROM source) "
+                     "SELECT renamed FROM c WHERE 0"),
+                    ("WITH c (renamed) AS (SELECT id FROM source) "
+                     "SELECT * FROM c WHERE 0"),
+                )
+                for statement in statements:
+                    with self.subTest(statement=statement):
+                        statement_id, count = client.prepare(statement)
+                        self.assertEqual(count, 0)
+                        self.assertEqual(client.prepared_result_metadata, [
+                            ("renamed", wire.MYSQL_TYPE_LONGLONG)])
+                        self.assertEqual(client.execute(statement_id, []).rows, [])
+                computed_id, computed_count = client.prepare(
+                    "WITH computed AS (SELECT id + 1 AS id FROM source) "
+                    "SELECT id FROM computed WHERE id = ?")
+                self.assertEqual(computed_count, 1)
+                self.assertEqual(client.prepared_result_metadata,
+                                 [("id", wire.MYSQL_TYPE_VAR_STRING)])
+                self.assertEqual(client.execute(computed_id, [3]).rows, [["3"]])
+
+            finally:
+                client.close()
+
+    def test_prepared_ctes_preserve_parameter_order_and_rewrite_base_tables(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE events (id INT, score INT) DUPLICATE KEY(id)")
+                client.query("INSERT INTO events VALUES (1, 10), (2, 20), (3, 30)")
+
+                statement_id, count = client.prepare(
+                    "WITH high_scores AS (SELECT id FROM analytics.events "
+                    "WHERE score >= ?), selected AS (SELECT id FROM high_scores "
+                    "WHERE id <= ?) SELECT id FROM selected WHERE id >= ? ORDER BY id")
+
+                self.assertEqual(count, 3)
+                self.assertEqual(client.execute(statement_id, [15, 3, 2]).rows,
+                                 [[2], [3]])
+                self.assertEqual(client.execute(statement_id, [25, 3, 3]).rows,
+                                 [[3]])
+            finally:
+                client.close()
+
     def test_prepared_nested_queries_preserve_textual_parameter_order(self) -> None:
         with DorisServer() as server:
             client = server.connect()

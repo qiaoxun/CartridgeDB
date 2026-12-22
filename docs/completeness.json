@@ -308,8 +308,8 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、日期时间与字符串函数、MurmurHash3、SQLite 等价派生表与相关子查询、有边界的原子 MODIFY COLUMN。",
-      "tests": 217,
+      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、日期时间与字符串函数、MurmurHash3、非递归 CTE 与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN。",
+      "tests": 223,
       "parity": 1,
       "capabilities": [
         {
@@ -340,7 +340,7 @@
         {
           "name": "分析 SQL",
           "status": "partial",
-          "note": "WHERE/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT 与常见聚合；支持 SQLite 等价派生表、标量/相关子查询、EXISTS/NOT EXISTS/IN 子查询；基于 SQLite 执行，CTE/集合操作/窗口函数仍拒绝"
+          "note": "WHERE/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT 与常见聚合；支持非递归单个/多个 CTE（含前向引用）、派生表、标量/相关子查询、EXISTS/NOT EXISTS/IN 子查询，CTE 按 SQLite 作用域遮蔽并优先于同名逻辑表；prepared 参数按文本顺序绑定；递归 CTE、集合操作/窗口函数拒绝"
         },
         {
           "name": "日期时间函数",
@@ -367,7 +367,7 @@
         "服务端预处理语句、TLS、压缩",
         "日期时间范围有限：FROM_UNIXTIME 仅支持列出的 MySQL 格式码；TIMESTAMPDIFF/ADD 不支持 YEAR、微秒等额外单位；无时区后缀 DATETIME 使用固定偏移且不模拟 DST",
         "Stream Load、Aggregate Key、BITMAP/HLL；Unique Key 的 partial updates、sequence columns、delete signs 和完整 Merge-on-Write 行为",
-        "DELETE 多表/分区形式及谓词子查询、游标/多结果集、CTE、UNION/INTERSECT/EXCEPT、窗口函数",
+        "DELETE 多表/分区形式及谓词子查询、递归/不支持的 CTE 语法、UNION/INTERSECT/EXCEPT、窗口函数、游标/多结果集",
         "USL storage-api 与高级 memory_block HTTP API",
         "HAVING/ORDER BY 不支持比较被 COALESCE 等函数包裹的 DECIMAL 聚合别名",
         "分布式存储、副本、分区管理、Doris 其他索引与 Rollup（命名 UNIQUE 约束只创建 SQLite 本地索引）",

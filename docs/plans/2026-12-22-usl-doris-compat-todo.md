@@ -167,14 +167,16 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 - [x] Support SQLite-equivalent derived tables, scalar subqueries, `EXISTS`, `NOT EXISTS`, `IN (SELECT ...)`, and correlated references; preserve positional prepared bindings.
 - [ ] Add unchanged-USL ABAC, relation traversal, migration seed, and count-query fixtures.
 
-**Limits:** Nested SQL uses SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. CTEs, set operations, and windows remain explicitly rejected.
+**Limits:** Nested SQL uses SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. CTE behavior is specified in §4.2; set operations and windows remain explicitly rejected.
 
 ### 4.2 CTEs
 
-- [ ] Support non-recursive CTEs used by USL feature and dbt SQL.
-- [ ] Preserve CTE names so they are not rewritten as physical tables.
-- [ ] Support prepared parameters inside CTE bodies.
-- [ ] Explicitly reject recursive CTE variants until separately tested.
+- [x] Support non-recursive CTEs used by USL feature and dbt SQL: `WITH cte AS (SELECT ...) SELECT ...` and comma-separated CTEs.
+- [x] Preserve CTE names using SQLite scope/shadowing so they are never rewritten as catalog tables; rewrite actual logical base tables inside CTE bodies.
+- [x] Support prepared parameters inside CTE bodies and outer queries in textual order.
+- [x] Explicitly reject recursive CTE variants, including nested `WITH RECURSIVE`, and malformed/unsupported CTE syntax with Doris errors.
+
+**Limits:** CTE bodies and outer queries use SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. Set operations and windows remain explicitly rejected.
 
 ### 4.3 Window functions
 
