@@ -340,6 +340,23 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_unique_key_replaces_row_over_mysql_protocol(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.query("USE analytics")
+                client.query(
+                    "CREATE TABLE settings (id BIGINT NOT NULL, value VARCHAR(20)) "
+                    "UNIQUE KEY(id)")
+                client.query("INSERT INTO settings VALUES (1, 'old'), (1, 'new')")
+
+                result = client.query("SELECT id, value FROM settings")
+
+                self.assertEqual(result.rows, [["1", "new"]])
+            finally:
+                client.close()
+
     def test_unselected_database_and_unknown_database_errors(self) -> None:
         with DorisServer() as server:
             client = server.connect()

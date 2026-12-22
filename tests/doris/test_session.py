@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import sqlite3
+import tempfile
+import threading
 import unittest
+from pathlib import Path
 
 from server.doris.session import DorisError, DorisSession
 
@@ -65,6 +68,112 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(
             self.session.execute("SELECT id, label, rank FROM items").rows,
             [(1, "second", 7)])
+
+    def test_unique_key_persists_after_file_backed_session_reopens(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_unique_") as tmp:
+            path = Path(tmp) / "doris.db"
+            first = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                first.execute("CREATE DATABASE analytics")
+                first.execute("USE analytics")
+                first.execute(
+                    "CREATE TABLE settings (id BIGINT NOT NULL, value VARCHAR(20)) "
+                    "UNIQUE KEY(id)")
+                first.execute("INSERT INTO settings VALUES (1, 'old')")
+                first.execute("INSERT INTO settings VALUES (1, 'new')")
+            finally:
+                first.close()
+
+            reopened = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                record = reopened.table_record("analytics", "settings")
+                self.assertIsNotNone(record)
+                assert record is not None
+                self.assertEqual(record["key_model"], "UNIQUE")
+                reopened.execute("USE analytics")
+                self.assertEqual(
+                    reopened.execute("SELECT id, value FROM settings").rows,
+                    [(1, "new")])
+            finally:
+                reopened.close()
+
+    def test_concurrent_rewritten_inserts_keep_one_complete_unique_key_row(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_unique_") as tmp:
+            path = str(Path(tmp) / "doris.db")
+            setup_conn = sqlite3.connect(path, isolation_level=None, timeout=30.0)
+            try:
+                setup_conn.execute("PRAGMA journal_mode=WAL")
+                setup_conn.execute("PRAGMA busy_timeout=5000")
+                setup = DorisSession(setup_conn)
+                setup.execute("CREATE DATABASE analytics")
+                setup.execute("USE analytics")
+                setup.execute(
+                    "CREATE TABLE settings (id BIGINT NOT NULL, value VARCHAR(20), "
+                    "revision INT) UNIQUE KEY(id)")
+            finally:
+                setup_conn.close()
+
+            rewritten_insert_submitted = threading.Barrier(2)
+            observation_lock = threading.Lock()
+            rewritten_insert_statements: list[str] = []
+            synchronization_errors: list[BaseException] = []
+            errors: list[BaseException] = []
+            submitted_rows = [(1, "first", 10), (1, "second", 20)]
+
+            def writer(row: tuple[int, str, int]) -> None:
+                conn = sqlite3.connect(path, isolation_level=None, timeout=30.0)
+                try:
+                    conn.execute("PRAGMA busy_timeout=5000")
+
+                    def trace(statement: str) -> None:
+                        if statement.lstrip().upper().startswith("INSERT OR REPLACE INTO"):
+                            with observation_lock:
+                                rewritten_insert_statements.append(statement)
+                            try:
+                                rewritten_insert_submitted.wait(timeout=5)
+                            except BaseException as exc:
+                                with observation_lock:
+                                    synchronization_errors.append(exc)
+                                raise
+
+                    conn.set_trace_callback(trace)
+                    session = DorisSession(conn)
+                    session.execute("USE analytics")
+                    session.execute(
+                        "INSERT INTO settings VALUES "
+                        f"({row[0]}, '{row[1]}', {row[2]})")
+                except BaseException as exc:  # noqa: BLE001 - assert in test thread
+                    rewritten_insert_submitted.abort()
+                    with observation_lock:
+                        errors.append(exc)
+                finally:
+                    conn.set_trace_callback(None)
+                    conn.close()
+
+            workers = [threading.Thread(target=writer, args=(row,))
+                       for row in submitted_rows]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=10)
+
+            with observation_lock:
+                observed_rewrites = list(rewritten_insert_statements)
+                observed_synchronization_errors = list(synchronization_errors)
+                observed_errors = list(errors)
+            self.assertEqual([worker.is_alive() for worker in workers], [False, False])
+            self.assertEqual(len(observed_rewrites), 2)
+            self.assertEqual(observed_synchronization_errors, [])
+            self.assertEqual(observed_errors, [])
+            check = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                check.execute("USE analytics")
+                rows = check.execute(
+                    "SELECT id, value, revision FROM settings").rows
+                self.assertEqual(len(rows), 1)
+                self.assertIn(rows[0], submitted_rows)
+            finally:
+                check.close()
 
     def test_sqlite_conflict_insert_forms_do_not_mutate_unique_key_rows(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
