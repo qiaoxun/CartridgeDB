@@ -21,6 +21,7 @@ const SERVICE_ICONS = {
   es: "search",
   neo4j: "git-branch",
   pgwire: "server",
+  doris: "database",
   vector: "boxes",
   s3: "hard-drive",
   kafka: "radio",

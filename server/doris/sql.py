@@ -1,0 +1,2256 @@
+"""DorisCompat SQL dispatcher and SQLite translation for the supported subset."""
+from __future__ import annotations
+
+import io
+import re
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from .catalog import CatalogError, ColumnMetadata
+
+if TYPE_CHECKING:
+    from .session import DorisSession
+
+
+INFORMATION_SCHEMA = "information_schema"
+MAX_IDENTIFIER_BYTES = 256
+MAX_SQL_NESTING = 32
+MAX_SQL_TOKENS = 4096
+MAX_DECIMAL_REWRITE_WORK_CHARS = 4 * 1024 * 1024
+_DECIMAL_TYPES = {"DECIMAL", "DECIMALV2", "DECIMALV3", "NUMERIC"}
+_DECIMAL_LITERAL_PATTERN = re.compile(
+    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_DECIMAL_LITERAL_CHARS = frozenset("0123456789.eE+-")
+_DECIMAL_ARITHMETIC_OPERATORS = {"+", "-", "*", "/", "%", "&", "|", "^", "~"}
+_UTF8_SIZE_CHUNK_CHARS = 8192
+_MAX_COMPLEX_RESULT_COLUMNS = 4
+_SQL_TRIVIA = r"(?:\s|/\*.*?\*/|--[^\n]*(?:\n|$)|\#[^\n]*(?:\n|$))*"
+
+
+@dataclass
+class Result:
+    columns: list[str]
+    rows: list[tuple]
+    affected_rows: int = 0
+    last_insert_id: int = 0
+    truncated: bool = False
+    column_types: list[str | None] = field(default_factory=list)
+
+
+class DorisError(Exception):
+    """SQL or catalog error with a MySQL-protocol error code."""
+
+    def __init__(self, message: str, *, code: int = 1105,
+                 sqlstate: str = "HY000") -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = int(code)
+        self.sqlstate = sqlstate
+
+
+@dataclass(frozen=True, slots=True)
+class _Token:
+    kind: str
+    value: str
+    start: int
+    end: int
+
+
+def first_keyword(statement: str) -> str:
+    tokens = _tokens(str(statement or "").strip())
+    return tokens[0].value.upper() if tokens and tokens[0].kind == "word" else ""
+
+
+def execute(session: DorisSession, statement: str, *,
+            max_rows: int | None = None,
+            max_bytes: int | None = None) -> Result:
+    text = statement.strip()
+    if text.endswith(";"):
+        text = text[:-1].rstrip()
+    if not text:
+        raise DorisError("空 SQL 语句", code=1064, sqlstate="42000")
+    tokens = _tokens(text)
+    if any(token.kind == "symbol" and token.value == ";" for token in tokens):
+        raise DorisError("一次只支持一条 SQL 语句", code=1064, sqlstate="42000")
+    if not tokens or tokens[0].kind != "word":
+        raise DorisError("无法解析 SQL 语句", code=1064, sqlstate="42000")
+
+    head = tokens[0].value.upper()
+    second = tokens[1].value.upper() if len(tokens) > 1 and tokens[1].kind == "word" else ""
+    if head == "CREATE" and second == "DATABASE":
+        return _create_database(session, text)
+    if head == "DROP" and second == "DATABASE":
+        return _drop_database(session, text)
+    if head == "USE":
+        return _use_database(session, text)
+    if head == "SHOW":
+        if re.match(r"(?is)^SHOW\s+DATABASES\b", text):
+            if re.match(r"(?is)^SHOW\s+DATABASES\s*$", text) is None:
+                raise DorisError("SHOW DATABASES 子句暂不支持", code=1235,
+                                 sqlstate="42000")
+            return _named_result(
+                "Database", session.iter_databases(), max_rows, max_bytes)
+        if re.match(r"(?is)^SHOW\s+TABLES\b", text):
+            return _show_tables(session, text, max_rows=max_rows,
+                                max_bytes=max_bytes)
+        if re.match(r"(?is)^SHOW\s+(?:COLUMNS|FIELDS)\b", text):
+            return _show_columns(session, text)
+        if re.match(r"(?is)^SHOW\s+CREATE\s+TABLE\b", text):
+            return _show_create_table(session, text)
+    if head in {"DESC", "DESCRIBE"}:
+        return _show_columns(session, text)
+    if head == "SET":
+        if re.fullmatch(
+                r"(?is)SET\s+(?:NAMES|CHARACTER\s+SET)\s+[\w$-]+"
+                r"(?:\s+COLLATE\s+[\w$-]+)?", text):
+            return Result([], [])
+        autocommit = re.fullmatch(
+            r"(?is)SET\s+(?:SESSION\s+)?AUTOCOMMIT\s*=\s*([01])", text)
+        if autocommit:
+            if autocommit.group(1) == "0":
+                raise DorisError("DorisCompat v1 不支持关闭自动提交；请使用 autocommit=True",
+                                 code=1235, sqlstate="42000")
+            return Result([], [])
+        raise DorisError(f"DorisCompat v1 暂不支持设置：{text}", code=1235,
+                         sqlstate="42000")
+    if head == "CREATE" and second == "TABLE":
+        return _create_table(session, text)
+    if head == "DROP" and second == "TABLE":
+        return _drop_table(session, text)
+    if head == "TRUNCATE":
+        return _truncate_table(session, text)
+    if head == "ALTER" and second == "TABLE":
+        return _alter_table(session, text)
+    if head in {"BEGIN", "COMMIT", "ROLLBACK", "START"}:
+        raise DorisError("DorisCompat v1 不支持显式事务", code=1235,
+                         sqlstate="42000")
+    if head == "WITH" or any(
+            token.kind == "word" and token.value.upper() == "OVER" for token in tokens):
+        raise DorisError("DorisCompat v1 不支持 CTE 或窗口函数", code=1235,
+                         sqlstate="42000")
+    if head == "SELECT" and any(
+            token.kind == "word" and token.value.upper() in {
+                "UNION", "INTERSECT", "EXCEPT"} for token in tokens):
+        raise DorisError("DorisCompat v1 暂不支持集合查询",
+                         code=1235, sqlstate="42000")
+    if head == "SELECT" and sum(
+            token.kind == "word" and token.value.upper() == "SELECT"
+            for token in tokens) > 1:
+        raise DorisError("DorisCompat v1 暂不支持子查询或集合查询",
+                         code=1235, sqlstate="42000")
+    if head == "SELECT":
+        references_information_schema = any(
+            token.kind in {"word", "identifier"}
+            and token.value.casefold() == INFORMATION_SCHEMA
+            and index > 0 and tokens[index - 1].kind == "word"
+            and tokens[index - 1].value.upper() in {"FROM", "JOIN"}
+            for index, token in enumerate(tokens))
+        if (session.database and session.database.casefold() == INFORMATION_SCHEMA
+                or references_information_schema):
+            try:
+                session.refresh_information_schema()
+            except sqlite3.Error as exc:
+                if "interrupted" in str(exc).lower():
+                    raise DorisError("查询超过时间限制", code=3024) from None
+                raise DorisError(str(exc), code=1105) from None
+        return _execute_sqlite(session, text, max_rows=max_rows,
+                               max_bytes=max_bytes)
+    if head == "INSERT":
+        if any(token.kind == "word" and token.value.upper() == "RETURNING"
+               for token in tokens):
+            raise DorisError("DorisCompat v1 不支持 INSERT RETURNING",
+                             code=1235, sqlstate="42000")
+        return _execute_sqlite(session, text)
+    raise DorisError(f"DorisCompat v1 暂不支持语句：{head}", code=1235,
+                     sqlstate="42000")
+
+
+def _create_database(session: DorisSession, statement: str) -> Result:
+    match = re.match(r"(?is)^CREATE\s+DATABASE\s+(IF\s+NOT\s+EXISTS\s+)?", statement)
+    if not match:
+        raise DorisError("CREATE DATABASE 语法错误", code=1064, sqlstate="42000")
+    database, end = _read_identifier(statement, match.end())
+    if statement[end:].strip():
+        raise DorisError("CREATE DATABASE 后有不支持的选项", code=1235,
+                         sqlstate="42000")
+    if database.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    try:
+        created = session.catalog.create_database(
+            database, if_not_exists=bool(match.group(1)))
+    except CatalogError as exc:
+        raise DorisError(str(exc), code=1007, sqlstate="HY000") from None
+    return Result([], [], affected_rows=1 if created else 0)
+
+
+def _drop_database(session: DorisSession, statement: str) -> Result:
+    match = re.match(r"(?is)^DROP\s+DATABASE\s+(IF\s+EXISTS\s+)?", statement)
+    if not match:
+        raise DorisError("DROP DATABASE 语法错误", code=1064, sqlstate="42000")
+    database, end = _read_identifier(statement, match.end())
+    if statement[end:].strip():
+        raise DorisError("DROP DATABASE 后有不支持的选项", code=1235,
+                         sqlstate="42000")
+    if database.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    savepoint = "doris_drop_database_physical"
+    session.conn.execute(f"SAVEPOINT {savepoint}")
+    try:
+        existed = session.catalog.has_database(database)
+
+        def drop_physical(table_name: str) -> None:
+            session.conn.execute(f"DROP TABLE IF EXISTS {_quote(table_name)}")
+
+        session.catalog.drop_database(
+            database, if_exists=bool(match.group(1)),
+            drop_physical=drop_physical)
+        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+    except CatalogError as exc:
+        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        raise DorisError(str(exc), code=1049, sqlstate="42000") from None
+    except sqlite3.Error as exc:
+        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        raise DorisError(str(exc), code=1105) from None
+    if session.database == database:
+        session.database = None
+    return Result([], [], affected_rows=1 if existed else 0)
+
+
+def _use_database(session: DorisSession, statement: str) -> Result:
+    match = re.match(r"(?is)^USE\s+", statement)
+    database, end = _read_identifier(statement, match.end())
+    if statement[end:].strip():
+        raise DorisError("USE 后有多余内容", code=1064, sqlstate="42000")
+    session.use_database(database)
+    return Result([], [])
+
+
+def _named_result(name: str, values, max_rows: int | None,
+                  max_bytes: int | None) -> Result:
+    rows = []
+    size = 0
+    for value in values:
+        row_size = _value_size(value)
+        if ((max_rows is not None and len(rows) >= max_rows)
+                or (max_bytes is not None and size + row_size > max_bytes)):
+            return Result([name], rows, truncated=True)
+        rows.append((value,))
+        size += row_size
+    return Result([name], rows)
+
+
+def _show_tables(session: DorisSession, statement: str, *,
+                 max_rows: int | None = None,
+                 max_bytes: int | None = None) -> Result:
+    match = re.match(r"(?is)^SHOW\s+TABLES\b", statement)
+    rest = statement[match.end():].strip()
+    database = session.database
+    if rest:
+        from_match = re.match(r"(?is)^(?:FROM|IN)\s+", rest)
+        if not from_match:
+            raise DorisError("SHOW TABLES 只支持 FROM 数据库", code=1235,
+                             sqlstate="42000")
+        database, end = _read_identifier(rest, from_match.end())
+        if rest[end:].strip():
+            raise DorisError("SHOW TABLES 后有不支持的选项", code=1235,
+                             sqlstate="42000")
+    database = _selected_database(session, database)
+    if (database.casefold() != INFORMATION_SCHEMA
+            and not session.catalog.has_database(database)):
+        raise DorisError(f"未知数据库：{database}", code=1049, sqlstate="42000")
+    return _named_result(
+        f"Tables_in_{database}", session.iter_table_names(database),
+        max_rows, max_bytes)
+
+
+def _show_columns(session: DorisSession, statement: str) -> Result:
+    match = re.match(r"(?is)^(?:SHOW\s+(?:COLUMNS|FIELDS)\s+FROM|DESC(?:RIBE)?)\s+",
+                     statement)
+    if not match:
+        raise DorisError("DESC/SHOW COLUMNS 语法错误", code=1064, sqlstate="42000")
+    database, table_name, position = _read_qualified_identifier(statement, match.end())
+    rest = statement[position:].strip()
+    if rest:
+        from_match = re.match(r"(?is)^(?:FROM|IN)\s+", rest)
+        if not from_match:
+            raise DorisError("列定义查询后有不支持的选项", code=1235,
+                             sqlstate="42000")
+        database, end = _read_identifier(rest, from_match.end())
+        if rest[end:].strip():
+            raise DorisError("列定义查询后有多余内容", code=1064, sqlstate="42000")
+    database = _selected_database(session, database)
+    record = session.table_record(database, table_name)
+    if record is None:
+        raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                         sqlstate="42S02")
+    rows = []
+    for column in record["columns"]:
+        rows.append((
+            column["name"], column["type"],
+            "YES" if column["nullable"] else "NO",
+            "true" if column["name"] in record["key_columns"] else "false",
+            column["default"], "", column.get("comment", "")))
+    return Result(["Field", "Type", "Null", "Key", "Default", "Extra", "Comment"], rows)
+
+
+def _show_create_table(session: DorisSession, statement: str) -> Result:
+    match = re.match(r"(?is)^SHOW\s+CREATE\s+TABLE\s+", statement)
+    database_name, logical_name, end = _read_qualified_identifier(statement, match.end())
+    if statement[end:].strip():
+        raise DorisError("SHOW CREATE TABLE 后有多余内容", code=1064,
+                         sqlstate="42000")
+    database = _selected_database(session, database_name)
+    record = session.table_record(database, logical_name)
+    if record is None:
+        raise DorisError(f"表不存在：{database}.{logical_name}", code=1146,
+                         sqlstate="42S02")
+    return Result(["Table", "Create Table"], [(record["name"], record["create_sql"])])
+
+
+def _create_table(session: DorisSession, statement: str) -> Result:
+    match = re.match(r"(?is)^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?", statement)
+    if not match:
+        raise DorisError("CREATE TABLE 语法错误", code=1064, sqlstate="42000")
+    database, table_name, position = _read_qualified_identifier(statement, match.end())
+    position = _skip_space(statement, position)
+    if position >= len(statement) or statement[position] != "(":
+        raise DorisError("CREATE TABLE 缺少列定义", code=1064, sqlstate="42000")
+    column_text, end = _parenthesized(statement, position)
+    columns, definitions = _parse_columns(column_text)
+    key_columns, _tail = _parse_create_tail(statement[end:])
+    declared = {column["name"]: column for column in columns}
+    if not key_columns or any(column not in declared for column in key_columns):
+        raise DorisError("DUPLICATE KEY 必须引用已声明的列", code=1064,
+                         sqlstate="42000")
+    if any(_type_root(declared[name]["type"]) in {"ARRAY", "MAP", "STRUCT", "JSON"}
+           for name in key_columns):
+        raise DorisError("复杂类型不能用作 Duplicate Key 列", code=1235,
+                         sqlstate="42000")
+    database = _selected_database(session, database)
+    if database.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    if not session.catalog.has_database(database):
+        raise DorisError(f"未知数据库：{database}", code=1049, sqlstate="42000")
+
+    session.conn.execute("SAVEPOINT doris_create_table")
+    try:
+        physical = session.catalog.register_table(
+            database, table_name, columns, key_columns, statement,
+            if_not_exists=bool(match.group(1)))
+        if physical is None:
+            session.conn.execute("RELEASE SAVEPOINT doris_create_table")
+            return Result([], [])
+        definitions_sql = ", ".join(definitions)
+        session.conn.execute(
+            f"CREATE TABLE {_quote(physical)} ({definitions_sql})")
+        session.conn.execute("RELEASE SAVEPOINT doris_create_table")
+    except CatalogError as exc:
+        session.conn.execute("ROLLBACK TO SAVEPOINT doris_create_table")
+        session.conn.execute("RELEASE SAVEPOINT doris_create_table")
+        raise DorisError(str(exc), code=1050, sqlstate="42S01") from None
+    except sqlite3.Error as exc:
+        session.conn.execute("ROLLBACK TO SAVEPOINT doris_create_table")
+        session.conn.execute("RELEASE SAVEPOINT doris_create_table")
+        raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+    return Result([], [])
+
+
+def _drop_table(session: DorisSession, statement: str) -> Result:
+    match = re.match(r"(?is)^DROP\s+TABLE\s+(IF\s+EXISTS\s+)?", statement)
+    database, table_name, position = _read_qualified_identifier(statement, match.end())
+    if statement[position:].strip():
+        raise DorisError("DROP TABLE 后有不支持的选项", code=1235,
+                         sqlstate="42000")
+    database = _selected_database(session, database)
+    if database.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    try:
+        with _savepoint(session.conn, "doris_drop_table_physical"):
+            physical = session.catalog.drop_table(
+                database, table_name, if_exists=bool(match.group(1)))
+            if physical is not None:
+                session.conn.execute(f"DROP TABLE IF EXISTS {_quote(physical)}")
+    except CatalogError as exc:
+        raise DorisError(str(exc), code=1051, sqlstate="42S02") from None
+    except sqlite3.Error as exc:
+        raise DorisError(str(exc), code=1105) from None
+    return Result([], [], affected_rows=1 if physical is not None else 0)
+
+
+def _truncate_table(session: DorisSession, statement: str) -> Result:
+    match = re.match(r"(?is)^TRUNCATE\s+(?:TABLE\s+)?", statement)
+    database, table_name, position = _read_qualified_identifier(statement, match.end())
+    if statement[position:].strip():
+        raise DorisError("TRUNCATE TABLE 后有多余内容", code=1064, sqlstate="42000")
+    database = _selected_database(session, database)
+    if database.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    record = session.table_record(database, table_name)
+    if record is None:
+        raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                         sqlstate="42S02")
+    try:
+        cursor = session.conn.execute(
+            f"DELETE FROM {_quote(record['physical'])}")
+    except sqlite3.Error as exc:
+        raise DorisError(str(exc), code=1105) from None
+    return Result([], [], affected_rows=max(0, int(cursor.rowcount)))
+
+
+def _alter_table(session: DorisSession, statement: str) -> Result:
+    match = re.match(r"(?is)^ALTER\s+TABLE\s+", statement)
+    database, table_name, position = _read_qualified_identifier(statement, match.end())
+    database = _selected_database(session, database)
+    if database.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    action = statement[position:].strip()
+    try:
+        with _savepoint(session.conn, "doris_alter_table"):
+            record = session.table_record(database, table_name)
+            if record is None:
+                raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                                 sqlstate="42S02")
+            columns = [dict(column) for column in record["columns"]]
+            key_columns = list(record["key_columns"])
+            add = re.match(r"(?is)^ADD\s+(?:COLUMN\s+)?", action)
+            drop = re.match(r"(?is)^DROP\s+COLUMN\s+", action)
+            rename = re.match(r"(?is)^RENAME\s+COLUMN\s+", action)
+            if add:
+                new_columns, definitions = _parse_columns(action[add.end():])
+                if len(new_columns) != 1:
+                    raise DorisError("一次只支持新增一列", code=1235,
+                                     sqlstate="42000")
+                new_column = new_columns[0]
+                if any(column["name"] == new_column["name"] for column in columns):
+                    raise DorisError(f"列已存在：{new_column['name']}", code=1060,
+                                     sqlstate="42S21")
+                session.conn.execute(
+                    f"ALTER TABLE {_quote(record['physical'])} "
+                    f"ADD COLUMN {definitions[0]}")
+                columns = [*columns, new_column]
+            elif drop:
+                column_name, end = _read_identifier(action, drop.end())
+                if action[end:].strip():
+                    raise DorisError("DROP COLUMN 后有多余内容", code=1064,
+                                     sqlstate="42000")
+                if column_name in key_columns:
+                    raise DorisError("不能删除 Duplicate Key 列", code=1235,
+                                     sqlstate="42000")
+                if not any(column["name"] == column_name for column in columns):
+                    raise DorisError(f"列不存在：{column_name}", code=1091,
+                                     sqlstate="42000")
+                session.conn.execute(
+                    f"ALTER TABLE {_quote(record['physical'])} "
+                    f"DROP COLUMN {_quote(column_name)}")
+                columns = [column for column in columns
+                           if column["name"] != column_name]
+            elif rename:
+                old_name, end = _read_identifier(action, rename.end())
+                to = re.match(r"(?is)\s+TO\s+", action[end:])
+                if not to:
+                    raise DorisError("RENAME COLUMN 缺少 TO", code=1064,
+                                     sqlstate="42000")
+                new_name, end = _read_identifier(action, end + to.end())
+                if action[end:].strip():
+                    raise DorisError("RENAME COLUMN 后有多余内容", code=1064,
+                                     sqlstate="42000")
+                if not any(column["name"] == old_name for column in columns):
+                    raise DorisError(f"列不存在：{old_name}", code=1091,
+                                     sqlstate="42000")
+                if any(column["name"] == new_name for column in columns):
+                    raise DorisError(f"列已存在：{new_name}", code=1060,
+                                     sqlstate="42S21")
+                session.conn.execute(
+                    f"ALTER TABLE {_quote(record['physical'])} "
+                    f"RENAME COLUMN {_quote(old_name)} TO {_quote(new_name)}")
+                columns = [dict(column, name=new_name) if column["name"] == old_name
+                           else column for column in columns]
+                key_columns = [new_name if name == old_name else name
+                               for name in key_columns]
+            else:
+                raise DorisError(f"ALTER TABLE 操作暂不支持：{action}", code=1235,
+                                 sqlstate="42000")
+            create_sql = _render_create_sql(
+                table_name, columns, key_columns,
+                table_comment=_table_comment(record["create_sql"]))
+            session.catalog.update_table(
+                database, table_name, columns, key_columns, create_sql)
+    except DorisError:
+        raise
+    except CatalogError as exc:
+        raise DorisError(str(exc), code=1146, sqlstate="42S02") from None
+    except sqlite3.Error as exc:
+        raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+    return Result([], [])
+
+
+def _table_comment(create_sql: str) -> str | None:
+    text = create_sql.strip().removesuffix(";").rstrip()
+    tokens = _tokens(text)
+    if (len(tokens) >= 2 and tokens[-2].kind == "word"
+            and tokens[-2].value.upper() == "COMMENT"
+            and tokens[-1].kind in {"string", "identifier"}):
+        return tokens[-1].value
+    return None
+
+
+def _render_create_sql(table_name: str, columns: list[ColumnMetadata],
+                       key_columns: list[str], *,
+                       table_comment: str | None = None) -> str:
+    declarations = []
+    for column in columns:
+        declaration = f"`{column['name'].replace('`', '``')}` {column['type']}"
+        if not column["nullable"]:
+            declaration += " NOT NULL"
+        if column["default"] is not None:
+            declaration += f" DEFAULT {column['default']}"
+        if comment := column.get("comment"):
+            declaration += " COMMENT '" + comment.replace("'", "''") + "'"
+        declarations.append(declaration)
+    keys = ", ".join(f"`{name.replace('`', '``')}`" for name in key_columns)
+    table = table_name.replace("`", "``")
+    result = (f"CREATE TABLE `{table}` ({', '.join(declarations)}) "
+              f"DUPLICATE KEY ({keys})")
+    if table_comment is not None:
+        result += " COMMENT '" + table_comment.replace("'", "''") + "'"
+    return result
+
+
+@contextmanager
+def _savepoint(conn: sqlite3.Connection, name: str) -> Iterator[None]:
+    conn.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+    except BaseException:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+        raise
+    else:
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+
+
+def _parse_columns(text: str) -> tuple[list[ColumnMetadata], list[str]]:
+    metadata: list[ColumnMetadata] = []
+    definitions: list[str] = []
+    for raw in _split_top_level(text):
+        part = raw.strip()
+        if not part:
+            continue
+        name, position = _read_identifier(part, 0)
+        rest = part[position:].strip()
+        match = re.match(
+            r"(?is)^([A-Za-z][A-Za-z0-9_]*(?:\s*<[^>]*>)?(?:\s*\([^()]*\))?)(.*)$",
+            rest)
+        if not match:
+            raise DorisError(f"无法解析列定义：{part}", code=1064, sqlstate="42000")
+        type_name = match.group(1).strip().upper()
+        sql_type = _sqlite_type(type_name)
+        suffix = match.group(2).strip()
+        comment, suffix = _extract_column_comment(suffix)
+        not_null, default = _parse_column_suffix(suffix)
+        column: ColumnMetadata = {
+            "name": name,
+            "type": type_name,
+            "nullable": not not_null,
+            "default": default,
+        }
+        if comment is not None:
+            column["comment"] = comment
+        metadata.append(column)
+        definition = f"{_quote(name)} {sql_type}"
+        if not_null:
+            definition += " NOT NULL"
+        if default is not None:
+            definition += f" DEFAULT {default}"
+        definitions.append(definition)
+    if not metadata:
+        raise DorisError("表至少需要一列", code=1064, sqlstate="42000")
+    return metadata, definitions
+
+
+def _extract_column_comment(suffix: str) -> tuple[str | None, str]:
+    tokens = _tokens(suffix)
+    for index, token in enumerate(tokens):
+        if token.kind != "word" or token.value.upper() != "COMMENT":
+            continue
+        if index + 2 != len(tokens) or tokens[index + 1].kind not in {"string", "identifier"}:
+            raise DorisError("列 COMMENT 语法错误", code=1064, sqlstate="42000")
+        return tokens[index + 1].value, suffix[:token.start].strip()
+    return None, suffix.strip()
+
+
+def _parse_column_suffix(suffix: str) -> tuple[bool, str | None]:
+    tokens = _tokens(suffix)
+    if any(token.kind == "word" and token.value.upper() == "UNSIGNED" for token in tokens):
+        raise DorisError("DorisCompat v1 暂不支持 UNSIGNED 列类型", code=1235,
+                         sqlstate="42000")
+    default_token = next((token for token in tokens
+                          if token.kind == "word" and token.value.upper() == "DEFAULT"), None)
+    if default_token is None:
+        return _parse_null_constraints(suffix), None
+    not_null = _parse_null_constraints(suffix[:default_token.start])
+    default_text = suffix[default_token.end:].strip()
+    default_tokens = _tokens(default_text)
+    if (len(default_tokens) >= 2
+            and default_tokens[-2].kind == "word"
+            and default_tokens[-2].value.upper() == "NOT"
+            and default_tokens[-1].kind == "word"
+            and default_tokens[-1].value.upper() == "NULL"):
+        not_null = True
+        default_text = default_text[:default_tokens[-2].start].rstrip()
+    if not default_text:
+        raise DorisError("DEFAULT 缺少值", code=1064, sqlstate="42000")
+    return not_null, _normalize_default(default_text)
+
+
+def _parse_null_constraints(text: str) -> bool:
+    tokens = _tokens(text)
+    not_null = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if (token.kind == "word" and token.value.upper() == "NOT"
+                and index + 1 < len(tokens)
+                and tokens[index + 1].kind == "word"
+                and tokens[index + 1].value.upper() == "NULL"):
+            not_null = True
+            index += 2
+        elif token.kind == "word" and token.value.upper() == "NULL":
+            index += 1
+        else:
+            raise DorisError(f"列约束暂不支持：{text[token.start:]}", code=1235,
+                             sqlstate="42000")
+    return not_null
+
+
+def _normalize_default(value: str) -> str:
+    value = value.strip()
+    if value[0] in "'\"":
+        parsed, end = _quoted(value, 0, string_literal=True)
+        if value[end:].strip():
+            raise DorisError("DEFAULT 后有不支持的表达式", code=1235,
+                             sqlstate="42000")
+        return _sqlite_string_literal(parsed)
+    if re.fullmatch(r"(?i)NULL|TRUE|FALSE|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME", value):
+        return value.upper()
+    if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value):
+        return value
+    if value.startswith("("):
+        inner, end = _parenthesized(value, 0)
+        if not value[end:].strip() and re.fullmatch(
+                r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", inner.strip()):
+            return f"({inner.strip()})"
+    raise DorisError("DEFAULT 只支持 NULL、布尔、数字、字符串和当前时间", code=1235,
+                     sqlstate="42000")
+
+
+def _parse_create_tail(tail: str) -> tuple[list[str], str]:
+    remaining = tail.strip()
+    model_match = re.search(r"(?is)\b(DUPLICATE|UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*\(",
+                            remaining)
+    if model_match is None:
+        raise DorisError("首版只支持显式 DUPLICATE KEY 表", code=1235,
+                         sqlstate="42000")
+    model = model_match.group(1).upper()
+    if model != "DUPLICATE":
+        raise DorisError(f"首版不支持 {model} KEY 表", code=1235,
+                         sqlstate="42000")
+    open_position = remaining.find("(", model_match.start())
+    key_text, close_position = _parenthesized(remaining, open_position)
+    key_columns = [_read_identifier(item, 0)[0]
+                   for item in _split_top_level(key_text) if item.strip()]
+    remaining = remaining[:model_match.start()] + remaining[close_position:]
+    remaining = _strip_create_options(remaining)
+    if remaining.strip():
+        raise DorisError(f"CREATE TABLE 选项暂不支持：{remaining.strip()}",
+                         code=1235, sqlstate="42000")
+    return key_columns, remaining
+
+
+def _strip_create_options(tail: str) -> str:
+    remaining = tail
+    while True:
+        remaining = remaining.lstrip()
+        if not remaining:
+            return ""
+        match = re.match(r"(?is)^ENGINE\s*=\s*OLAP\b", remaining)
+        if match:
+            remaining = remaining[match.end():]
+            continue
+        match = re.match(
+            r"(?is)^DISTRIBUTED\s+BY\s+(?:HASH\s*\([^)]*\)|RANDOM)\s+BUCKETS\s+\d+\b",
+            remaining)
+        if match:
+            remaining = remaining[match.end():]
+            continue
+        match = re.match(r"(?is)^PARTITION\s+BY\s+RANGE\s*\(", remaining)
+        if match:
+            _, end = _parenthesized(remaining, match.end() - 1)
+            position = _skip_space(remaining, end)
+            if position < len(remaining) and remaining[position] == "(":
+                _, end = _parenthesized(remaining, position)
+            else:
+                raise DorisError("PARTITION BY RANGE 缺少分区定义", code=1064,
+                                 sqlstate="42000")
+            remaining = remaining[end:]
+            continue
+        match = re.match(r"(?is)^PROPERTIES\s*\(", remaining)
+        if match:
+            _, end = _parenthesized(remaining, match.end() - 1)
+            remaining = remaining[end:]
+            continue
+        match = re.match(r"(?is)^COMMENT\s+(['\"])", remaining)
+        if match:
+            _, end = _quoted(remaining, match.end() - 1, string_literal=True)
+            remaining = remaining[end:]
+            continue
+        raise DorisError(f"CREATE TABLE 选项暂不支持：{remaining}",
+                         code=1235, sqlstate="42000")
+
+
+def _sqlite_type(type_name: str) -> str:
+    base = _type_root(type_name)
+    integer_types = {"TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT",
+                     "BOOLEAN", "BOOL", "YEAR", "INT1", "INT2", "INT4", "INT8"}
+    float_types = {"FLOAT", "DOUBLE", "REAL"}
+    decimal_types = {"DECIMAL", "DECIMALV2", "DECIMALV3", "NUMERIC"}
+    text_types = {"CHAR", "VARCHAR", "STRING", "TEXT", "DATE", "DATEV2",
+                  "DATETIME", "DATETIMEV2", "TIME", "JSON"}
+    complex_types = {"ARRAY", "MAP", "STRUCT"}
+    if base in {"BITMAP", "HLL", "LARGEINT", "AGG_STATE", "QUANTILE_STATE"}:
+        raise DorisError(f"DorisCompat v1 不支持 {base} 类型", code=1235,
+                         sqlstate="42000")
+    if base in complex_types:
+        if "<" not in type_name or not type_name.endswith(">"):
+            raise DorisError(f"{base} 类型需要元素/字段定义", code=1064,
+                             sqlstate="42000")
+        return "TEXT"
+    if base in integer_types:
+        return "INTEGER"
+    if base in float_types:
+        return "REAL"
+    if base in decimal_types:
+        precision = re.search(r"\((\d+)(?:\s*,\s*(\d+))?\)", type_name)
+        if precision:
+            digits = int(precision.group(1))
+            scale = int(precision.group(2) or 0)
+            if digits > 38 or scale > digits:
+                raise DorisError(f"DECIMAL 精度超出 v1 范围：{type_name}", code=1235,
+                                 sqlstate="42000")
+        return "TEXT COLLATE DORIS_DECIMAL"
+    if base in text_types:
+        return "TEXT"
+    raise DorisError(f"DorisCompat v1 不支持列类型：{type_name}", code=1235,
+                     sqlstate="42000")
+
+
+def _simple_identifier(token: _Token) -> bool:
+    return token.kind == "identifier" or (
+        token.kind == "word"
+        and (token.value[0].isalpha() or token.value[0] in "_$")
+        and token.value.upper() not in {
+            "NULL", "TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIME",
+            "CURRENT_TIMESTAMP"})
+
+
+def _simple_result_projection(statement: str) -> bool:
+    tokens = _tokens(statement)
+    if not tokens or tokens[0].value.upper() != "SELECT":
+        return False
+    depth = 0
+    end = len(statement)
+    for token in tokens[1:]:
+        if token.kind == "symbol" and token.value == "(":
+            depth += 1
+        elif token.kind == "symbol" and token.value == ")":
+            depth -= 1
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "FROM"):
+            end = token.start
+            break
+    projection = statement[tokens[0].end:end].strip()
+    projection = re.sub(r"(?is)^DISTINCT\b", "", projection, count=1).strip()
+    expressions = _split_top_level(projection)
+    if len(expressions) > 1 and any(
+            expression.strip() == "*" or expression.strip().endswith(".*")
+            for expression in expressions):
+        return False
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    has_unqualified_reference = False
+    has_qualified_reference = False
+    for expression in expressions:
+        parts = _tokens(expression)
+        if (len(expressions) > 1 and any(
+                part.kind == "symbol" and part.value == "*" for part in parts)):
+            return False
+        depth = 0
+        alias_start = None
+        for index, part in enumerate(parts):
+            if part.kind == "symbol" and part.value == "(":
+                depth += 1
+            elif part.kind == "symbol" and part.value == ")":
+                depth -= 1
+            elif (depth == 0 and part.kind == "word"
+                  and part.value.upper() == "AS"):
+                alias_start = index
+                break
+        if alias_start is not None:
+            parts = parts[:alias_start]
+        elif (len(parts) == 2 and all(
+                part.kind in {"word", "identifier"} for part in parts)):
+            parts = parts[:1]
+        elif (len(parts) == 4 and parts[1].value == "."
+              and parts[0].kind in {"word", "identifier"}
+              and parts[2].kind in {"word", "identifier"}
+              and parts[3].kind in {"word", "identifier"}):
+            parts = parts[:3]
+        is_simple = (
+            len(parts) == 1 and (
+                _simple_identifier(parts[0])
+                or parts[0].kind == "symbol" and parts[0].value == "*")
+            or len(parts) == 3 and _simple_identifier(parts[0])
+            and parts[1].kind == "symbol" and parts[1].value == "."
+            and (_simple_identifier(parts[2])
+                 or parts[2].kind == "symbol" and parts[2].value == "*"))
+        if not is_simple:
+            return False
+        if len(parts) == 1 and parts[0].kind in {"word", "identifier"}:
+            has_unqualified_reference = True
+        elif len(parts) == 3 and parts[2].kind in {"word", "identifier"}:
+            has_qualified_reference = True
+        if has_unqualified_reference and has_qualified_reference:
+            return False
+        key = tuple((
+            "identifier" if part.kind in {"word", "identifier"} else part.kind,
+            part.value.casefold()) for part in parts)
+        if key in seen:
+            return False
+        seen.add(key)
+    return True
+
+
+def _has_nested_select(statement: str) -> bool:
+    return sum(token.kind == "word" and token.value.upper() == "SELECT"
+               for token in _tokens(statement)) > 1
+
+
+def _has_complex_result_query(statement: str) -> bool:
+    tokens = _tokens(statement)
+    if _has_nested_select(statement):
+        return True
+    depth = 0
+    in_from = False
+    for index, token in enumerate(tokens):
+        if token.kind == "symbol" and token.value == "(":
+            depth += 1
+        elif token.kind == "symbol" and token.value == ")":
+            depth -= 1
+        elif token.kind == "symbol" and token.value == "," and in_from and depth == 0:
+            return True
+        if token.kind == "word":
+            keyword = token.value.upper()
+            if depth == 0 and keyword == "FROM":
+                in_from = True
+            if keyword in {
+                    "WHERE", "JOIN", "ON", "GROUP", "HAVING", "ORDER",
+                    "IN", "BETWEEN", "VALUES", "DISTINCT", "CASE"}:
+                return True
+            if (index + 1 < len(tokens) and tokens[index + 1].value == "("
+                    and keyword not in {"IN", "VALUES"}):
+                return True
+        if (token.value == "|" and index + 1 < len(tokens)
+                and tokens[index + 1].value == "|"):
+            return True
+    return False
+
+
+def _sqlite_value_too_big(error: sqlite3.Error) -> bool:
+    message = str(error).lower()
+    return "too big" in message or "too large" in message
+
+
+def _apply_replacements(statement: str,
+                       replacements: list[tuple[int, int, str]]) -> str:
+    if not replacements:
+        return statement
+    parts = []
+    cursor = 0
+    for start, end, replacement in sorted(replacements, key=lambda item: item[0]):
+        if start < cursor:
+            continue
+        parts.extend((statement[cursor:start], replacement))
+        cursor = end
+    parts.append(statement[cursor:])
+    return "".join(parts)
+
+
+def _validate_like_patterns(statement: str) -> None:
+    tokens = _tokens(statement)
+    boundaries = {"AND", "OR", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT",
+                  "ON", "JOIN", "FROM", "UNION", "INTERSECT", "EXCEPT"}
+    allowed_following = boundaries | {
+        "AS", "ESCAPE", "IS", "WHEN", "THEN", "ELSE", "END"}
+    for index, operator in enumerate(tokens):
+        if operator.kind != "word" or operator.value.upper() != "LIKE":
+            continue
+        pattern_index = index + 1
+        while (pattern_index < len(tokens)
+               and tokens[pattern_index].value == "("):
+            pattern_index += 1
+        if (pattern_index >= len(tokens)
+                or tokens[pattern_index].kind != "string"):
+            raise DorisError(
+                "DorisCompat v1 的 LIKE 仅支持字符串字面量模式",
+                code=1235, sqlstate="42000")
+        pattern = tokens[pattern_index]
+        raw_literal = statement[pattern.start + 1:pattern.end - 1]
+        if r"\%" in raw_literal or r"\_" in raw_literal:
+            raise DorisError(
+                "DorisCompat v1 暂不支持 LIKE 中反斜杠转义的 % 或 _",
+                code=1235, sqlstate="42000")
+        following = pattern_index + 1
+        while following < len(tokens) and tokens[following].value == ")":
+            following += 1
+        if following < len(tokens):
+            token = tokens[following]
+            if (token.kind == "word"
+                    and token.value.upper() in allowed_following):
+                continue
+            if token.kind == "symbol" and token.value in {
+                    ",", ";", ")", "=", "<", ">", "!"}:
+                continue
+            raise DorisError(
+                "DorisCompat v1 的 LIKE 暂不支持表达式模式",
+                code=1235, sqlstate="42000")
+
+
+def _rewrite_string_literals(statement: str) -> str:
+    replacements = []
+    for token in _tokens(statement):
+        if token.kind != "string":
+            continue
+        literal = _sqlite_string_literal(token.value)
+        if literal != statement[token.start:token.end]:
+            replacements.append((token.start, token.end, literal))
+    if not replacements:
+        return statement
+    parts = []
+    cursor = 0
+    for start, end, literal in replacements:
+        parts.extend((statement[cursor:start], literal))
+        cursor = end
+    parts.append(statement[cursor:])
+    return "".join(parts)
+
+
+def _execute_sqlite(session: DorisSession, statement: str, *,
+                    max_rows: int | None = None,
+                    max_bytes: int | None = None) -> Result:
+    _validate_like_patterns(statement)
+    rewritten = _rewrite_string_literals(statement)
+    if first_keyword(statement) == "SELECT":
+        rewritten = _rewrite_database_qualified_columns(session, rewritten)
+    if first_keyword(statement) == "INSERT":
+        rewritten = _rewrite_decimal_literals(session, rewritten)
+    rewritten = _rewrite_decimal_aggregates(session, rewritten)
+    rewritten = _rewrite_decimal_aggregate_aliases(session, rewritten)
+    rewritten = _rewrite_decimal_comparison_literals(rewritten)
+    rewritten = _rewrite_complex_access(session, rewritten)
+    rewritten = _rewrite_table_references(
+        session, rewritten, {"FROM", "JOIN", "INTO"})
+    try:
+        if max_bytes is not None and first_keyword(statement) == "SELECT":
+            probe = session.conn.execute(f"SELECT * FROM ({rewritten}) LIMIT 0")
+            column_count = len(probe.description or ())
+            probe.close()
+            if column_count and _has_nested_select(rewritten):
+                raise DorisError(
+                    "DorisCompat v1 暂不支持子查询或集合查询",
+                    code=1235, sqlstate="42000")
+            if (column_count > _MAX_COMPLEX_RESULT_COLUMNS
+                    and (not _simple_result_projection(rewritten)
+                         or _has_complex_result_query(rewritten))):
+                raise DorisError(
+                    "包含筛选、连接、分组、排序或计算表达式的查询最多返回 4 列",
+                    code=1235, sqlstate="42000")
+        cursor = session.conn.execute(rewritten)
+        if cursor.description is not None:
+            names = [str(column[0]) for column in cursor.description]
+            rows, truncated = _fetch_rows(cursor, max_rows, max_bytes)
+            column_types = _infer_projection_types(session, statement, names)
+            return Result(names, rows, truncated=truncated, column_types=column_types)
+        return Result([], [], affected_rows=max(0, int(cursor.rowcount)),
+                      last_insert_id=int(cursor.lastrowid or 0))
+    except sqlite3.Error as exc:
+        message = str(exc)
+        if "interrupted" in message.lower():
+            raise DorisError("查询超过时间限制", code=3024) from None
+        if _sqlite_value_too_big(exc):
+            raise DorisError("单个 SQLite 值超过 DorisCompat v1 的 8 MiB 限制",
+                             code=1406, sqlstate="22001") from None
+        raise DorisError(message, code=1064, sqlstate="42000") from None
+
+
+def _fetch_rows(cursor, max_rows: int | None, max_bytes: int | None):
+    if max_rows is None and max_bytes is None:
+        return [tuple(row) for row in cursor.fetchall()], False
+    rows: list[tuple] = []
+    size = 0
+    while (raw := cursor.fetchone()) is not None:
+        row = tuple(raw)
+        row_size = sum(_value_size(value) for value in row)
+        if ((max_rows is not None and len(rows) >= max_rows)
+                or (max_bytes is not None and size + row_size > max_bytes)):
+            return rows, True
+        rows.append(row)
+        size += row_size
+    return rows, False
+
+
+def _value_size(value) -> int:
+    if value is None:
+        return 1
+    if isinstance(value, memoryview):
+        size = value.nbytes
+    elif isinstance(value, (bytes, bytearray)):
+        size = len(value)
+    else:
+        text = value if isinstance(value, str) else str(value)
+        size = _utf8_size(text)
+    return size + 9
+
+
+def _utf8_size(value: str) -> int:
+    if value.isascii():
+        return len(value)
+    return sum(len(value[start:start + _UTF8_SIZE_CHUNK_CHARS].encode("utf-8"))
+               for start in range(0, len(value), _UTF8_SIZE_CHUNK_CHARS))
+
+
+def _rewrite_decimal_literals(session: DorisSession, statement: str) -> str:
+    tokens = _tokens(statement)
+    into_index = next((index for index, token in enumerate(tokens)
+                       if token.kind == "word" and token.value.upper() == "INTO"), None)
+    if into_index is None or into_index + 1 >= len(tokens):
+        return statement
+    table_token = tokens[into_index + 1]
+    if table_token.kind not in {"word", "identifier"}:
+        return statement
+    database = None
+    table_name = table_token.value
+    end = table_token.end
+    next_index = into_index + 2
+    if (next_index + 1 < len(tokens) and tokens[next_index].value == "."
+            and tokens[next_index + 1].kind in {"word", "identifier"}):
+        database = table_name
+        table_name = tokens[next_index + 1].value
+        end = tokens[next_index + 1].end
+        next_index += 2
+    database = _selected_database(session, database)
+    record = session.table_record(database, table_name)
+    if record is None:
+        return statement
+    column_names = [column["name"] for column in record["columns"]]
+    position = _skip_space(statement, end)
+    if position < len(statement) and statement[position] == "(":
+        columns_text, position = _parenthesized(statement, position)
+        column_names = [_read_identifier(item, 0)[0]
+                        for item in _split_top_level(columns_text)]
+    decimal_positions = {index for index, name in enumerate(column_names)
+                         if (column := next((item for item in record["columns"]
+                                             if item["name"].casefold() == name.casefold()), None))
+                         and _type_root(column["type"]) in _DECIMAL_TYPES}
+    if not decimal_positions:
+        return statement
+    remaining_tokens = _tokens(statement[position:])
+    values_token = next((token for token in remaining_tokens
+                         if token.kind == "word" and token.value.upper() == "VALUES"), None)
+    if values_token is None:
+        return statement
+    index = position + values_token.end
+    replacements: list[tuple[int, int, str]] = []
+    while True:
+        index = _skip_space(statement, index)
+        if index >= len(statement) or statement[index] != "(":
+            break
+        contents, end = _parenthesized(statement, index)
+        for column_index, (start, stop) in enumerate(_split_top_level_spans(contents)):
+            if column_index not in decimal_positions:
+                continue
+            value = contents[start:stop].strip()
+            if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value):
+                left = start + len(contents[start:stop]) - len(contents[start:stop].lstrip())
+                right = stop - (len(contents[start:stop]) - len(contents[start:stop].rstrip()))
+                replacements.append((index + 1 + left, index + 1 + right,
+                                     "'" + value + "'"))
+        index = _skip_space(statement, end)
+        if index >= len(statement) or statement[index] != ",":
+            break
+        index += 1
+    return _apply_replacements(statement, replacements)
+
+
+def _rewrite_decimal_aggregates(session: DorisSession, statement: str) -> str:
+    tokens = _tokens(statement)
+    tables, aliases = _referenced_tables(session, statement)
+    replacements: list[tuple[int, int, str]] = []
+    for index, token in enumerate(tokens[:-1]):
+        if (token.kind != "word" or token.value.upper() not in {"SUM", "AVG"}
+                or tokens[index + 1].value != "("):
+            continue
+        depth = 0
+        closing = None
+        for candidate in range(index + 1, len(tokens)):
+            if tokens[candidate].value == "(":
+                depth += 1
+            elif tokens[candidate].value == ")":
+                depth -= 1
+                if depth == 0:
+                    closing = candidate
+                    break
+        if closing is None:
+            continue
+        inner = statement[tokens[index + 1].end:tokens[closing].start].strip()
+        inner_tokens = _tokens(inner)
+        if inner_tokens and inner_tokens[0].kind == "word" \
+                and inner_tokens[0].value.upper() == "DISTINCT":
+            inner = inner[inner_tokens[0].end:].strip()
+            inner_tokens = _tokens(inner)
+        type_name = _expression_column_type(inner_tokens, tables, aliases)
+        if type_name and _type_root(type_name) in _DECIMAL_TYPES:
+            function = "DORIS_DECIMAL_SUM" if token.value.upper() == "SUM" else "DORIS_DECIMAL_AVG"
+            original_inner = statement[tokens[index + 1].end:tokens[closing].start]
+            replacements.append((token.start, tokens[closing].end,
+                                 f"{function}({original_inner}) COLLATE DORIS_DECIMAL"))
+    return _apply_replacements(statement, replacements)
+
+
+def _decimal_aggregate_projection_aliases(statement: str) -> set[str]:
+    tokens = _tokens(statement)
+    if not tokens or tokens[0].value.upper() != "SELECT":
+        return set()
+    depth = 0
+    end = len(statement)
+    for token in tokens[1:]:
+        if token.kind == "symbol" and token.value == "(":
+            depth += 1
+        elif token.kind == "symbol" and token.value == ")":
+            depth -= 1
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "FROM"):
+            end = token.start
+            break
+    projection = statement[tokens[0].end:end].strip()
+    projection = re.sub(r"(?is)^DISTINCT\b", "", projection, count=1).strip()
+    aliases = set()
+    for expression in _split_top_level(projection):
+        parts = _tokens(expression)
+        depth = 0
+        alias_index = None
+        for index, part in enumerate(parts):
+            if part.kind == "symbol" and part.value == "(":
+                depth += 1
+            elif part.kind == "symbol" and part.value == ")":
+                depth -= 1
+            elif (depth == 0 and part.kind == "word"
+                  and part.value.upper() == "AS"):
+                alias_index = index
+                break
+        if alias_index is not None and alias_index + 1 < len(parts):
+            alias = parts[alias_index + 1]
+            expression_parts = parts[:alias_index]
+        elif (len(parts) > 1 and parts[-1].kind in {"word", "identifier"}
+              and parts[-2].value == ")"):
+            alias = parts[-1]
+            expression_parts = parts[:-1]
+        else:
+            continue
+        if (alias.kind in {"word", "identifier"}
+                and any(part.kind == "word"
+                        and part.value.upper() in {
+                            "DORIS_DECIMAL_SUM", "DORIS_DECIMAL_AVG"}
+                        for part in expression_parts)):
+            aliases.add(alias.value.casefold())
+    return aliases
+
+
+def _rewrite_decimal_aggregate_aliases(session: DorisSession,
+                                       statement: str) -> str:
+    tokens = _tokens(statement)
+    aliases: dict[str, str] = {}
+    for index, token in enumerate(tokens):
+        if (token.kind != "word"
+                or token.value.upper() not in {"DORIS_DECIMAL_SUM", "DORIS_DECIMAL_AVG"}
+                or index + 1 >= len(tokens) or tokens[index + 1].value != "("):
+            continue
+        depth = 0
+        closing = None
+        for candidate in range(index + 1, len(tokens)):
+            if tokens[candidate].value == "(":
+                depth += 1
+            elif tokens[candidate].value == ")":
+                depth -= 1
+                if depth == 0:
+                    closing = candidate
+                    break
+        if closing is None:
+            continue
+        alias_index = closing + 1
+        if (alias_index + 1 < len(tokens)
+                and tokens[alias_index].kind == "word"
+                and tokens[alias_index].value.upper() == "COLLATE"):
+            alias_index += 2
+        while alias_index < len(tokens) and tokens[alias_index].value == ")":
+            alias_index += 1
+        if (alias_index + 1 < len(tokens)
+                and tokens[alias_index].kind == "word"
+                and tokens[alias_index].value.upper() == "AS"
+                and tokens[alias_index + 1].kind in {"word", "identifier"}):
+            alias_token = tokens[alias_index + 1]
+            expression_end = tokens[alias_index - 1].end
+        elif (alias_index < len(tokens)
+              and tokens[alias_index].kind in {"word", "identifier"}
+              and tokens[alias_index].value.upper() not in {
+                  "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT"}
+              and (alias_index + 1 == len(tokens)
+                   or tokens[alias_index + 1].value in {
+                       ",", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT"})):
+            alias_token = tokens[alias_index]
+            expression_end = tokens[alias_index - 1].end
+        else:
+            continue
+        alias = alias_token.value
+        aliases[alias.casefold()] = statement[token.start:expression_end]
+    projection_aliases = _decimal_aggregate_projection_aliases(statement)
+    if not aliases and not projection_aliases:
+        return statement
+    tables, _ = _referenced_tables(session, statement)
+    source_columns = {
+        column["name"].casefold()
+        for table in tables for column in table["columns"]
+    }
+    aliases = {name: expression for name, expression in aliases.items()
+               if name not in source_columns}
+    wrapped_aliases = projection_aliases - aliases.keys() - source_columns
+    if not aliases and not wrapped_aliases:
+        return statement
+
+    depth = 0
+    having_start = None
+    having_end = len(statement)
+    for token in tokens:
+        if token.kind == "symbol" and token.value == "(":
+            depth += 1
+        elif token.kind == "symbol" and token.value == ")":
+            depth -= 1
+        elif depth == 0 and token.kind == "word":
+            keyword = token.value.upper()
+            if keyword == "HAVING":
+                having_start = token.end
+            elif having_start is not None and keyword in {"ORDER", "LIMIT"}:
+                having_end = token.start
+                break
+    if wrapped_aliases:
+        depth = 0
+        order_start = None
+        order_end = len(statement)
+        for token in tokens:
+            if token.kind == "symbol" and token.value == "(":
+                depth += 1
+            elif token.kind == "symbol" and token.value == ")":
+                depth -= 1
+            elif depth == 0 and token.kind == "word":
+                keyword = token.value.upper()
+                if keyword == "ORDER":
+                    order_start = token.end
+                elif order_start is not None and keyword == "LIMIT":
+                    order_end = token.start
+                    break
+        if order_start is not None:
+            for index, token in enumerate(tokens):
+                if (token.start < order_start or token.end > order_end
+                        or token.kind not in {"word", "identifier"}
+                        or token.value.casefold() not in wrapped_aliases):
+                    continue
+                if ((index > 0 and tokens[index - 1].value == ".")
+                        or (index + 1 < len(tokens)
+                            and tokens[index + 1].value in {".", "("})):
+                    continue
+                raise DorisError(
+                    "ORDER BY 暂不支持使用被标量函数包裹的 DECIMAL 聚合别名",
+                    code=1235, sqlstate="42000")
+    if having_start is None:
+        return statement
+    replacements = []
+    for index, token in enumerate(tokens):
+        if (token.start < having_start or token.end > having_end
+                or token.kind not in {"word", "identifier"}):
+            continue
+        alias = token.value.casefold()
+        if ((index > 0 and tokens[index - 1].value == ".")
+                or (index + 1 < len(tokens)
+                    and tokens[index + 1].value in {".", "("})):
+            continue
+        if alias in wrapped_aliases:
+            raise DorisError(
+                "HAVING 暂不支持比较被标量函数包裹的 DECIMAL 聚合别名",
+                code=1235, sqlstate="42000")
+        if alias not in aliases:
+            continue
+        replacements.append((token.start, token.end, aliases[alias]))
+    return _apply_replacements(statement, replacements)
+
+
+def _skip_sql_trivia(statement: str, position: int) -> int:
+    while position < len(statement):
+        if statement[position].isspace():
+            position += 1
+            continue
+        if statement.startswith("--", position) or statement[position] == "#":
+            newline = statement.find("\n", position)
+            position = len(statement) if newline < 0 else newline + 1
+            continue
+        if statement.startswith("/*", position):
+            end = statement.find("*/", position + 2)
+            if end < 0:
+                raise DorisError("块注释未闭合", code=1064, sqlstate="42000")
+            position = end + 2
+            continue
+        break
+    return position
+
+
+def _right_numeric_literal(statement: str, position: int) -> tuple[int, int, str] | None:
+    position = _skip_sql_trivia(statement, position)
+    while position < len(statement) and statement[position] == "(":
+        position = _skip_sql_trivia(statement, position + 1)
+    literal_start = position
+    sign = ""
+    if position < len(statement) and statement[position] in "+-":
+        sign = statement[position]
+        position = _skip_sql_trivia(statement, position + 1)
+        if position < len(statement) and statement[position] in "+-":
+            return None
+    number_start = position
+    match = _DECIMAL_LITERAL_PATTERN.match(statement, position)
+    if match is None:
+        return None
+    end = match.end()
+    value = sign + statement[number_start:end]
+    start = literal_start if sign else match.start()
+    position = _skip_sql_trivia(statement, end)
+    while position < len(statement) and statement[position] == ")":
+        position = _skip_sql_trivia(statement, position + 1)
+    if position >= len(statement) or statement[position] in ",);":
+        return start, end, value
+    if statement[position].isalnum() or statement[position] in "_$":
+        word_end = position + 1
+        while (word_end < len(statement)
+               and (statement[word_end].isalnum() or statement[word_end] in "_$")):
+            word_end += 1
+        if statement[position:word_end].upper() in {
+                "FROM", "AND", "OR", "GROUP", "ORDER", "LIMIT", "HAVING",
+                "WHEN", "THEN", "ELSE", "AS", "ASC", "DESC"}:
+            return start, end, value
+    return None
+
+
+def _right_numeric_string_literal(tokens, index: int) -> bool:
+    while index < len(tokens) and tokens[index].kind == "symbol" \
+            and tokens[index].value == "(":
+        index += 1
+    if (index >= len(tokens) or tokens[index].kind != "string"
+            or _DECIMAL_LITERAL_PATTERN.fullmatch(tokens[index].value) is None):
+        return False
+    index += 1
+    while (index < len(tokens) and tokens[index].kind == "symbol"
+           and tokens[index].value == ")"):
+        index += 1
+    if index >= len(tokens):
+        return True
+    token = tokens[index]
+    if token.kind == "word" and token.value.upper() in {
+            "FROM", "AND", "OR", "GROUP", "ORDER", "LIMIT", "HAVING",
+            "WHEN", "THEN", "ELSE", "AS", "ASC", "DESC", "COLLATE", "ESCAPE"}:
+        return True
+    return token.kind == "symbol" and token.value in {",", ";", ")", "=", "<", ">", "!"}
+
+
+def _left_numeric_literal(statement: str, tokens, aggregate_index: int,
+                          top_level_commas: set[int]) -> tuple[int, int, str] | None:
+    cursor = aggregate_index - 1
+    while (cursor >= 0 and tokens[cursor].kind == "symbol"
+           and tokens[cursor].value == "("):
+        cursor -= 1
+    if cursor < 0 or tokens[cursor].kind != "symbol":
+        return None
+    operator_start = cursor
+    if (cursor > 0 and tokens[cursor - 1].kind == "symbol"
+            and (tokens[cursor - 1].value, tokens[cursor].value) in {
+                ("<", "="), (">", "="), ("<", ">"), ("!", "=")}):
+        operator_start -= 1
+    elif tokens[cursor].value not in {"=", "<", ">"}:
+        return None
+
+    number_index = operator_start - 1
+    while (number_index >= 0 and tokens[number_index].kind == "symbol"
+           and tokens[number_index].value == ")"):
+        number_index -= 1
+    if number_index < 0:
+        return None
+    end = tokens[number_index].end
+    start = end
+    while start > 0 and statement[start - 1] in _DECIMAL_LITERAL_CHARS:
+        start -= 1
+    if (start == end
+            or _DECIMAL_LITERAL_PATTERN.fullmatch(statement, start, end) is None):
+        return None
+
+    first_number_token = number_index
+    while (first_number_token > 0
+           and tokens[first_number_token - 1].end > start):
+        first_number_token -= 1
+    literal_start = start
+    literal_value = statement[start:end]
+    anchor = first_number_token - 1
+    if (anchor >= 0 and tokens[anchor].kind == "symbol"
+            and tokens[anchor].value in {"+", "-"}):
+        literal_start = tokens[anchor].start
+        literal_value = tokens[anchor].value + literal_value
+        anchor -= 1
+    while (anchor >= 0 and tokens[anchor].kind == "symbol"
+           and tokens[anchor].value == "("):
+        anchor -= 1
+    if anchor < 0 or anchor in top_level_commas:
+        return literal_start, end, literal_value
+    token = tokens[anchor]
+    if (token.kind == "word" and token.value.upper() in {
+            "SELECT", "DISTINCT", "WHERE", "HAVING", "AND", "OR", "ON",
+            "WHEN", "THEN", "ELSE", "NOT"}):
+        return literal_start, end, literal_value
+    return None
+
+
+def _left_numeric_string_literal(tokens, aggregate_index: int,
+                                top_level_commas: set[int]) -> bool:
+    cursor = aggregate_index - 1
+    while (cursor >= 0 and tokens[cursor].kind == "symbol"
+           and tokens[cursor].value == "("):
+        cursor -= 1
+    if cursor < 0 or tokens[cursor].kind != "symbol":
+        return False
+    operator_start = cursor
+    if (cursor > 0 and tokens[cursor - 1].kind == "symbol"
+            and (tokens[cursor - 1].value, tokens[cursor].value) in {
+                ("<", "="), (">", "="), ("<", ">"), ("!", "=")}):
+        operator_start -= 1
+    elif tokens[cursor].value not in {"=", "<", ">"}:
+        return False
+
+    literal_index = operator_start - 1
+    while (literal_index >= 0 and tokens[literal_index].kind == "symbol"
+           and tokens[literal_index].value == ")"):
+        literal_index -= 1
+    if (literal_index < 0 or tokens[literal_index].kind != "string"
+            or _DECIMAL_LITERAL_PATTERN.fullmatch(tokens[literal_index].value) is None):
+        return False
+    anchor = literal_index - 1
+    while (anchor >= 0 and tokens[anchor].kind == "symbol"
+           and tokens[anchor].value == "("):
+        anchor -= 1
+    if anchor < 0 or anchor in top_level_commas:
+        return True
+    token = tokens[anchor]
+    return (token.kind == "word" and token.value.upper() in {
+        "SELECT", "DISTINCT", "WHERE", "HAVING", "AND", "OR", "ON",
+        "WHEN", "THEN", "ELSE", "NOT"})
+
+
+def _has_left_comparison_operator(tokens, aggregate_index: int) -> bool:
+    cursor = aggregate_index - 1
+    while (cursor >= 0 and tokens[cursor].kind == "symbol"
+           and tokens[cursor].value == "("):
+        cursor -= 1
+    return (cursor >= 0 and tokens[cursor].kind == "symbol"
+            and tokens[cursor].value in {"=", "<", ">"})
+
+
+def _is_decimal_arithmetic_operator(tokens, index: int) -> bool:
+    if index < 0 or index >= len(tokens) or tokens[index].kind != "symbol":
+        return False
+    value = tokens[index].value
+    if value in _DECIMAL_ARITHMETIC_OPERATORS:
+        return True
+    return (value in {"<", ">"}
+            and ((index > 0 and tokens[index - 1].value == value)
+                 or (index + 1 < len(tokens)
+                     and tokens[index + 1].value == value)))
+
+
+def _rewrite_decimal_comparison_literals(statement: str) -> str:
+    tokens = _tokens(statement)
+    replacements: list[tuple[int, int, str]] = []
+    scan_work = 0
+    depth = 0
+    top_level_commas = set()
+    for index, token in enumerate(tokens):
+        if token.kind != "symbol":
+            continue
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+        elif token.value == "," and depth == 0:
+            top_level_commas.add(index)
+
+    non_function_words = {
+        "SELECT", "DISTINCT", "WHERE", "HAVING", "AND", "OR", "ON",
+        "WHEN", "THEN", "ELSE", "NOT", "AS", "FROM", "JOIN"}
+    for index, token in enumerate(tokens):
+        if (token.kind != "word"
+                or token.value.upper() not in {"DORIS_DECIMAL_SUM", "DORIS_DECIMAL_AVG"}
+                or index + 1 >= len(tokens) or tokens[index + 1].value != "("):
+            continue
+        depth = 0
+        closing = None
+        for candidate in range(index + 1, len(tokens)):
+            if tokens[candidate].value == "(":
+                depth += 1
+            elif tokens[candidate].value == ")":
+                depth -= 1
+                if depth == 0:
+                    closing = candidate
+                    break
+        if closing is None:
+            continue
+        next_index = closing + 1
+        if (next_index + 1 < len(tokens)
+                and tokens[next_index].kind == "word"
+                and tokens[next_index].value.upper() == "COLLATE"):
+            next_index += 2
+        group_openings = 0
+        left_operator = index - 1
+        while (left_operator >= 0 and tokens[left_operator].kind == "symbol"
+               and tokens[left_operator].value == "("):
+            group_openings += 1
+            left_operator -= 1
+        if (left_operator >= 0
+                and tokens[left_operator].kind in {"word", "identifier"}
+                and left_operator + 1 < index
+                and tokens[left_operator + 1].value == "("
+                and tokens[left_operator].value.upper() not in non_function_words):
+            raise DorisError(
+                "DorisCompat v1 暂不支持 DECIMAL 聚合被函数包裹",
+                code=1235, sqlstate="42000")
+        closing_parentheses = 0
+        while next_index < len(tokens) and tokens[next_index].value == ")":
+            closing_parentheses += 1
+            next_index += 1
+        if closing_parentheses != group_openings:
+            raise DorisError(
+                "DorisCompat v1 暂不支持 DECIMAL 聚合被函数包裹",
+                code=1235, sqlstate="42000")
+        if (_is_decimal_arithmetic_operator(tokens, left_operator)
+                or _is_decimal_arithmetic_operator(tokens, next_index)):
+            raise DorisError(
+                "DorisCompat v1 暂不支持 DECIMAL 聚合参与算术表达式",
+                code=1235, sqlstate="42000")
+        if (next_index < len(tokens) and tokens[next_index].kind == "word"
+                and tokens[next_index].value.upper() in {"BETWEEN", "IN"}):
+            raise DorisError("DECIMAL 聚合只支持与数字或字符串字面量比较",
+                             code=1235, sqlstate="42000")
+        if (next_index >= len(tokens)
+                or tokens[next_index].value not in {"=", ">", "<", "!"}):
+            literal = _left_numeric_literal(
+                statement, tokens, index, top_level_commas)
+            if literal is not None:
+                start, end, value = literal
+                replacements.append((start, end, "'" + value + "'"))
+            elif _left_numeric_string_literal(tokens, index, top_level_commas):
+                pass
+            elif _has_left_comparison_operator(tokens, index):
+                raise DorisError(
+                    "DECIMAL 聚合只支持与数字或字符串字面量比较",
+                    code=1235, sqlstate="42000")
+            continue
+        operator_end = next_index + 1
+        if (operator_end < len(tokens)
+                and (tokens[next_index].value, tokens[operator_end].value) in {
+                    ("<", "="), (">", "="), ("<", ">"), ("!", "=")}):
+            operator_end += 1
+        elif tokens[next_index].value == "!":
+            continue
+        if operator_end >= len(tokens):
+            raise DorisError(
+                "DECIMAL 聚合只支持与数字或字符串字面量比较",
+                code=1235, sqlstate="42000")
+        start = tokens[operator_end].start
+        scan_work += len(statement) - start
+        if scan_work > MAX_DECIMAL_REWRITE_WORK_CHARS:
+            raise DorisError(
+                "DECIMAL 聚合比较重写超过 DorisCompat v1 的扫描上限",
+                code=1235, sqlstate="42000")
+        literal = _right_numeric_literal(statement, start)
+        if literal is None:
+            if _right_numeric_string_literal(tokens, operator_end):
+                continue
+            raise DorisError(
+                "DECIMAL 聚合只支持与数字或字符串字面量比较",
+                code=1235, sqlstate="42000")
+        left, right, value = literal
+        replacements.append((left, right, "'" + value + "'"))
+    return _apply_replacements(statement, replacements)
+
+def _expression_column_type(tokens, tables, aliases) -> str | None:
+    if len(tokens) == 1 and tokens[0].kind in {"word", "identifier"}:
+        return _column_type_unqualified(tables, tokens[0].value)
+    if (len(tokens) == 3 and tokens[0].kind in {"word", "identifier"}
+            and tokens[1].value == "."
+            and tokens[2].kind in {"word", "identifier"}):
+        record = aliases.get(tokens[0].value.casefold())
+        if record:
+            return _column_type(record, tokens[2].value)
+    return None
+
+
+def _infer_projection_types(session: DorisSession, statement: str,
+                            column_names: list[str]) -> list[str | None]:
+    tokens = _tokens(statement)
+    if not tokens or tokens[0].value.upper() != "SELECT":
+        return [None] * len(column_names)
+    depth = 0
+    from_token = None
+    for token in tokens[1:]:
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth -= 1
+        elif depth == 0 and token.kind == "word" and token.value.upper() == "FROM":
+            from_token = token
+            break
+    projection_end = from_token.start if from_token else len(statement)
+    projection = statement[tokens[0].end:projection_end].strip()
+    projection = re.sub(r"(?is)^DISTINCT\s+", "", projection)
+    expressions = _split_top_level(projection)
+    tables, aliases = _referenced_tables(session, statement)
+    inferred = []
+    for expression in expressions:
+        wildcard_types = _wildcard_types(expression.strip(), tables, aliases)
+        if wildcard_types is not None:
+            inferred.extend(wildcard_types)
+        else:
+            inferred.append(_infer_expression_type(expression.strip(), tables, aliases))
+    return (inferred + [None] * len(column_names))[:len(column_names)]
+
+
+def _wildcard_types(expression: str, tables, aliases) -> list[str | None] | None:
+    tokens = _tokens(expression)
+    if len(tokens) == 1 and tokens[0].value == "*":
+        return [column["type"] for table in tables for column in table["columns"]]
+    if (len(tokens) == 3 and tokens[0].kind in {"word", "identifier"}
+            and tokens[1].value == "." and tokens[2].value == "*"):
+        table = aliases.get(tokens[0].value.casefold())
+        if table:
+            return [column["type"] for column in table["columns"]]
+    return None
+
+
+def _infer_expression_type(expression: str, tables, aliases) -> str | None:
+    tokens = _tokens(expression)
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth -= 1
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "AS" and index > 0):
+            expression = expression[:token.start].strip()
+            tokens = _tokens(expression)
+            break
+    if not tokens:
+        return None
+    head = tokens[0].value.upper() if tokens[0].kind == "word" else ""
+    if head == "CAST":
+        depth = 0
+        for index, token in enumerate(tokens):
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth -= 1
+            elif (depth == 1 and token.kind == "word"
+                  and token.value.upper() == "AS" and index + 1 < len(tokens)):
+                type_start = tokens[index + 1].start
+                type_depth = 0
+                for candidate in tokens[index + 2:]:
+                    if candidate.value == "(":
+                        type_depth += 1
+                    elif candidate.value == ")":
+                        if type_depth == 0:
+                            return expression[type_start:candidate.start].strip()
+                        type_depth -= 1
+                return None
+    if head in {"ZEROBLOB", "RANDOMBLOB"}:
+        return "BLOB"
+    if head == "X" and len(tokens) == 2 and tokens[1].kind == "string":
+        return "BLOB"
+    if head == "COUNT":
+        return "BIGINT"
+    if head in {"SUM", "MIN", "MAX", "AVG"} and len(tokens) > 2:
+        opening = next((index for index, token in enumerate(tokens) if token.value == "("), None)
+        if opening is not None:
+            inner = expression[tokens[opening].end:tokens[-1].start]
+            source_type = _expression_column_type(_tokens(inner), tables, aliases)
+            if head == "AVG" and source_type and _type_root(source_type) in _DECIMAL_TYPES:
+                return source_type
+            return "DOUBLE" if head == "AVG" else source_type
+    source_type = _expression_column_type(tokens, tables, aliases)
+    if source_type:
+        return source_type
+    if len(tokens) == 1 and tokens[0].kind == "string":
+        return "VARCHAR"
+    if re.fullmatch(r"[+-]?\d+", expression):
+        return "INT"
+    if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", expression):
+        return "DOUBLE"
+    if head in {"DATABASE", "VERSION", "JSON_EXTRACT", "GET_JSON_STRING"}:
+        return "VARCHAR"
+    if head == "GET_JSON_INT":
+        return "BIGINT"
+    return None
+
+
+def _rewrite_complex_access(session: DorisSession, statement: str) -> str:
+    tables, aliases = _referenced_tables(session, statement)
+    tokens = _tokens(statement)
+    replacements: list[tuple[int, int, str]] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.kind not in {"word", "identifier"}:
+            index += 1
+            continue
+        reference = _complex_reference(tokens, index, tables, aliases)
+        if reference is None:
+            index += 1
+            continue
+        type_name, end_index, expression, field = reference
+        type_root = _type_root(type_name)
+        if field is not None:
+            path = _json_key_path(field)
+            replacements.append((token.start, tokens[end_index].end,
+                                 f"json_extract({expression}, {_sql_string(path)})"))
+            index = end_index + 1
+            continue
+        bracket = end_index + 1
+        if bracket >= len(tokens) or tokens[bracket].value != "[":
+            index = end_index + 1
+            continue
+        if bracket + 2 >= len(tokens) or tokens[bracket + 2].value != "]":
+            raise DorisError("复杂类型下标语法错误", code=1064, sqlstate="42000")
+        subscript = tokens[bracket + 1]
+        if (type_root in {"ARRAY", "JSON"} and subscript.kind == "word"
+                and subscript.value.isdigit()):
+            if not re.fullmatch(r"[0-9]{1,9}", subscript.value):
+                raise DorisError("复杂类型下标必须是 1 到 9 位 ASCII 数字",
+                                 code=1235, sqlstate="42000")
+            if type_root == "ARRAY":
+                position = int(subscript.value)
+                path = f"$[{position - 1}]" if position > 0 else "$[-1]"
+            else:
+                path = f"$[{subscript.value}]"
+        elif type_root in {"MAP", "JSON"} and subscript.kind == "string":
+            path = _json_key_path(subscript.value)
+        elif type_root in {"ARRAY", "JSON"} and subscript.kind == "word":
+            raise DorisError("复杂类型下标必须是数值或字符串映射键",
+                             code=1235, sqlstate="42000")
+        else:
+            index = bracket + 3
+            continue
+        replacements.append((token.start, tokens[bracket + 2].end,
+                             f"json_extract({expression}, {_sql_string(path)})"))
+        index = bracket + 3
+    return _apply_replacements(statement, replacements)
+
+
+def _referenced_tables(session: DorisSession, statement: str):
+    tokens = _tokens(statement)
+    tables = []
+    aliases = {}
+    reserved = {"AS", "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER",
+                "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT", "UNION", "SET",
+                "VALUES", "DUPLICATE", "DISTRIBUTED", "PARTITION", "PROPERTIES"}
+    for index, token in enumerate(tokens):
+        if token.kind != "word" or token.value.upper() not in {"FROM", "JOIN", "INTO"}:
+            continue
+        first_index = index + 1
+        if first_index >= len(tokens) or tokens[first_index].value == "(":
+            continue
+        first = tokens[first_index]
+        if first.kind not in {"word", "identifier"}:
+            continue
+        database = None
+        table_name = first.value
+        end_index = first_index
+        if (first_index + 2 < len(tokens) and tokens[first_index + 1].value == "."
+                and tokens[first_index + 2].kind in {"word", "identifier"}):
+            database = first.value
+            table_name = tokens[first_index + 2].value
+            end_index = first_index + 2
+        database = _selected_database(session, database)
+        record = session.table_record(database, table_name)
+        if record is None:
+            raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                             sqlstate="42S02")
+        tables.append(record)
+        aliases[table_name.casefold()] = record
+        alias_index = end_index + 1
+        if alias_index < len(tokens) and tokens[alias_index].kind == "word":
+            if tokens[alias_index].value.upper() == "AS":
+                alias_index += 1
+            if (alias_index < len(tokens) and tokens[alias_index].kind in {"word", "identifier"}
+                    and tokens[alias_index].value.upper() not in reserved):
+                aliases[tokens[alias_index].value.casefold()] = record
+    return tables, aliases
+
+
+def _complex_reference(tokens, index: int, tables, aliases):
+    token = tokens[index]
+    if (index + 4 < len(tokens) and tokens[index + 1].value == "."
+            and tokens[index + 2].kind in {"word", "identifier"}
+            and tokens[index + 3].value == "."
+            and tokens[index + 4].kind in {"word", "identifier"}):
+        record = aliases.get(token.value.casefold())
+        type_name = _column_type(record, tokens[index + 2].value) if record else None
+        if type_name and _type_root(type_name) == "STRUCT":
+            expression = _quote(tokens[index].value) + "." + _quote(tokens[index + 2].value)
+            return type_name, index + 4, expression, tokens[index + 4].value
+    if (index + 2 < len(tokens) and tokens[index + 1].value == "."
+            and tokens[index + 2].kind in {"word", "identifier"}):
+        if token.value.casefold() in aliases:
+            record = aliases[token.value.casefold()]
+            type_name = _column_type(record, tokens[index + 2].value)
+            if type_name and _type_root(type_name) in {"ARRAY", "MAP", "JSON"}:
+                expression = _quote(token.value) + "." + _quote(tokens[index + 2].value)
+                return type_name, index + 2, expression, None
+        type_name = _column_type_unqualified(tables, token.value)
+        if type_name and _type_root(type_name) == "STRUCT":
+            return type_name, index + 2, _quote(token.value), tokens[index + 2].value
+    type_name = _column_type_unqualified(tables, token.value)
+    if type_name and _type_root(type_name) in {"ARRAY", "MAP", "JSON"}:
+        return type_name, index, _quote(token.value), None
+    return None
+
+
+def _column_type(record, name: str) -> str | None:
+    if record is None:
+        return None
+    column = next((column for column in record["columns"]
+                   if column["name"].casefold() == name.casefold()), None)
+    return column["type"] if column else None
+
+
+def _column_type_unqualified(tables, name: str) -> str | None:
+    types = {_column_type(record, name) for record in tables}
+    types.discard(None)
+    return next(iter(types)) if len(types) == 1 else None
+
+
+def _type_root(type_name: str) -> str:
+    match = re.match(r"[A-Za-z_][A-Za-z0-9_]*", type_name)
+    return match.group(0).upper() if match else ""
+
+
+def _sql_string(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _json_key_path(key: str) -> str:
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        return f"$.{key}"
+    if "'" in key or "\\" in key:
+        raise DorisError("Map/Struct 字段名暂不支持引号和反斜杠", code=1235,
+                         sqlstate="42000")
+    return f"$['{key}']"
+
+
+def _rewrite_table_references(session: DorisSession, statement: str,
+                              keywords: set[str]) -> str:
+    tokens = _tokens(statement)
+    replacements: list[tuple[int, int, str]] = []
+    for index, token in enumerate(tokens):
+        if token.kind != "word" or token.value.upper() not in keywords:
+            continue
+        first_index = index + 1
+        if first_index >= len(tokens) or tokens[first_index].value == "(":
+            continue
+        first = tokens[first_index]
+        if first.kind not in {"word", "identifier"}:
+            continue
+        database = None
+        table_name = first.value
+        table_index = first_index
+        end = first.end
+        if (first_index + 2 < len(tokens) and tokens[first_index + 1].value == "."
+                and tokens[first_index + 2].kind in {"word", "identifier"}):
+            database = first.value
+            table_name = tokens[first_index + 2].value
+            table_index = first_index + 2
+            end = tokens[table_index].end
+        database = _selected_database(session, database)
+        if database.casefold() == INFORMATION_SCHEMA and token.value.upper() == "INTO":
+            raise DorisError("information_schema 是只读系统数据库", code=1044,
+                             sqlstate="42000")
+        record = session.table_record(database, table_name)
+        if record is None:
+            raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                             sqlstate="42S02")
+        physical = _quote(record["physical"])
+        if token.value.upper() in {"FROM", "JOIN"}:
+            alias_index = table_index + 1
+            alias_present = False
+            if alias_index < len(tokens):
+                alias = tokens[alias_index]
+                alias_present = (
+                    alias.kind == "word" and alias.value.upper() == "AS"
+                    or alias.kind in {"word", "identifier"}
+                    and alias.value.upper() not in {
+                        "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL",
+                        "INNER", "CROSS", "GROUP", "ORDER", "HAVING",
+                        "LIMIT", "UNION", "INTERSECT", "EXCEPT", "USING"})
+            if not alias_present:
+                physical += " AS " + _quote(table_name)
+        replacements.append((first.start, end, physical))
+    return _apply_replacements(statement, replacements)
+
+
+def _rewrite_database_qualified_columns(session: DorisSession,
+                                        statement: str) -> str:
+    tokens = _tokens(statement)
+    qualified = [index for index, token in enumerate(tokens)
+                 if token.kind in {"word", "identifier"}
+                 and index + 4 < len(tokens)
+                 and tokens[index + 1].value == "."
+                 and tokens[index + 2].kind in {"word", "identifier"}
+                 and tokens[index + 3].value == "."
+                 and tokens[index + 4].kind in {"word", "identifier"}]
+    if not qualified:
+        return statement
+    tables, aliases = _referenced_tables(session, statement)
+    reserved = {"AS", "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL",
+                "INNER", "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT",
+                "UNION", "INTERSECT", "EXCEPT", "SET", "VALUES", "DUPLICATE",
+                "DISTRIBUTED", "PARTITION", "PROPERTIES", "USING"}
+    relations: dict[tuple[str, str], str | None] = {}
+    for index, token in enumerate(tokens):
+        if token.kind != "word" or token.value.upper() not in {"FROM", "JOIN"}:
+            continue
+        first_index = index + 1
+        if first_index >= len(tokens) or tokens[first_index].value == "(":
+            continue
+        first = tokens[first_index]
+        if first.kind not in {"word", "identifier"}:
+            continue
+        database = session.database
+        table_name = first.value
+        table_index = first_index
+        if (first_index + 2 < len(tokens) and tokens[first_index + 1].value == "."
+                and tokens[first_index + 2].kind in {"word", "identifier"}):
+            database = first.value
+            table_name = tokens[first_index + 2].value
+            table_index = first_index + 2
+        if not database:
+            raise DorisError("未选择数据库", code=1046, sqlstate="3D000")
+        alias_index = table_index + 1
+        if (alias_index < len(tokens) and tokens[alias_index].kind == "word"
+                and tokens[alias_index].value.upper() == "AS"):
+            alias_index += 1
+        alias = table_name
+        if (alias_index < len(tokens)
+                and tokens[alias_index].kind in {"word", "identifier"}
+                and tokens[alias_index].value.upper() not in reserved):
+            alias = tokens[alias_index].value
+        key = (database.casefold(), table_name.casefold())
+        if key in relations and relations[key] != alias:
+            relations[key] = None
+        else:
+            relations[key] = alias
+
+    replacements: list[tuple[int, int, str]] = []
+    for index in qualified:
+        complex_ref = _complex_reference(tokens, index, tables, aliases)
+        if (complex_ref and _type_root(complex_ref[0]) == "STRUCT"
+                and complex_ref[1] == index + 4):
+            continue
+        key = (tokens[index].value.casefold(), tokens[index + 2].value.casefold())
+        if key not in relations:
+            raise DorisError("仅支持 FROM 数据库表的三段列限定名",
+                             code=1235, sqlstate="42000")
+        alias = relations[key]
+        if alias is None:
+            raise DorisError("database.table 列限定名存在歧义", code=1052,
+                             sqlstate="23000")
+        replacements.append((tokens[index].start, tokens[index + 2].end,
+                             _quote(alias)))
+    return _apply_replacements(statement, replacements)
+
+
+def _selected_database(session: DorisSession, database: str | None) -> str:
+    selected = database or session.database
+    if not selected:
+        raise DorisError("未选择数据库", code=1046, sqlstate="3D000")
+    return selected
+
+
+def _read_qualified_identifier(text: str, position: int) -> tuple[str | None, str, int]:
+    first, position = _read_identifier(text, position)
+    position = _skip_space(text, position)
+    if position < len(text) and text[position] == ".":
+        second, position = _read_identifier(text, position + 1)
+        position = _skip_space(text, position)
+        if position < len(text) and text[position] == ".":
+            raise DorisError("仅支持 database.table 限定名", code=1235,
+                             sqlstate="42000")
+        return first, second, position
+    return None, first, position
+
+
+def _read_identifier(text: str, position: int) -> tuple[str, int]:
+    position = _skip_space(text, position)
+    if position >= len(text):
+        raise DorisError("缺少标识符", code=1064, sqlstate="42000")
+    quote = text[position]
+    if quote in "`\"":
+        value, end = _quoted(text, position, string_literal=False)
+    else:
+        match = re.match(r"[\w$]+", text[position:], re.UNICODE)
+        if not match:
+            raise DorisError("标识符语法错误", code=1064, sqlstate="42000")
+        value, end = match.group(0), position + match.end()
+    if len(value.encode("utf-8")) > MAX_IDENTIFIER_BYTES:
+        raise DorisError("标识符超过 DorisCompat v1 的 256 字节限制",
+                         code=1059, sqlstate="42000")
+    return value, end
+
+
+def _parenthesized(text: str, opening: int) -> tuple[str, int]:
+    if opening >= len(text) or text[opening] != "(":
+        raise DorisError("缺少左括号", code=1064, sqlstate="42000")
+    depth = 0
+    quote = ""
+    index = opening
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if quote == "'" and char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = ""
+        elif char in "'\"`":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return text[opening + 1:index], index + 1
+        index += 1
+    raise DorisError("括号不匹配", code=1064, sqlstate="42000")
+
+
+def _sqlite_string_literal(value: str) -> str:
+    if "\x00" in value or "\\" in value:
+        return f"(CAST(X'{value.encode('utf-8').hex()}' AS TEXT))"
+    return "'" + value.replace("'", "''") + "'"
+
+
+_MYSQL_STRING_ESCAPES = {
+    "0": "\0",
+    "b": "\b",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "Z": "\x1a",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "%": "%",
+    "_": "_",
+}
+
+
+def _quoted(text: str, opening: int, *, string_literal: bool) -> tuple[str, int]:
+    quote = text[opening]
+    start = index = opening + 1
+    decoded = None
+    while index < len(text):
+        char = text[index]
+        if char == quote:
+            if index + 1 < len(text) and text[index + 1] == quote:
+                if decoded is None:
+                    decoded = io.StringIO()
+                decoded.write(text[start:index])
+                decoded.write(quote)
+                index += 2
+                start = index
+                continue
+            if decoded is None:
+                return text[start:index], index + 1
+            decoded.write(text[start:index])
+            return decoded.getvalue(), index + 1
+        if string_literal and char == "\\" and index + 1 < len(text):
+            if decoded is None:
+                decoded = io.StringIO()
+            decoded.write(text[start:index])
+            escaped = text[index + 1]
+            decoded.write(_MYSQL_STRING_ESCAPES.get(escaped, escaped))
+            index += 2
+            start = index
+            continue
+        index += 1
+    raise DorisError("引号不匹配", code=1064, sqlstate="42000")
+
+def _split_top_level_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    start = 0
+    parens = 0
+    angles = 0
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if quote == "'" and char == chr(92):
+                index += 2
+                continue
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = ""
+        elif char in "'\"`":
+            quote = char
+        elif char == "(":
+            parens += 1
+        elif char == ")":
+            parens -= 1
+        elif char == "<":
+            angles += 1
+        elif char == ">" and angles:
+            angles -= 1
+        elif char == "," and parens == 0 and angles == 0:
+            spans.append((start, index))
+            start = index + 1
+        index += 1
+    spans.append((start, len(text)))
+    return spans
+
+
+def _split_top_level(text: str) -> list[str]:
+    pieces: list[str] = []
+    start = 0
+    parens = 0
+    angles = 0
+    quote = ""
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if quote == "'" and char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                if index + 1 < len(text) and text[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = ""
+        elif char in "'\"`":
+            quote = char
+        elif char == "(":
+            parens += 1
+        elif char == ")":
+            parens -= 1
+        elif char == "<":
+            angles += 1
+        elif char == ">" and angles:
+            angles -= 1
+        elif char == "," and parens == 0 and angles == 0:
+            pieces.append(text[start:index])
+            start = index + 1
+        index += 1
+    pieces.append(text[start:])
+    return pieces
+
+
+def _skip_space(text: str, position: int) -> int:
+    while position < len(text) and text[position].isspace():
+        position += 1
+    return position
+
+
+def _quote(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _tokens(text: str) -> list[_Token]:
+    tokens: list[_Token] = []
+    index = 0
+    depth = 0
+    while index < len(text):
+        char = text[index]
+        if char.isspace():
+            index += 1
+            continue
+        if text.startswith("--", index) or char == "#":
+            end = text.find("\n", index)
+            index = len(text) if end < 0 else end + 1
+            continue
+        if text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            if end < 0:
+                raise DorisError("块注释未闭合", code=1064, sqlstate="42000")
+            index = end + 2
+            continue
+        if len(tokens) >= MAX_SQL_TOKENS:
+            raise DorisError(
+                f"SQL 词法单元数不能超过 {MAX_SQL_TOKENS}",
+                code=1235, sqlstate="42000")
+        if char in "'\"`":
+            start = index
+            value, index = _quoted(text, index, string_literal=char == "'")
+            kind = "string" if char == "'" else "identifier"
+            tokens.append(_Token(kind, value, start, index))
+            continue
+        if char.isalnum() or char in "_$":
+            start = index
+            index += 1
+            while index < len(text) and (text[index].isalnum() or text[index] in "_$"):
+                index += 1
+            tokens.append(_Token("word", text[start:index], start, index))
+            continue
+        if char == "(":
+            depth += 1
+            if depth > MAX_SQL_NESTING:
+                raise DorisError(
+                    f"SQL 嵌套层数不能超过 {MAX_SQL_NESTING}",
+                    code=1235, sqlstate="42000")
+        elif char == ")":
+            depth = max(0, depth - 1)
+        tokens.append(_Token("symbol", char, index, index + 1))
+        index += 1
+    return tokens

@@ -1,0 +1,405 @@
+"""MySQL-protocol listener and Doris session management."""
+from __future__ import annotations
+
+import ipaddress
+import itertools
+import os
+import re
+import sqlite3
+import threading
+import time
+
+from ..daemon import Handler, Middleware
+from ..log import log
+from ..mysql import auth, wire
+from ..version import __version__
+from .catalog import Catalog
+from .session import DorisError, DorisSession, Result
+
+SERVER_VERSION = f"5.7.99-DorisCompat-v1-SQLiteAnything-{__version__}"
+AUTH_PLUGIN = auth.MYSQL_NATIVE_PASSWORD
+SERVER_CAPABILITIES = wire.SERVER_CAPABILITIES & ~(
+    wire.CLIENT_TRANSACTIONS
+    | wire.CLIENT_PS_MULTI_RESULTS
+    | wire.CLIENT_MULTI_STATEMENTS
+)
+MAX_PROTOCOL_ROWS = 100_000
+MAX_PROTOCOL_QUERY_BYTES = 1024 * 1024
+MAX_HANDSHAKE_PACKET_BYTES = 64 * 1024
+HANDSHAKE_TIMEOUT_SECONDS = 5.0
+COMMAND_PACKET_TIMEOUT_SECONDS = 10.0
+IDLE_COMMAND_TIMEOUT_SECONDS = 8 * 60 * 60
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024 - 1024
+PROTOCOL_QUERY_TIMEOUT = 30.0
+
+
+class DorisMiddleware(Middleware):
+    """A Doris-compatible endpoint backed by one project SQLite database."""
+
+    name = "doris"
+    default_port = 9030
+    data_file = "doris.db"
+
+    def __init__(self, config: dict) -> None:
+        super().__init__(config)
+        if not hasattr(sqlite3.Connection, "setlimit"):
+            raise ValueError("DorisCompat v1 requires Python 3.11+ for SQLite value limits")
+        self.data_dir = os.path.abspath(config.get("data_dir") or "data")
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.path = os.path.join(self.data_dir, self.data_file)
+        self.port = int(config.get("port", self.default_port))
+        self.bind = str(config.get("bind") or "127.0.0.1")
+        self.auth = _parse_auth(config.get("auth"))
+        if ((self.auth is None or not self.auth[1])
+                and not _is_loopback_bind(self.bind)):
+            raise ValueError("doris 非本机监听时必须配置非空密码 auth")
+        self.server_version = SERVER_VERSION
+        self.started = time.time()
+        self.accepted = 0
+        self.connections = 0
+        self._ids = itertools.count(1)
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _init_db(self) -> None:
+        conn = sqlite3.connect(self.path, isolation_level=None, timeout=30.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            Catalog(conn)
+        finally:
+            conn.close()
+
+    def create_handler(self, sock, addr) -> DorisHandler:
+        with self._lock:
+            connection_id = next(self._ids)
+            self.accepted += 1
+            self.connections += 1
+        return DorisHandler(self, sock, addr, connection_id)
+
+    def _client_closed(self) -> None:
+        with self._lock:
+            self.connections = max(0, self.connections - 1)
+
+
+def _is_loopback_bind(bind: str) -> bool:
+    text = bind.strip()
+    if text.casefold() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_auth(raw) -> tuple[str, str] | None:
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        user = str(raw.get("user") or "")
+        password = str(raw.get("password") or "")
+    else:
+        text = str(raw)
+        if ":" not in text:
+            raise ValueError("doris 的 auth 需要 user:pass 形式")
+        user, password = text.split(":", 1)
+    if not user:
+        raise ValueError("doris 的 auth 用户名不能为空")
+    return user, password
+
+
+class DorisHandler(Handler):
+    """A MySQL-protocol connection running an independent Doris session."""
+
+    def __init__(self, middleware: DorisMiddleware, sock, addr,
+                 connection_id: int) -> None:
+        super().__init__(sock, addr)
+        self.mw = middleware
+        self.io = wire.PacketIO(sock)
+        self.connection_id = connection_id
+        self.capabilities = 0
+        self.scramble = auth.generate_scramble()
+        self.session: DorisSession | None = None
+
+    def serve_loop(self) -> None:
+        try:
+            if self._handshake():
+                self._command_loop()
+        except (EOFError, OSError):
+            pass
+        finally:
+            self._close_session()
+            self.close()
+            self.mw._client_closed()
+
+    def _handshake(self) -> bool:
+        self.io.reset()
+        self._write(wire.build_handshake(
+            server_version=self.mw.server_version,
+            connection_id=self.connection_id,
+            scramble=self.scramble,
+            auth_plugin=AUTH_PLUGIN,
+            capabilities=SERVER_CAPABILITIES,
+        ))
+        try:
+            response = wire.parse_handshake_response(
+                self.io.read_packet(max_size=MAX_HANDSHAKE_PACKET_BYTES,
+                                    timeout=HANDSHAKE_TIMEOUT_SECONDS))
+        except (EOFError, ValueError) as exc:
+            self._send_error(wire.ER_UNKNOWN_ERROR, f"握手失败：{exc}")
+            return False
+        if not response["capabilities"] & wire.CLIENT_PROTOCOL_41:
+            self._send_error(wire.ER_NOT_SUPPORTED_YET, "只支持 MySQL 4.1+ 协议")
+            return False
+        self.capabilities = response["capabilities"] & SERVER_CAPABILITIES
+        user = str(response["user"] or "")
+        token = response["auth_response"]
+        plugin = response["plugin"] or AUTH_PLUGIN
+        if plugin != AUTH_PLUGIN:
+            self._write(wire.build_auth_switch(AUTH_PLUGIN, self.scramble))
+            try:
+                token = self.io.read_packet(
+                    max_size=MAX_HANDSHAKE_PACKET_BYTES,
+                    timeout=HANDSHAKE_TIMEOUT_SECONDS)
+            except EOFError:
+                return False
+            except wire.PacketTooLarge:
+                self._send_error(wire.ER_DATA_TOO_LONG,
+                                 "认证包超过大小限制", "22001")
+                return False
+        if not self._authenticate(user, token):
+            self._send_error(
+                wire.ER_ACCESS_DENIED_ERROR,
+                f"Access denied for user '{user}'@'localhost'",
+                "28000")
+            return False
+
+        try:
+            self.session = self._open_session()
+            database = response["database"]
+            if database:
+                self.session.use_database(database)
+        except DorisError as exc:
+            self._send_error(exc.code, exc.message, exc.sqlstate)
+            self._close_session()
+            return False
+        self._write(wire.build_ok(
+            status=wire.SERVER_STATUS_AUTOCOMMIT,
+            capabilities=self.capabilities,
+        ))
+        if self.mw.verbose:
+            log("INFO", f"[doris] 客户端已连接 {self.addr} user={user}")
+        return True
+
+    def _open_session(self) -> DorisSession:
+        conn = sqlite3.connect(self.mw.path, isolation_level=None,
+                               timeout=30.0, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout=5000")
+        return DorisSession(conn)
+
+    def _authenticate(self, user: str, token: bytes) -> bool:
+        expected = self.mw.auth
+        if expected is None:
+            return True
+        expected_user, password = expected
+        if user != expected_user:
+            return False
+        if not password:
+            return not token
+        return auth.verify(AUTH_PLUGIN, password, self.scramble, token)
+
+    def _command_loop(self) -> None:
+        while not self.closed:
+            try:
+                payload = self.io.read_packet(
+                    max_size=MAX_PROTOCOL_QUERY_BYTES + 1,
+                    timeout=COMMAND_PACKET_TIMEOUT_SECONDS,
+                    timeout_after_first_byte=True,
+                    idle_timeout=IDLE_COMMAND_TIMEOUT_SECONDS)
+            except wire.PacketTooLarge as exc:
+                self._send_error(wire.ER_DATA_TOO_LONG,
+                                 "SQL 超过 DorisCompat v1 的 1 MiB 限制", "22001")
+                if exc.has_continuation:
+                    return
+                continue
+            if not payload:
+                self._send_error(wire.ER_UNKNOWN_COM_ERROR, "空命令包")
+                continue
+            command, body = payload[0], payload[1:]
+            with self.mw._lock:
+                self.mw.requests += 1
+            if command == wire.COM_QUIT:
+                return
+            if command == wire.COM_PING:
+                self._send_ok()
+                continue
+            if command == wire.COM_INIT_DB:
+                self._init_database(body)
+                continue
+            if command == wire.COM_RESET_CONNECTION:
+                if self.session is not None:
+                    self.session.database = None
+                self._send_ok()
+                continue
+            if command == wire.COM_QUERY:
+                self._query(body)
+                continue
+            if command in (wire.COM_STMT_PREPARE, wire.COM_STMT_EXECUTE,
+                           wire.COM_STMT_SEND_LONG_DATA, wire.COM_STMT_CLOSE,
+                           wire.COM_STMT_RESET):
+                self._send_error(wire.ER_NOT_SUPPORTED_YET,
+                                 "DorisCompat v1 不支持服务端预处理语句",
+                                 "42000")
+                continue
+            self._send_error(wire.ER_UNKNOWN_COM_ERROR,
+                             f"不支持的 MySQL 命令：0x{command:02x}", "08S01")
+
+    def _init_database(self, payload: bytes) -> None:
+        try:
+            if self.session is None:
+                raise DorisError("连接会话未初始化")
+            self.session.use_database(payload.decode("utf-8"))
+            self._send_ok()
+        except (DorisError, UnicodeDecodeError) as exc:
+            self._send_error(
+                exc.code if isinstance(exc, DorisError) else 1049,
+                exc.message if isinstance(exc, DorisError) else "数据库名不是 UTF-8",
+                exc.sqlstate if isinstance(exc, DorisError) else "42000")
+
+    def _query(self, payload: bytes) -> None:
+        if len(payload) > MAX_PROTOCOL_QUERY_BYTES:
+            self._send_error(wire.ER_DATA_TOO_LONG,
+                             "SQL 超过 DorisCompat v1 的 1 MiB 限制", "22001")
+            return
+        try:
+            if self.session is None:
+                raise DorisError("连接会话未初始化")
+            statement = payload.decode("utf-8")
+            result = self.session.execute(
+                statement, max_rows=MAX_PROTOCOL_ROWS,
+                max_bytes=MAX_RESPONSE_BYTES, timeout=PROTOCOL_QUERY_TIMEOUT)
+        except UnicodeDecodeError:
+            self._send_error(wire.ER_PARSE_ERROR, "SQL 不是 UTF-8", "42000")
+            return
+        except DorisError as exc:
+            self._send_error(exc.code, exc.message, exc.sqlstate)
+            return
+        if result.truncated or len(result.rows) > MAX_PROTOCOL_ROWS:
+            self._send_error(wire.ER_DATA_TOO_LONG,
+                             "查询结果超过 DorisCompat v1 的行数或字节上限", "22001")
+            return
+        self._send_result(result)
+
+    def _send_result(self, result: Result) -> None:
+        if not result.columns:
+            self._send_ok(result.affected_rows, result.last_insert_id)
+            return
+        type_codes = [
+            _column_type(result.rows, index,
+                         result.column_types[index]
+                         if index < len(result.column_types) else None)
+            for index in range(len(result.columns))
+        ]
+        column_packets = [
+            wire.build_column(
+                name, type_code,
+                charset=(wire.BINARY_CHARSET
+                         if type_code == wire.MYSQL_TYPE_BLOB
+                         else wire.UTF8MB4_GENERAL_CI),
+                flags=(wire.BINARY_FLAG | wire.BLOB_FLAG
+                       if type_code == wire.MYSQL_TYPE_BLOB else 0),
+                schema=(self.session.database if self.session and self.session.database else ""))
+            for name, type_code in zip(result.columns, type_codes)
+        ]
+        column_count = wire.lenenc_int(len(result.columns))
+        eof_packets = ([] if self.capabilities & wire.CLIENT_DEPRECATE_EOF else
+                       [wire.build_eof(capabilities=self.capabilities)])
+        eof_packets.append(wire.build_eof(capabilities=self.capabilities))
+        response_bytes = len(column_count) + 4
+        response_bytes += sum(len(packet) + 4 for packet in column_packets)
+        response_bytes += sum(len(packet) + 4 for packet in eof_packets)
+        row_packets = []
+        for row in result.rows:
+            packet = wire.build_text_row(row)
+            response_bytes += len(packet) + 4
+            if len(packet) >= 0xFFFFFF or response_bytes > MAX_RESPONSE_BYTES:
+                self._send_error(wire.ER_DATA_TOO_LONG,
+                                 "单次查询响应超过 DorisCompat v1 的字节上限", "22001")
+                return
+            row_packets.append(packet)
+        if response_bytes > MAX_RESPONSE_BYTES:
+            self._send_error(wire.ER_DATA_TOO_LONG,
+                             "单次查询响应超过 DorisCompat v1 的字节上限", "22001")
+            return
+        self._write(column_count)
+        for packet in column_packets:
+            self._write(packet)
+        if eof_packets and not self.capabilities & wire.CLIENT_DEPRECATE_EOF:
+            self._write(eof_packets[0])
+        for packet in row_packets:
+            self._write(packet)
+        self._write(eof_packets[-1])
+
+    def _send_ok(self, affected_rows: int = 0, last_insert_id: int = 0) -> None:
+        self._write(wire.build_ok(
+            affected_rows=affected_rows,
+            last_insert_id=last_insert_id,
+            status=wire.SERVER_STATUS_AUTOCOMMIT,
+            capabilities=self.capabilities,
+        ))
+
+    def _send_error(self, code: int, message: str, sqlstate: str = "HY000") -> None:
+        self._write(wire.build_err(code, message, sqlstate))
+
+    def _write(self, payload: bytes) -> None:
+        self.io.write_packet(payload)
+
+    def _close_session(self) -> None:
+        if self.session is not None:
+            try:
+                self.session.close()
+            except sqlite3.Error:
+                pass
+            self.session = None
+
+
+def _column_type(rows: list[tuple], index: int, declared_type: str | None = None) -> int:
+    values = [row[index] for row in rows if row[index] is not None]
+    if any(isinstance(value, (bytes, bytearray, memoryview)) for value in values):
+        return wire.MYSQL_TYPE_BLOB
+    if declared_type:
+        base = re.split(r"[<(]", declared_type, maxsplit=1)[0].strip().upper()
+        if base in {"TINYINT", "BOOL", "BOOLEAN"}:
+            return wire.MYSQL_TYPE_TINY
+        if base in {"SMALLINT", "INT2"}:
+            return wire.MYSQL_TYPE_SHORT
+        if base in {"INT", "INTEGER", "INT1", "INT4", "YEAR"}:
+            return wire.MYSQL_TYPE_LONG
+        if base in {"BIGINT", "INT8"}:
+            return wire.MYSQL_TYPE_LONGLONG
+        if base in {"FLOAT", "REAL"}:
+            return wire.MYSQL_TYPE_FLOAT
+        if base == "DOUBLE":
+            return wire.MYSQL_TYPE_DOUBLE
+        if base in {"DECIMAL", "DECIMALV2", "DECIMALV3", "NUMERIC"}:
+            return wire.MYSQL_TYPE_NEWDECIMAL
+        if base in {"BINARY", "VARBINARY", "BLOB", "TINYBLOB",
+                    "MEDIUMBLOB", "LONGBLOB"}:
+            return wire.MYSQL_TYPE_BLOB
+        if base in {"DATE", "DATEV2"}:
+            return wire.MYSQL_TYPE_DATE
+        if base in {"DATETIME", "DATETIMEV2"}:
+            return wire.MYSQL_TYPE_DATETIME
+        return wire.MYSQL_TYPE_VAR_STRING
+    values = [row[index] for row in rows if row[index] is not None]
+    if not values:
+        return wire.MYSQL_TYPE_VAR_STRING
+    if all(isinstance(value, int) and not isinstance(value, bool) for value in values):
+        return wire.MYSQL_TYPE_LONGLONG
+    if all(isinstance(value, (int, float)) for value in values):
+        return wire.MYSQL_TYPE_DOUBLE
+    return wire.MYSQL_TYPE_VAR_STRING
+
+
+__all__ = ["DorisHandler", "DorisMiddleware"]

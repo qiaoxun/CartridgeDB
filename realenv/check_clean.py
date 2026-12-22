@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -188,6 +189,27 @@ def check_vector() -> list[str]:
             if _ours(str(item.get("name", "")))]
 
 
+def check_doris() -> list[str]:
+    """Doris 残留：只检查 parity_ 前缀的数据库；未启动的可选容器直接跳过。"""
+    try:
+        with socket.create_connection((endpoints.HOST, endpoints.DORIS_PORT), timeout=0.5):
+            pass
+    except OSError:
+        return []
+    import pymysql
+
+    conn = pymysql.connect(host=endpoints.HOST, port=endpoints.DORIS_PORT,
+                           user="root", password="", autocommit=True,
+                           connect_timeout=8, read_timeout=8)
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SHOW DATABASES")
+            databases = [str(row[0]) for row in cursor.fetchall()]
+        return [f"doris database: {name}" for name in databases if _ours(name)]
+    finally:
+        conn.close()
+
+
 def check_mqtt() -> list[str]:
     """MQTT 3.1.1 没有枚举 retained/会话的协议接口，这里只做占位。
 
@@ -207,6 +229,7 @@ CHECKS = {
     "pgwire": check_pgwire,
     "vector": check_vector,
     "mqtt": check_mqtt,
+    "doris": check_doris,
 }
 
 

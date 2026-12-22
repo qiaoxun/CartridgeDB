@@ -10,7 +10,11 @@ OK/ERR/EOF、文本结果集、COM_STMT 的二进制行。协议版本固定 41�
 """
 from __future__ import annotations
 
+import select
 import struct
+import time
+
+_MAX_PACKET_DISCARD_SECONDS = 5.0
 
 # ---------------------------------------------------------------------------
 # capability flags
@@ -173,6 +177,7 @@ ER_DATA_TOO_LONG = 1406
 # ---------------------------------------------------------------------------
 
 UTF8MB4_GENERAL_CI = 45
+BINARY_CHARSET = 63
 UTF8MB4_0900_AI_CI = 255
 
 #: 握手包里 auth-plugin-data 的长度（8 + 12 + 结尾 0x00 = 21，声明 21）
@@ -223,11 +228,17 @@ def read_lenenc_int(data: bytes, offset: int) -> tuple[int, int]:
         # 0xFB 在结果集里表示 NULL，不是合法整数
         raise ValueError("0xFB 不是 lenenc-int")
     if first == 0xFC:
+        if len(data) - offset < 3:
+            raise ValueError("lenenc-int 越界")
         return struct.unpack_from("<H", data, offset + 1)[0], offset + 3
     if first == 0xFD:
+        if len(data) - offset < 4:
+            raise ValueError("lenenc-int 越界")
         raw = data[offset + 1:offset + 4] + b"\x00"
         return struct.unpack("<I", raw)[0], offset + 4
     if first == 0xFE:
+        if len(data) - offset < 9:
+            raise ValueError("lenenc-int 越界")
         return struct.unpack_from("<Q", data, offset + 1)[0], offset + 9
     raise ValueError(f"非法的 lenenc-int 前缀 0x{first:02x}")
 
@@ -243,6 +254,14 @@ def read_lenenc_str(data: bytes, offset: int) -> tuple[str | None, int]:
     return raw.decode("utf-8", "replace"), offset + length
 
 
+class PacketTooLarge(ValueError):
+    """A MySQL packet exceeded a caller-provided size limit."""
+
+    def __init__(self, message: str, *, has_continuation: bool = False) -> None:
+        super().__init__(message)
+        self.has_continuation = has_continuation
+
+
 class PacketIO:
     """按 4 字节头读写 MySQL 包，并维护自增 sequence id。"""
 
@@ -252,10 +271,18 @@ class PacketIO:
 
     # ------------------------------------------------------------ 底层
 
-    def _recv_exact(self, size: int) -> bytes:
+    def _recv_exact(self, size: int, deadline: float | None = None) -> bytes:
         chunks = []
         remaining = size
         while remaining > 0:
+            if deadline is not None:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    raise TimeoutError("MySQL 包接收超时")
+                if callable(getattr(self.sock, "fileno", None)):
+                    readable, _, _ = select.select([self.sock], [], [], timeout)
+                    if not readable:
+                        raise TimeoutError("MySQL 包接收超时")
             chunk = self.sock.recv(remaining)
             if not chunk:
                 raise EOFError("客户端关闭连接")
@@ -263,11 +290,46 @@ class PacketIO:
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    def read_packet(self) -> bytes:
-        header = self._recv_exact(4)
+    def read_packet(self, max_size: int | None = None,
+                    timeout: float | None = None,
+                    timeout_after_first_byte: bool = False,
+                    idle_timeout: float | None = None) -> bytes:
+        if timeout_after_first_byte:
+            if timeout is None:
+                raise ValueError("timeout is required after the first packet byte")
+            idle_deadline = (time.monotonic() + idle_timeout
+                             if idle_timeout is not None else None)
+            first = self._recv_exact(1, idle_deadline)
+            deadline = time.monotonic() + timeout
+            header = first + self._recv_exact(3, deadline)
+        else:
+            deadline = time.monotonic() + timeout if timeout is not None else None
+            header = self._recv_exact(4, deadline)
         length = header[0] | (header[1] << 8) | (header[2] << 16)
         self.seq = (header[3] + 1) & 0xFF
-        return self._recv_exact(length)
+        if max_size is not None and length > max_size:
+            self._discard_exact(length, deadline)
+            raise PacketTooLarge(
+                f"MySQL packet exceeds {max_size} bytes",
+                has_continuation=length == 0xFFFFFF)
+        return self._recv_exact(length, deadline)
+
+    def _discard_exact(self, size: int, deadline: float | None = None) -> None:
+        discard_deadline = time.monotonic() + _MAX_PACKET_DISCARD_SECONDS
+        deadline = discard_deadline if deadline is None else min(deadline, discard_deadline)
+        remaining = size
+        while remaining > 0:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                raise TimeoutError("超大 MySQL 包接收超时")
+            if callable(getattr(self.sock, "fileno", None)):
+                readable, _, _ = select.select([self.sock], [], [], timeout)
+                if not readable:
+                    raise TimeoutError("超大 MySQL 包接收超时")
+            chunk = self.sock.recv(min(remaining, 64 * 1024))
+            if not chunk:
+                raise EOFError("客户端关闭连接")
+            remaining -= len(chunk)
 
     def write_packet(self, payload: bytes) -> None:
         # 单包上限 16MB；本项目不做超大包拆分，超了直接报错让客户端换语句。
@@ -333,21 +395,49 @@ def parse_handshake_response(payload: bytes) -> dict:
     auth_response = b""
     if capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA:
         length, offset = read_lenenc_int(payload, offset)
+        if length > len(payload) - offset:
+            raise ValueError("认证响应长度越界")
         auth_response = payload[offset:offset + length]
         offset += length
     elif capabilities & CLIENT_SECURE_CONNECTION:
+        if offset >= len(payload):
+            raise ValueError("缺少认证响应长度")
         length = payload[offset]
         offset += 1
+        if length > len(payload) - offset:
+            raise ValueError("认证响应长度越界")
         auth_response = payload[offset:offset + length]
         offset += length
     else:
         auth_response, offset = read_cstr(payload, offset)
     database = None
-    if capabilities & CLIENT_CONNECT_WITH_DB and offset < len(payload):
+    if capabilities & CLIENT_CONNECT_WITH_DB:
+        if offset >= len(payload):
+            raise ValueError("连接响应缺少数据库名")
         database, offset = read_cstr(payload, offset)
     plugin = None
-    if capabilities & CLIENT_PLUGIN_AUTH and offset < len(payload):
+    if capabilities & CLIENT_PLUGIN_AUTH:
+        if offset >= len(payload):
+            raise ValueError("握手响应缺少认证插件名")
         plugin, offset = read_cstr(payload, offset)
+    if capabilities & CLIENT_CONNECT_ATTRS:
+        if offset >= len(payload):
+            raise ValueError("握手响应缺少连接属性长度")
+        attrs_length, offset = read_lenenc_int(payload, offset)
+        attrs_end = offset + attrs_length
+        if attrs_end > len(payload):
+            raise ValueError("连接属性长度越界")
+        while offset < attrs_end:
+            key, offset = read_lenenc_str(payload, offset)
+            if key is None or offset > attrs_end:
+                raise ValueError("连接属性键越界")
+            value, offset = read_lenenc_str(payload, offset)
+            if value is None or offset > attrs_end:
+                raise ValueError("连接属性值越界")
+        if offset != attrs_end:
+            raise ValueError("连接属性长度不匹配")
+    if offset != len(payload):
+        raise ValueError("握手响应存在多余数据")
     return {
         "capabilities": capabilities,
         "max_packet": max_packet,
@@ -456,7 +546,9 @@ def build_text_row(values) -> bytes:
         if value is None:
             payload.append(0xFB)
         else:
-            payload += lenenc_str(str(value))
+            raw = (bytes(value) if isinstance(value, (bytes, bytearray, memoryview))
+                   else str(value).encode("utf-8"))
+            payload += lenenc_str(raw)
     return bytes(payload)
 
 

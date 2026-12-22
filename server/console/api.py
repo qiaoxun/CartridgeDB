@@ -28,6 +28,7 @@ from . import kafka as kafka_api
 from . import mongo as mongo_api
 from . import mqtt as mqtt_api
 from . import mysql as mysql_api
+from . import doris as doris_api
 from . import metrics as metrics_api
 from . import nacos as nacos_api
 from . import neo4j as neo4j_api
@@ -58,6 +59,7 @@ _SERVICE_ROUTES: tuple[tuple[str, str], ...] = (
     ("/api/pgwire", "pgwire"),
     ("/api/mysql57", "mysql57"),
     ("/api/mysql80", "mysql80"),
+    ("/api/doris", "doris"),
     ("/api/vector", "vector"),
 )
 
@@ -148,6 +150,8 @@ def dispatch(middleware, request: Request) -> HttpResponse:
             return pgwire_api.handle(middleware, request)
         if path.startswith(("/api/mysql57", "/api/mysql80")):
             return mysql_api.handle(middleware, request)
+        if path.startswith("/api/doris"):
+            return doris_api.handle(middleware, request)
         if path.startswith("/api/vector"):
             return vector_api.handle(middleware, request)
         raise ApiError(f"未知接口：{request.method} {path}", status=404,

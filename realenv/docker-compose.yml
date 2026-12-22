@@ -13,6 +13,9 @@
 #   mqtt       11883 -> 1883
 #   mysql57    13306 -> 3306
 #   mysql80    13307 -> 3306
+#   doris      19030 -> 9030 (opt-in FE + BE, memory intensive)
+#
+# Doris is opt-in: docker compose --profile doris up -d doris-fe doris-be
 #
 # 用法：
 #   docker compose -f realenv/docker-compose.yml up -d
@@ -217,3 +220,50 @@ services:
       timeout: 5s
       retries: 30
       start_period: 30s
+
+  doris-fe:
+    image: apache/doris:fe-3.0.8
+    container_name: sqliteany-real-doris-fe
+    profiles: ["doris"]
+    hostname: fe
+    environment:
+      - FE_SERVERS=fe1:172.30.91.2:9010
+      - FE_ID=1
+    ports:
+      - "19030:9030"
+      - "18030:8030"
+      - "19010:9010"
+    networks:
+      doris-net:
+        ipv4_address: 172.30.91.2
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9030'"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 90s
+
+  doris-be:
+    image: apache/doris:be-3.0.8
+    container_name: sqliteany-real-doris-be
+    profiles: ["doris"]
+    hostname: be
+    environment:
+      - FE_SERVERS=fe1:172.30.91.2:9010
+      - BE_ADDR=172.30.91.3:9050
+    ports:
+      - "18040:8040"
+      - "19050:9050"
+    networks:
+      doris-net:
+        ipv4_address: 172.30.91.3
+    depends_on:
+      doris-fe:
+        condition: service_healthy
+
+networks:
+  doris-net:
+    name: sqliteany-real-doris
+    ipam:
+      config:
+        - subnet: 172.30.91.0/24

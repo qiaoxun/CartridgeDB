@@ -14,6 +14,7 @@
 ``SA_MONGO_AUTH``           Mongo ``user:pass``
 ``SA_NEO4J_AUTH``           Neo4j ``user:pass``
 ``SA_PGWIRE_AUTH``          pgwire ``user:pass``
+``SA_DORIS_AUTH``           Doris ``user:pass``
 ``SA_MQTT_AUTH``            MQTT ``user:pass``
 ``SA_S3_ACCESS_KEY``        S3 Access Key
 ``SA_S3_SECRET_KEY``        S3 Secret Key
@@ -41,7 +42,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from server.config import load as load_config  # noqa: E402
+from server.config import load as load_config
 
 _CFG = load_config()
 _PROJECT = _CFG.project()
@@ -53,7 +54,7 @@ def _service(name: str):
 
 #: 可启动的中间件
 MIDDLEWARES = ("redis", "mongo", "es", "neo4j", "pgwire", "mysql57",
-               "mysql80", "vector", "s3", "kafka", "mqtt", "nacos")
+               "mysql80", "doris", "vector", "s3", "kafka", "mqtt", "nacos")
 
 #: 与 ``config.jsonc`` / ``server.config.DEFAULT_PORTS`` 对齐的默认端口
 DEFAULT_PORTS = {
@@ -64,6 +65,7 @@ DEFAULT_PORTS = {
     "pgwire": 5432,
     "mysql57": 3307,
     "mysql80": 3306,
+    "doris": 9030,
     "vector": 6333,
     "s3": 9000,
     "kafka": 9092,
@@ -91,6 +93,7 @@ _CLIENT_NAMES = {
     "pgwire": "psycopg",
     "mysql57": "pymysql",
     "mysql80": "pymysql",
+    "doris": "pymysql (DorisCompat)",
     "vector": "qdrant-client",
     "s3": "boto3",
     "kafka": "kafka-python",
@@ -146,6 +149,7 @@ AUTH: dict[str, str | None] = {
     "pgwire": _env("SA_PGWIRE_AUTH") or _option("pgwire", "auth") or None,
     "mysql57": _env("SA_MYSQL57_AUTH") or _option("mysql57", "auth") or None,
     "mysql80": _env("SA_MYSQL80_AUTH") or _option("mysql80", "auth") or None,
+    "doris": _env("SA_DORIS_AUTH") or _option("doris", "auth") or None,
     "mqtt": _env("SA_MQTT_AUTH") or _option("mqtt", "auth") or None,
 }
 
@@ -280,6 +284,8 @@ def _command(names) -> list[str]:
                 options["auth"] = AUTH[name]
             options["version"] = "5.7" if name == "mysql57" else "8.0"
             options["database"] = "sqliteany"
+        if name == "doris" and AUTH["doris"]:
+            options["auth"] = AUTH["doris"]
         if name == "mqtt" and AUTH["mqtt"]:
             options["auth"] = AUTH["mqtt"]
         if name == "s3":
@@ -379,7 +385,7 @@ def sqlite_stats() -> list[dict]:
     """翻一遍 ``data/*.db``：文件、大小、表数量，验证“协议端口下面是 SQLite”。"""
     rows = []
     for name in ("redis", "mongodb", "es", "neo4j", "pgwire", "mysql57",
-                 "mysql80", "vector", "s3", "kafka", "mqtt", "nacos"):
+                 "mysql80", "doris", "vector", "s3", "kafka", "mqtt", "nacos"):
         path = os.path.join(DATA_DIR, f"{name}.db")
         row = {"db": f"{name}.db", "path": path, "size_kb": None, "tables": None}
         if os.path.exists(path):

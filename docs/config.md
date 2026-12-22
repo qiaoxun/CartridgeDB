@@ -33,7 +33,7 @@ python main.py serve --force               # 控制台端口被占时先结束�
 
   // 进程级：监听地址、日志、verbose
   "server": {
-    "bind": "127.0.0.1",   // 0.0.0.0 允许局域网（无鉴权，慎用）
+    "bind": "127.0.0.1",   // 0.0.0.0 会暴露无认证服务与无登录控制台；慎用
     "log": "serve.log",    // 空字符串 = 只输出 stderr
     "verbose": false       // 记录连接与每条请求
   },
@@ -93,6 +93,7 @@ JSONC 支持 `//`、`/* */` 注释与尾逗号。**设置页保存时会规范�
 | `pgwire` | `auth`、`database` | Trust、`postgres` |
 | `mysql57` | `auth`、`version`、`database`、`auth_plugin` | 不认证、`5.7`、`sqliteany`、按版本 |
 | `mysql80` | `auth`、`version`、`database`、`auth_plugin` | 不认证、`8.0`、`sqliteany`、按版本 |
+| `doris` | `auth`（`user:pass`） | 本机不认证；非 loopback 监听必须配置非空密码 |
 | `vector` | — | — |
 | `s3` | `access_key`、`secret_key`、`region`、`anonymous` | `sqliteany` / `sqliteany-secret` / `us-east-1` / `false` |
 | `kafka` | `auto_create_topics`、`default_partitions`、`retention_ms` | `true` / `1` / `604800000` |

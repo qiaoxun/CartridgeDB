@@ -272,6 +272,27 @@ def _probe_mysql(port: int) -> None:
         conn.close()
 
 
+def _probe_doris(port: int) -> None:
+    """Doris 探活：MySQL 协议无数据库连接后执行 ``SELECT 1``。"""
+    try:
+        import pymysql
+    except ImportError:  # pragma: no cover - 只要求能读到握手包
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as sock:
+            sock.settimeout(2.0)
+            if len(sock.recv(4)) < 4:
+                raise OSError("Doris 探活失败：没有握手包")
+        return
+    conn = pymysql.connect(host="127.0.0.1", port=port, user="root",
+                           password="", connect_timeout=5, autocommit=True)
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            if cursor.fetchone() != (1,):
+                raise OSError("Doris 探活失败：SELECT 1 返回值异常")
+    finally:
+        conn.close()
+
+
 def _probe_vector(port: int) -> None:
     """Qdrant 探活：``GET /collections`` 返回 200 即就绪。"""
     status, _, body = http_call(port, "GET", "/collections", timeout=2.0)
@@ -304,6 +325,7 @@ _PROBES = {
     "mysql": _probe_mysql,
     "mysql57": _probe_mysql,
     "mysql80": _probe_mysql,
+    "doris": _probe_doris,
     "vector": _probe_vector,
     "mqtt": _probe_mqtt,
 }

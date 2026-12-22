@@ -6,9 +6,11 @@
 ## 真实环境
 
 ```bash
-docker compose -f realenv/docker-compose.yml up -d   # 12 个容器
-python realenv/health.py                              # 官方客户端逐个探活
-docker compose -f realenv/docker-compose.yml ps
+docker compose -f realenv/docker-compose.yml up -d        # 默认服务
+python realenv/health.py
+# Doris 为可选 FE/BE 容器；内存占用较高：
+docker compose -f realenv/docker-compose.yml --profile doris up -d doris-fe doris-be
+python realenv/health.py --only doris
 ```
 
 端口全部偏移，模拟层可同时用默认端口跑：
@@ -27,6 +29,7 @@ docker compose -f realenv/docker-compose.yml ps
 | MQTT | 11883 | 1883 | 无 |
 | MySQL 5.7 | 13306 | 3307（`mysql57` 服务） | root / root |
 | MySQL 8.0 | 13307 | 3306（`mysql80` 服务） | root / root |
+| Apache Doris (optional) | 19030 | 9030 | root / 空密码（`doris` profile） |
 
 ## 对比套件
 
@@ -55,7 +58,7 @@ python -m tests.realenv.run_compare --json realenv/compare.json
 
 最近一次全量对比（2026-12-06）：**300 条用例，299 条两边一致，1 条按设计在真实侧跳过**；
 其中 2026-12-05 新增 PostgreSQL / Qdrant / MQTT 三个组件共 **80 条**，两个目标全部一致。
-详见 [SUMMARY.md](SUMMARY.md)。
+详见 [SUMMARY.md](SUMMARY.md)。Doris 对照用例为可选新增项，只有启动 `doris` profile 后才参与对照。
 
 | 中间件 | 文档 | 对比用例 |
 |---|---|---|
@@ -69,5 +72,6 @@ python -m tests.realenv.run_compare --json realenv/compare.json
 | PostgreSQL | [pgwire.md](pgwire.md) | `tests/realenv/test_pgwire.py`（32） |
 | Qdrant | [vector.md](vector.md) | `tests/realenv/test_vector.py`（25） |
 | MQTT | [mqtt.md](mqtt.md) | `tests/realenv/test_mqtt.py`（23） |
+| DorisCompat v1（可选） | [doris.md](doris.md) | `tests/realenv/test_doris.py`（1） |
 
 方法说明见 [method.md](method.md)，总结与已知边界见 [SUMMARY.md](SUMMARY.md)。

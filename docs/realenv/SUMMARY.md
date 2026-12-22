@@ -21,9 +21,11 @@
 | MinIO (S3) | `pgsty/minio:RELEASE.2026-08-04…` | 2026-08-04 | 19000 | 9000 |
 | Kafka | `apache/kafka:3.9.1` | 3.9.1 | 19092 | 9092 |
 | Nacos | `nacos/nacos-server:v2.5.5` | 2.5.5 | 18848 | —（无模拟层） |
+| Apache Doris (optional) | `apache/doris:fe/be-3.0.8` | 3.0.8 | 19030 | 9030 |
 
 7 个容器合计约 3.1 GB 内存，Docker VM 上限 7.6 GB，可同时跑对比套件。
-（2026-12-06 已扩为 12 个容器：新增 MySQL 5.7 / 8.0，差异见 `docs/realenv/mysql.md`。）
+
+DorisCompat v1 的真实环境对照于 2026-12-14 作为可选 profile 加入，未包含在上方历史对比数量内；Doris FE/BE 需要额外 Docker VM 内存，具体消耗依宿主机和镜像配置而异。启动方式与支持范围见 `docs/realenv/doris.md`。
 
 ## 对比结果
 

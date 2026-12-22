@@ -29,6 +29,7 @@ ui/
 ├─ neo4j/index.js          # 标签/节点、属性编辑、Cypher、图谱视图
 ├─ pgwire/index.js         # 表结构、行预览、只读 SQL 试跑
 ├─ mysql/index.js          # 表结构、行预览、只读 SQL 试跑（5.7 / 8.0 共用）
+├─ doris/index.js          # 多数据库、Duplicate Key 表、只读分析 SQL
 ├─ vector/index.js         # collection、点预览、相似检索
 ├─ s3/index.js             # 对象浏览器：桶 → 目录/对象 → 详情抽屉
 ├─ kafka/index.js          # topic、分区 offset、消息读取/生产
@@ -81,7 +82,7 @@ python main.py serve --ui 8080
 ### 概览
 
 - 当前项目、数据目录、在线中间件数量、S3 桶/对象、Nacos 服务/实例/配置、数据文件大小；
-- 中间件与端口卡片：十二个控制台都可直接进入，显示在线状态与数据文件大小；
+- 中间件与端口卡片：十三个控制台都可直接进入，显示在线状态与数据文件大小；
 - 侧栏按「关系型 / 非关系型 / 向量库 / 搜索 / 消息通信 / 对象存储 / 服务治理」分组；
 - 顶部项目切换、刷新、深浅色切换、帮助；侧栏支持折叠为图标模式。
 
@@ -98,7 +99,7 @@ python main.py serve --ui 8080
 每个中间件控制台右上角都有「载入示例 / 清空示例」：
 
 - 示例数据使用固定命名（`demo:*`、`demo-notes`、`Demo` 标签、`demo_particles` 表、
-  `demo_users` 表、`demo_concepts` collection、`demo-bucket`、`demo-events`、`demo-service` 等），重复载入会先清理再写入；
+  `demo_users` 表、`sqliteanything_demo.demo_events`、`demo_concepts` collection、`demo-bucket`、`demo-events`、`demo-service` 等），重复载入会先清理再写入；
 - 内容统一取自现代物理的公开常识：希格斯玻色子、顶夸克、GW150914 引力波、量子纠缠、
   暗物质等，不包含单位、项目或地理数据；
 - 「清空示例」只删除这些固定命名的数据，不会碰用户自己创建的数据；

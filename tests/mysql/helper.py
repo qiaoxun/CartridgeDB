@@ -179,8 +179,8 @@ class MyClient:
         payload += b"\x00" * 23
         payload += self.user.encode() + b"\x00"
         payload += wire.lenenc_str(token)
-        if self.database:
-            payload += self.database.encode() + b"\x00"
+        if caps & wire.CLIENT_CONNECT_WITH_DB:
+            payload += (self.database or "").encode() + b"\x00"
         payload += use_plugin.encode() + b"\x00"
         self.io.write_packet(bytes(payload))
         self._finish_auth(salt)

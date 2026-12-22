@@ -10,6 +10,7 @@ import * as esPage from "../es/index.js";
 import * as neo4jPage from "../neo4j/index.js";
 import * as pgwirePage from "../pgwire/index.js";
 import * as mysqlPage from "../mysql/index.js";
+import * as dorisPage from "../doris/index.js";
 import * as vectorPage from "../vector/index.js";
 import * as s3Page from "../s3/index.js";
 import * as kafkaPage from "../kafka/index.js";
@@ -24,6 +25,7 @@ const NAV = [
   { section: "settings", label: "设置", icon: "settings", page: settingsPage, group: "workbench" },
   { section: "mysql57", label: "MySQL 5.7", icon: "server", page: mysqlPage, category: "relational" },
   { section: "mysql80", label: "MySQL 8.0", icon: "server", page: mysqlPage, category: "relational" },
+  { section: "doris", label: "Apache Doris", icon: "database", page: dorisPage, category: "relational" },
   { section: "pgwire", label: "PostgreSQL", icon: "server", page: pgwirePage, category: "relational" },
   { section: "redis", label: "Redis", icon: "database", page: redisPage, category: "nonrelational" },
   { section: "mongo", label: "MongoDB", icon: "leaf", page: mongoPage, category: "nonrelational" },

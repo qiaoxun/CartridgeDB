@@ -15,6 +15,7 @@ REGISTRY = {
     "pgwire": ("server.pgwire", "PgWireMiddleware"),
     "mysql57": ("server.mysql", "MySQL57Middleware"),
     "mysql80": ("server.mysql", "MySQL80Middleware"),
+    "doris": ("server.doris", "DorisMiddleware"),
     "vector": ("server.vector", "VectorMiddleware"),
     "s3": ("server.s3", "S3Middleware"),
     "kafka": ("server.kafka", "KafkaMiddleware"),

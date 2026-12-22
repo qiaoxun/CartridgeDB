@@ -1,0 +1,246 @@
+"""Logical Doris databases and tables stored in one SQLite file."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import TypedDict
+
+
+class _RequiredColumnMetadata(TypedDict):
+    name: str
+    type: str
+    nullable: bool
+    default: str | None
+
+
+class ColumnMetadata(_RequiredColumnMetadata, total=False):
+    comment: str
+
+
+class TableMetadata(TypedDict):
+    name: str
+    physical: str
+    columns: list[ColumnMetadata]
+    key_columns: list[str]
+    create_sql: str
+
+
+class CatalogError(Exception):
+    """A logical database or table catalog operation failed."""
+
+
+class Catalog:
+    """Map logical database/table names to private SQLite table names."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS _doris_catalog_databases ("
+            "name TEXT PRIMARY KEY)")
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS _doris_catalog_tables ("
+            "database_name TEXT NOT NULL, name TEXT NOT NULL, physical TEXT NOT NULL UNIQUE, "
+            "columns_json TEXT NOT NULL, key_columns_json TEXT NOT NULL, create_sql TEXT NOT NULL, "
+            "PRIMARY KEY(database_name, name))")
+
+    def has_database(self, name: str) -> bool:
+        return self._database_exists(name)
+
+    def iter_databases(self, limit: int | None = None) -> Iterator[str]:
+        statement = "SELECT name FROM _doris_catalog_databases ORDER BY name"
+        cursor = (self.conn.execute(statement) if limit is None else
+                  self.conn.execute(statement + " LIMIT ?", (max(0, limit),)))
+        for row in cursor:
+            yield str(row[0])
+
+    def list_databases(self, limit: int | None = None) -> list[str]:
+        return list(self.iter_databases(limit))
+
+    def create_database(self, name: str, *, if_not_exists: bool = False) -> bool:
+        try:
+            self.conn.execute(
+                "INSERT INTO _doris_catalog_databases(name) VALUES (?)", (name,))
+            return True
+        except sqlite3.IntegrityError as exc:
+            if self._database_exists(name):
+                if if_not_exists:
+                    return False
+                raise CatalogError(f"数据库已存在：{name}") from exc
+            raise CatalogError(f"创建数据库失败：{exc}") from None
+
+    def drop_database(self, name: str, *, if_exists: bool = False,
+                      drop_physical: Callable[[str], None] | None = None) -> list[str]:
+        with self._savepoint("doris_drop_database"):
+            if not self._database_exists(name):
+                if if_exists:
+                    return []
+                raise CatalogError(f"数据库不存在：{name}")
+            physical = []
+            cursor = self.conn.execute(
+                "SELECT physical FROM _doris_catalog_tables WHERE database_name = ? "
+                "ORDER BY name", (name,))
+            for row in cursor:
+                table_name = str(row[0])
+                if drop_physical is None:
+                    physical.append(table_name)
+                else:
+                    drop_physical(table_name)
+            self.conn.execute(
+                "DELETE FROM _doris_catalog_tables WHERE database_name = ?", (name,))
+            self.conn.execute(
+                "DELETE FROM _doris_catalog_databases WHERE name = ?", (name,))
+            return physical
+
+    def register_table(self, database: str, name: str,
+                       columns: list[ColumnMetadata], key_columns: list[str],
+                       create_sql: str, *,
+                       if_not_exists: bool = False) -> str | None:
+        physical = self._physical_name(database, name)
+        try:
+            with self._savepoint("doris_register_table"):
+                if not self._database_exists(database):
+                    raise CatalogError(f"数据库不存在：{database}")
+                self.conn.execute(
+                    "INSERT INTO _doris_catalog_tables"
+                    "(database_name, name, physical, columns_json, key_columns_json, create_sql) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (database, name, physical,
+                     json.dumps(columns, ensure_ascii=False, separators=(",", ":")),
+                     json.dumps(key_columns, ensure_ascii=False, separators=(",", ":")),
+                     create_sql))
+        except sqlite3.IntegrityError as exc:
+            if not self._database_exists(database):
+                raise CatalogError(f"数据库不存在：{database}") from exc
+            if self.table(database, name) is not None:
+                if if_not_exists:
+                    return None
+                raise CatalogError(f"表已存在：{database}.{name}") from exc
+            raise CatalogError(f"创建表元数据失败：{exc}") from None
+        return physical
+
+    def table(self, database: str, name: str) -> TableMetadata | None:
+        row = self.conn.execute(
+            "SELECT name, physical, columns_json, key_columns_json, create_sql "
+            "FROM _doris_catalog_tables WHERE database_name = ? AND name = ?",
+            (database, name)).fetchone()
+        return self._decode_table(row) if row is not None else None
+
+    def iter_tables(self, database: str,
+                    limit: int | None = None) -> Iterator[TableMetadata]:
+        statement = (
+            "SELECT name, physical, columns_json, key_columns_json, create_sql "
+            "FROM _doris_catalog_tables WHERE database_name = ? ORDER BY name")
+        cursor = (self.conn.execute(statement, (database,)) if limit is None else
+                  self.conn.execute(statement + " LIMIT ?", (database, max(0, limit))))
+        for row in cursor:
+            yield self._decode_table(row)
+
+    def tables(self, database: str,
+               limit: int | None = None) -> list[TableMetadata]:
+        return list(self.iter_tables(database, limit))
+
+    def iter_table_names(self, database: str) -> Iterator[str]:
+        cursor = self.conn.execute(
+            "SELECT name FROM _doris_catalog_tables "
+            "WHERE database_name = ? ORDER BY name", (database,))
+        for row in cursor:
+            yield str(row[0])
+
+    def table_names(self, database: str,
+                    limit: int | None = None) -> list[str]:
+        if limit is None:
+            return list(self.iter_table_names(database))
+        cursor = self.conn.execute(
+            "SELECT name FROM _doris_catalog_tables "
+            "WHERE database_name = ? ORDER BY name LIMIT ?",
+            (database, max(0, limit)))
+        return [str(row[0]) for row in cursor]
+
+    def table_summaries(self, database: str,
+                        limit: int | None = None) -> list[tuple[str, int]]:
+        statement = (
+            "SELECT name, columns_json FROM _doris_catalog_tables "
+            "WHERE database_name = ? ORDER BY name")
+        cursor = (self.conn.execute(statement, (database,)) if limit is None else
+                  self.conn.execute(statement + " LIMIT ?", (database, max(0, limit))))
+        return [(str(row[0]), len(json.loads(row[1]))) for row in cursor]
+
+    def update_table(self, database: str, name: str,
+                     columns: list[ColumnMetadata], key_columns: list[str],
+                     create_sql: str) -> None:
+        with self._savepoint("doris_update_table"):
+            cursor = self.conn.execute(
+                "UPDATE _doris_catalog_tables SET columns_json = ?, key_columns_json = ?, "
+                "create_sql = ? WHERE database_name = ? AND name = ?",
+                (json.dumps(columns, ensure_ascii=False, separators=(",", ":")),
+                 json.dumps(key_columns, ensure_ascii=False, separators=(",", ":")),
+                 create_sql, database, name))
+            if cursor.rowcount != 1:
+                raise CatalogError(f"表不存在：{database}.{name}")
+
+    def drop_table(self, database: str, name: str, *,
+                   if_exists: bool = False) -> str | None:
+        with self._savepoint("doris_drop_table"):
+            table = self.table(database, name)
+            if table is None:
+                if if_exists:
+                    return None
+                raise CatalogError(f"表不存在：{database}.{name}")
+            self.conn.execute(
+                "DELETE FROM _doris_catalog_tables WHERE database_name = ? AND name = ?",
+                (database, name))
+            return table["physical"]
+
+    def _database_exists(self, name: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM _doris_catalog_databases WHERE name = ?", (name,)
+        ).fetchone() is not None
+
+    @staticmethod
+    def _decode_table(row: tuple) -> TableMetadata:
+        try:
+            columns = json.loads(row[2])
+            key_columns = json.loads(row[3])
+            if not isinstance(columns, list) or not all(
+                    isinstance(column, dict)
+                    and isinstance(column.get("name"), str)
+                    and isinstance(column.get("type"), str)
+                    and isinstance(column.get("nullable"), bool)
+                    and (column.get("default") is None
+                         or isinstance(column.get("default"), str))
+                    and ("comment" not in column
+                         or isinstance(column["comment"], str))
+                    for column in columns):
+                raise ValueError("列元数据格式错误")
+            if not isinstance(key_columns, list) or not all(
+                    isinstance(name, str) for name in key_columns):
+                raise ValueError("键列元数据格式错误")
+            return {
+                "name": str(row[0]),
+                "physical": str(row[1]),
+                "columns": columns,
+                "key_columns": key_columns,
+                "create_sql": str(row[4]),
+            }
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise CatalogError(f"表目录元数据损坏：{exc}") from None
+
+    @contextmanager
+    def _savepoint(self, name: str) -> Iterator[None]:
+        self.conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield
+        except BaseException:
+            self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+            self.conn.execute(f"RELEASE SAVEPOINT {name}")
+            raise
+        else:
+            self.conn.execute(f"RELEASE SAVEPOINT {name}")
+
+    @staticmethod
+    def _physical_name(database: str, name: str) -> str:
+        raw = f"{database}\0{name}".encode()
+        return "_doris_t_" + hashlib.sha256(raw).hexdigest()

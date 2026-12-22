@@ -20,12 +20,13 @@
 | PostgreSQL (pgwire) | full | 71 | 32 | wire 3.0 + 单库；支持模式/表/视图；控制台只读 SQL |
 | MySQL 5.7 | partial | 56 | 21 | 5.7 native 认证、文本查询、SHOW/information_schema、预处理；无 SSL/复制/存储过程 |
 | MySQL 8.0 | partial | 56 | 21 | 8.0 caching_sha2、文本查询、SHOW/information_schema、预处理；无 SSL/复制/存储过程 |
+| Apache Doris (DorisCompat v1) | partial | 86 | — | 9030 MySQL 文本协议；Duplicate Key 与分析 SQL 子集；无 Stream Load/事务/分布式 |
 | Qdrant (vector) | full | 66 | 25 | collection/点/相似检索；无 HNSW/分片 |
 | MQTT | full | 78 | 23 | MQTT 3.1.1；无 QoS2/TLS/集群 |
 | S3 / MinIO | full | 477 | 38 | 25 操作；无多版本/真实 ACL/生命周期 |
 | Kafka | full | 173 | 24 | 21 API；单 broker，无事务/多副本/SASL |
 | Nacos | partial | 56 | 20 | 注册+配置 v1 HTTP；**无 gRPC/集群/鉴权** |
-| Web 控制台 | full | 52 | — | 10 个中间件控制台 + 概览/性能监控/设置/能力覆盖；ES/Mongo 分页、Neo4j 图谱、示例数据、能力 tab |
+| Web 控制台 | full | 71 | — | 13 个中间件控制台 + 概览/性能监控/设置/能力覆盖；Doris 数据库、表预览与只读查询 |
 
 ## 最近一次验证
 

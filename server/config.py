@@ -59,6 +59,7 @@ SECTIONS = {
     "pgwire": ("auth", "database"),
     "mysql57": ("auth", "version", "database", "auth_plugin"),
     "mysql80": ("auth", "version", "database", "auth_plugin"),
+    "doris": ("auth",),
     "vector": (),
     "s3": ("access_key", "secret_key", "region", "anonymous"),
     "kafka": ("auto_create_topics", "default_partitions", "retention_ms"),
@@ -70,12 +71,12 @@ SECTIONS = {
 
 #: 项目内可启动的中间件（UI 控制台是进程级，不属于项目）
 PROJECT_SERVICES = ("redis", "mongo", "es", "neo4j", "pgwire", "mysql57",
-                    "mysql80", "vector", "s3", "kafka", "mqtt", "nacos")
+                    "mysql80", "doris", "vector", "s3", "kafka", "mqtt", "nacos")
 
 #: 节里没写 ``port`` 时的默认端口
 DEFAULT_PORTS = {"redis": 6379, "mongo": 27017, "es": 9200, "neo4j": 7687,
                  "pgwire": 5432, "mysql57": 3307, "mysql80": 3306,
-                 "vector": 6333, "s3": 9000, "kafka": 9092, "mqtt": 1883,
+                 "doris": 9030, "vector": 6333, "s3": 9000, "kafka": 9092, "mqtt": 1883,
                  "nacos": 8848, "ui": 8080}
 
 
@@ -105,6 +106,7 @@ SERVICE_DEFAULTS = {
                 "auth_plugin": None},
     "mysql80": {"auth": None, "version": "8.0", "database": "sqliteany",
                 "auth_plugin": None},
+    "doris": {"auth": None},
     "vector": {},
     "s3": {"access_key": "sqliteany", "secret_key": "sqliteany-secret",
            "region": "us-east-1", "anonymous": False},

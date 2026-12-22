@@ -34,7 +34,7 @@ jupyter lab notebooks/
 
 | 文件 | 中间件 | 端口 | 连接层 | 元数据层 | 数据层 |
 |---|---|---|---|---|---|
-| [00-quickstart.ipynb](00-quickstart.ipynb) | 全部 | 11 个 | TCP 探活、裸 RESP 往返 | 各自报版本/集群 | 直接翻 `data/*.db` |
+| [00-quickstart.ipynb](00-quickstart.ipynb) | 全部 | 13 个 | TCP 探活、裸 RESP 往返 | 各自报版本/集群 | 直接翻 `data/*.db` |
 | [01-redis.ipynb](01-redis.ipynb) | Redis | 6379 | PING、HELLO 3 | 逻辑库、TYPE/TTL、SCAN、CLIENT | 五种结构 + Stream、事务、订阅 |
 | [02-mongo.ipynb](02-mongo.ipynb) | MongoDB | 27017 | hello / wire version | 集合、索引、collStats | CRUD、upsert、聚合管道 |
 | [03-es.ipynb](03-es.ipynb) | Elasticsearch | 9200 | 产品头、集群健康 | mapping、settings、`_cat` | 单条/bulk、bool 检索、聚合、高亮 |
@@ -45,14 +45,15 @@ jupyter lab notebooks/
 | [08-nacos.ipynb](08-nacos.ipynb) | Nacos | 8848 | v1 HTTP 健康/状态 | 命名空间、服务列表、服务详情 | 注册/发现/心跳、配置发布/历史/长轮询 |
 | [09-pgwire.ipynb](09-pgwire.ipynb) | PostgreSQL | 5432 | StartupMessage、`version()` | `pg_tables`、列结构 | CREATE/INSERT/UPDATE/DELETE、事务回滚 |
 | [10-vector.ipynb](10-vector.ipynb) | Qdrant | 6333 | `get_collections()` | collection 配置、维度、距离 | upsert、相似检索、scroll、payload 过滤 |
-| [11-mysql.ipynb](11-mysql.ipynb) | MySQL 5.7 / 8.0 | 3306 / 3307 | HandshakeV10、`VERSION()` | `SHOW`、`information_schema` | 建表/自增/增删改、事务、`ON DUPLICATE KEY UPDATE` |
+| [11-mysql.ipynb](11-mysql.ipynb) | MySQL 5.7 / 8.0 | 3306 / 3307 | HandshakeV10、`VERSION()` | `SHOW`、`information_schema` | 建表/增删改、事务、`ON DUPLICATE KEY UPDATE` |
+| [12-doris.ipynb](12-doris.ipynb) | DorisCompat v1 | 9030 | MySQL 文本协议、`VERSION()` | 数据库/表/列、`information_schema` | Duplicate Key、多行写入、分组聚合、复合类型 |
 
 每本最后都有一节“边界”，故意触发一条**不支持**的调用，看错误码/错误信息是否清楚——
 这是项目“边界写在明处”的现场演示。
 
 ## 三层怎么读
 
-三层是**同一本笔记本里的固定节**，标题和顺序在 12 本里完全一致：
+三层是**同一本笔记本里的固定节**，标题和顺序在 13 本里完全一致：
 
 1. **连接层**：只回答“端口通不通、握手协商出什么”。通常 1–2 格。
 2. **元数据层**：这个中间件怎么描述自己（库/集合/索引/topic/标签/桶/schema）。
@@ -83,6 +84,7 @@ jupyter lab notebooks/
 | Elasticsearch | 索引 `nb-docs` | 删索引 |
 | Neo4j | 标签 `NbDemo` | `MATCH (n:NbDemo) DETACH DELETE n` |
 | PostgreSQL | 表 `nb_people` | `DROP TABLE` |
+| DorisCompat | 每次运行创建独立 `nb_doris_<随机>` 数据库 | `DROP DATABASE` |
 | Qdrant | collection `nb-docs` | 删 collection |
 | S3 | 桶 `nb-playground`，键前缀 `docs/` | 清空对象后删桶 |
 | Kafka | topic `nb-topic`、组 `nb-group` | 关客户端、删 topic |
@@ -101,6 +103,7 @@ jupyter lab notebooks/
 | `SA_MONGO_AUTH` | Mongo `user:pass` |
 | `SA_NEO4J_AUTH` | Neo4j `user:pass` |
 | `SA_PGWIRE_AUTH` | pgwire `user:pass` |
+| `SA_DORIS_AUTH` | Doris `user:pass` |
 | `SA_MQTT_AUTH` | MQTT `user:pass` |
 | `SA_S3_ACCESS_KEY` / `SA_S3_SECRET_KEY` / `SA_S3_REGION` | S3 凭据 |
 

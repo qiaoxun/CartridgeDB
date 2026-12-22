@@ -4,27 +4,27 @@
 
 ## 1. 项目名称
 
-**SQLiteAnything** —— 一个"十二合一"的中间件卡带。
+**SQLiteAnything** —— 一个"十三合一"的中间件卡带。
 
 名字取自两篇文章的说法：*Postgres for everything*、*SQLite for everything*。既然一个 SQLite 文件就能解决大部分问题，那就把常用中间件全部装进同一个程序里。
 
 ## 2. 项目描述
 
-SQLiteAnything 把十二种常用中间件打包进一个进程：启动后按需拉起一个个**真协议端口**（握手、帧格式、错误码都按真实实现来，不是函数级 mock），每种中间件的数据落在自己的 `.db` 文件里（WAL 模式）。
+SQLiteAnything 把十三种常用中间件打包进一个进程：启动后按需拉起一个个**真协议端口**（握手、帧格式、错误码都按真实实现来，不是函数级 mock），每种中间件的数据落在自己的 `.db` 文件里（WAL 模式）。
 
 它有一个主控程序提供 Web 控制台，你可以在页面上自由启用、停用任意中间件，改端口、建多套互不干扰的项目环境。服务端只用 Python 标准库 + SQLite，零第三方依赖；客户端侧的官方驱动一行代码都不用改，连默认端口就能读写。
 
-![Web 控制台概览：12 个中间件与端口全部在线](docs/server.png)
+![Web 控制台概览](docs/server.png)
 
 ```bash
 python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件在页面上按需启动
 ```
 
-启动时只拉起控制台，不会顺手占掉 12 个端口；配置里 `enabled: true`（随 serve 自启动）的服务
+启动时只拉起控制台，不会顺手占掉 13 个端口；配置里 `enabled: true`（随 serve 自启动）的服务
 才会一起起来，起不来也只报警告、不影响控制台。
 
 `redis-py`、`pymongo`、`elasticsearch-py`、`neo4j` 驱动、`psycopg`、`qdrant-client`、`boto3`、
-`kafka-python`、`paho-mqtt` 和 Nacos HTTP 客户端开箱即用。
+`kafka-python`、`paho-mqtt`、`pymysql` 和 Nacos HTTP 客户端开箱即用。
 
 | 中间件           |  默认端口 | 实测过的客户端                                | 细节                               |
 | ------------- | ----: | -------------------------------------- | -------------------------------- |
@@ -35,6 +35,7 @@ python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件�
 | PostgreSQL    |  5432 | `psycopg`                              | [docs/pgwire.md](docs/pgwire.md) |
 | MySQL 5.7     |  3307 | `pymysql`、JDBC、`mysql` CLI             | [docs/mysql.md](docs/mysql.md)   |
 | MySQL 8.0     |  3306 | `pymysql`、JDBC、`mysql` CLI             | [docs/mysql.md](docs/mysql.md)   |
+| Apache Doris    | 9030 | `PyMySQL`（验证）                       | [docs/doris.md](docs/doris.md)   |
 | Qdrant（向量）    |  6333 | `qdrant-client`、`curl`                 | [docs/vector.md](docs/vector.md) |
 | S3 / MinIO    |  9000 | `boto3`、`curl`（预签名）                    | [docs/s3.md](docs/s3.md)         |
 | Kafka         |  9092 | `kafka-python`                         | [docs/kafka.md](docs/kafka.md)   |
@@ -44,7 +45,7 @@ python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件�
 
 协议按真实实现写，其它同协议客户端通常也能连，接之前建议先跑对应文档第 2 节的示例。Nacos 2.x 客户端默认走 gRPC，这里没有 gRPC 端口。
 
-**它是什么：** 一个多合一的中间件容器——当前是十二合一。一个主控程序 + Web 控制台，十二个中间件按需启停，数据是若干可拷走的 SQLite 文件。
+**它是什么：** 一个多合一的中间件容器——当前是十三合一。一个主控程序 + Web 控制台，十三个中间件按需启停，数据是若干可拷走的 SQLite 文件。
 
 **它不是什么：** 不是高可用集群，不是分布式系统，也不是要把真实中间件从生产环境里替换掉。
 
@@ -67,7 +68,7 @@ python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件�
 
 | 传统方式                  | SQLiteAnything             |
 | --------------------- | -------------------------- |
-| 逐个下载、安装、启动、配置中间件      | 一条命令起控制台，12 个中间件在页面上按需一键启动 |
+| 逐个下载、安装、启动、配置中间件      | 一条命令起控制台，13 个中间件在页面上按需一键启动 |
 | 同事 clone 完仓库，第一件事是配环境 | clone 完直接读代码、直接跑           |
 | CI 没装这些服务，集成测试被 skip  | 不需要 service container，测试照跑 |
 | 演示时网络一断，镜像和白名单一起失效    | 离线可用，数据可拷走                 |
@@ -144,8 +145,8 @@ python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件�
 
 | 验证方式               | 结果                                                                     |
 | ------------------ | ---------------------------------------------------------------------- |
-| **功能测试**           | 全量 **3242 条**用例（4 条环境相关跳过）：协议编解码、事务、边界与错误路径；主要中间件行覆盖率 **85–93%**       |
-| **端到端测试**          | 黑盒 E2E **179 条**，走真子进程 + 真端口 + 官方客户端                                   |
+| **功能测试**           | 全量发现 **3457 条**用例：协议编解码、事务、边界与错误路径；主要中间件行覆盖率 **85–93%**       |
+| **端到端测试**          | 黑盒 E2E **185 条**，走真子进程 + 真端口 + 官方客户端                                   |
 | **对抗测试**（与真实中间件对比） | **300 条**同一份用例分别跑真实 Docker 容器与本项目，**299 条结果完全一致**（1 条按设计跳过）            |
 | **资源占用**           | 五端口冷启动 **0.48 s**，空载常驻 **33 MB**——真实组件是 GB 级内存、分钟级启动                   |
 | **性能量级**           | Redis 点操作 **2.8k–3.4k ops/s**、p50 **0.3 ms**，同机对比真实 Redis 只慢 1.3–1.9 倍 |
@@ -173,7 +174,7 @@ cd SQLiteAnything
 python main.py serve
 ```
 
-两种方式启动后都一样：浏览器打开 <http://127.0.0.1:8080/>，概览页能看到十二个端口全部在线，「设置 → 服务与端口」里可以启停、改端口，「项目」里可以建互不干扰的多套环境。每个控制台都有「载入示例」，空库也能直接点着看。
+两种方式启动后都一样：浏览器打开 <http://127.0.0.1:8080/>，概览页能看到十三个端口全部在线，「设置 → 服务与端口」里可以启停、改端口，「项目」里可以建互不干扰的多套环境。每个控制台都有「载入示例」，空库也能直接点着看。
 
 ```python
 import redis, pymongo
@@ -288,12 +289,14 @@ python -m tests.realenv.run_compare --json realenv/compare.json
 | 文档                                               | 内容                                           |
 | ------------------------------------------------ | -------------------------------------------- |
 | [docs/config.md](docs/config.md)                 | `config.jsonc`：多项目、服务选项、迁移                   |
-| [docs/completeness.md](docs/completeness.md)     | 十二个中间件的能力完整度与边界一览（机器可读版 `completeness.json`） |
+| [docs/completeness.md](docs/completeness.md)     | 十三个中间件的能力完整度与边界一览（机器可读版 `completeness.json`） |
 | [docs/mysql.md](docs/mysql.md)                   | MySQL 5.7 / 8.0：协议、SQL 支持、双版本差异与边界           |
+| [docs/doris.md](docs/doris.md)                   | DorisCompat v1：协议、分析 SQL、复杂类型与明确边界          |
 | [ui/README.md](ui/README.md)                     | 控制台：目录组织、API、离线图标                            |
 | [docs/release.md](docs/release.md)               | 打包发布：版本号、一键 exe、冒烟、签名与排错                     |
 | [notebooks/README.md](notebooks/README.md)       | 练习场导航、命名约定                                   |
 | [docs/e2e-report.md](docs/e2e-report.md)         | 功能与性能验收：方法、全部实测数据、适用建议                       |
+| [docs/doris-benchmark.md](docs/doris-benchmark.md) | DorisCompat v1：10k 行报告型性能基准（无门槛） |
 | [docs/realenv/README.md](docs/realenv/README.md) | 真实环境对齐：容器编排、双目标跑法、差异报告                       |
 | [docs/ui-review.md](docs/ui-review.md)           | 控制台专业可用性评估与已知不足                              |
 

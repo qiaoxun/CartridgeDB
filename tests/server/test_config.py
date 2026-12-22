@@ -275,5 +275,37 @@ class MiddlewareConfigTest(_TempDirCase):
         self.assertEqual(s3["access_key"], "sqliteany")
 
 
+class DorisConfigTest(_TempDirCase):
+    def test_default_service_is_disabled_on_doris_port(self):
+        cfg = default_config()
+        self.assertIn("doris", config.PROJECT_SERVICES)
+        service = cfg.project().service("doris")
+        self.assertIsNotNone(service)
+        self.assertFalse(service.enabled)
+        self.assertEqual(service.port, 9030)
+        self.assertIsNone(middleware_config(cfg, cfg.project(), "doris")["auth"])
+
+    def test_auth_and_port_are_loaded_for_doris(self):
+        path = self.write("""{
+          "projects": [{
+            "id": "analytics", "name": "分析", "data": "data/analytics",
+            "services": {
+              "doris": {"enabled": true, "port": 9031, "auth": "root:secret"}
+            }
+          }]
+        }""")
+        cfg = load(path)
+        service = cfg.project("analytics").service("doris")
+        self.assertTrue(service.enabled)
+        self.assertEqual(service.port, 9031)
+        options = middleware_config(cfg, cfg.project("analytics"), "doris")
+        self.assertEqual(options["auth"], "root:secret")
+        self.assertEqual(options["data_dir"], cfg.project("analytics").data)
+
+    def test_doris_is_registered_for_lazy_loading(self):
+        from server import REGISTRY
+        self.assertEqual(REGISTRY["doris"], ("server.doris", "DorisMiddleware"))
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

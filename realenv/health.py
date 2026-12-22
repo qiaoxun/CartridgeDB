@@ -188,6 +188,21 @@ def check_mysql80() -> str:
     return _check_mysql(endpoints.MYSQL80_PORT)
 
 
+def check_doris() -> str:
+    import pymysql
+
+    conn = pymysql.connect(host=endpoints.HOST, port=endpoints.DORIS_PORT,
+                           user="root", password="", autocommit=True,
+                           connect_timeout=8, read_timeout=8)
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT VERSION()")
+            version = cursor.fetchone()[0]
+        return f"doris {version}"
+    finally:
+        conn.close()
+
+
 CHECKS = {
     "redis": check_redis,
     "mongo": check_mongo,
@@ -201,6 +216,7 @@ CHECKS = {
     "mqtt": check_mqtt,
     "mysql57": check_mysql57,
     "mysql80": check_mysql80,
+    "doris": check_doris,
 }
 
 
@@ -210,7 +226,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", default="", help="结果写到 JSON 文件")
     args = parser.parse_args(argv)
 
-    names = [name.strip() for name in args.only.split(",") if name.strip()] or list(CHECKS)
+    names = ([name.strip() for name in args.only.split(",") if name.strip()]
+             if args.only else [name for name in CHECKS if name != "doris"])
     results = []
     failed = 0
     print(f"{'中间件':<18}{'状态':<6}{'耗时':>8}  详情")

@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import sqlite3
+import unittest
+
+from server.doris.session import DorisError, DorisSession
+
+
+class DorisSessionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.session = DorisSession(self.conn)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+
+    def test_database_lifecycle_and_current_database_functions(self) -> None:
+        self.assertEqual(self.session.execute("SELECT DATABASE()").rows, [(None,)])
+        self.session.execute("CREATE DATABASE analytics")
+        result = self.session.execute("SHOW DATABASES")
+        self.assertIn(("analytics",), result.rows)
+        self.session.execute("USE analytics")
+        self.assertEqual(self.session.execute("SELECT DATABASE()").rows,
+                         [("analytics",)])
+        self.assertIn("DorisCompat", self.session.execute("SELECT VERSION()").rows[0][0])
+        self.assertEqual(self.session.execute("DROP DATABASE IF EXISTS absent").affected_rows, 0)
+        self.session.execute("CREATE DATABASE empty_db")
+        self.assertEqual(self.session.execute("DROP DATABASE empty_db").affected_rows, 1)
+
+    def test_identifier_names_are_capped_by_utf8_bytes(self) -> None:
+        boundary_name = "é" * 128
+        self.session.execute(f"CREATE DATABASE `{boundary_name}`")
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(f"CREATE DATABASE `{boundary_name}x`")
+        self.assertEqual(raised.exception.code, 1059)
+
+    def test_unsupported_show_database_filter_is_not_ignored(self) -> None:
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute("SHOW DATABASES LIKE 'ana%'")
+        self.assertEqual(raised.exception.code, 1235)
+
+    def test_duplicate_key_table_keeps_duplicate_rows_after_multirow_insert(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE events (event_id BIGINT, category VARCHAR(32)) "
+            "DUPLICATE KEY(event_id) DISTRIBUTED BY HASH(event_id) BUCKETS 2")
+        inserted = self.session.execute(
+            "INSERT INTO events VALUES (7, 'gamma'), (7, 'alpha')")
+        result = self.session.execute(
+            "SELECT event_id, category FROM events ORDER BY category")
+
+        self.assertEqual(inserted.affected_rows, 2)
+        self.assertEqual(result.rows, [(7, "alpha"), (7, "gamma")])
+
+    def test_same_table_name_is_isolated_across_logical_databases(self) -> None:
+        for database, value in (("current", "one"), ("archive", "two")):
+            self.session.execute(f"CREATE DATABASE {database}")
+            self.session.execute(f"USE {database}")
+            self.session.execute(
+                "CREATE TABLE events (event_id INT, label VARCHAR(20)) "
+                "DUPLICATE KEY(event_id)")
+            self.session.execute(f"INSERT INTO events VALUES (1, '{value}')")
+
+        self.session.execute("USE current")
+        current = self.session.execute("SELECT label FROM events")
+        self.session.execute("USE archive")
+        archive = self.session.execute("SELECT label FROM events")
+        self.assertEqual(current.rows, [("one",)])
+        self.assertEqual(archive.rows, [("two",)])
+
+    def test_join_aggregates_having_order_limit_and_qualified_tables(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE sales (event_id INT, category VARCHAR(20), amount DOUBLE) "
+            "DUPLICATE KEY(event_id)")
+        self.session.execute(
+            "CREATE TABLE groups (category VARCHAR(20), label VARCHAR(20)) "
+            "DUPLICATE KEY(category)")
+        self.session.execute(
+            "INSERT INTO sales VALUES (1, 'a', 2.0), (1, 'a', 3.0), (2, 'b', 1.0)")
+        self.session.execute("INSERT INTO groups VALUES ('a', 'alpha'), ('b', 'beta')")
+
+        result = self.session.execute(
+            "SELECT g.label, COUNT(DISTINCT s.event_id) AS ids, SUM(s.amount) AS total "
+            "FROM analytics.sales s JOIN analytics.groups g "
+            "ON s.category = g.category WHERE s.amount > 0 "
+            "GROUP BY g.label HAVING SUM(s.amount) >= 2 "
+            "ORDER BY total DESC LIMIT 1")
+
+        self.assertEqual(result.columns, ["label", "ids", "total"])
+        self.assertEqual(result.rows, [("alpha", 1, 5.0)])
+
+    def test_insert_returning_is_rejected_before_mutation(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE events (event_id INT) DUPLICATE KEY(event_id)")
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute("INSERT INTO events VALUES (1) RETURNING event_id")
+        self.assertEqual(raised.exception.code, 1235)
+        self.assertEqual(self.session.execute("SELECT * FROM events").rows, [])
+
+    def test_cte_windows_and_explicit_transactions_fail_explicitly(self) -> None:
+        for statement in (
+                "WITH x AS (SELECT 1) SELECT * FROM x",
+                "SELECT * FROM (SELECT 1) AS nested",
+                "SELECT 1 UNION SELECT 2",
+                "SELECT 1 UNION VALUES (2)",
+                "SELECT 1 INTERSECT SELECT 2",
+                "SELECT 1 EXCEPT VALUES (2)",
+                "VALUES (1)",
+                "SELECT ROW_NUMBER() OVER ()",
+                "BEGIN",
+                "COMMIT",
+                "ROLLBACK"):
+            with self.subTest(statement=statement):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(statement)
+                self.assertEqual(raised.exception.code, 1235)
+
+    def test_unqualified_table_requires_selected_database(self) -> None:
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                "CREATE TABLE events (event_id INT) DUPLICATE KEY(event_id)")
+        self.assertEqual(raised.exception.code, 1046)
+
+    def test_use_unknown_database_returns_bad_database_error(self) -> None:
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute("USE missing")
+        self.assertEqual(raised.exception.code, 1049)
+
+    def test_set_names_is_accepted_for_mysql_clients(self) -> None:
+        result = self.session.execute("SET NAMES utf8mb4")
+        self.assertEqual(result.columns, [])
+        self.assertEqual(result.rows, [])
+
+    def test_set_autocommit_one_is_accepted_as_client_setup(self) -> None:
+        result = self.session.execute("SET AUTOCOMMIT = 1")
+        self.assertEqual(result.columns, [])
+        self.assertEqual(result.rows, [])
+
+    def test_set_autocommit_zero_is_rejected_without_transactions(self) -> None:
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute("SET AUTOCOMMIT = 0")
+        self.assertEqual(raised.exception.code, 1235)
+
+    def test_query_deadline_interrupts_expensive_sql(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE samples (id INT) DUPLICATE KEY(id)")
+        physical = self.session.catalog.table("analytics", "samples")["physical"]
+        self.conn.executemany(
+            f'INSERT INTO "{physical}" VALUES (?)', ((value,) for value in range(1000)))
+
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                "SELECT COUNT(*) FROM samples a JOIN samples b", timeout=0.0)
+        self.assertEqual(raised.exception.code, 3024)
+
+    def test_oversized_sqlite_value_is_rejected_before_fetch(self) -> None:
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute("SELECT zeroblob(100000000)")
+        self.assertEqual(raised.exception.code, 1406)
+
+    def test_console_query_limit_reports_truncation(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO events VALUES (1), (2), (3)")
+
+        result = self.session.execute("SELECT id FROM events ORDER BY id", max_rows=2)
+
+        self.assertEqual(result.rows, [(1,), (2,)])
+        self.assertTrue(result.truncated)
+
+    def test_single_statement_select_works_without_a_database(self) -> None:
+        result = self.session.execute("SELECT 1 AS answer")
+        self.assertEqual(result.columns, ["answer"])
+        self.assertEqual(result.rows, [(1,)])
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

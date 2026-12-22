@@ -21,13 +21,15 @@ class StubSupervisor:
     def __init__(self, running: bool) -> None:
         self.running = running
 
-    def snapshot(self, *args, **kwargs) -> dict:  # noqa: ARG002 - 与 Supervisor 同签名
+    def snapshot(self, *args, **kwargs) -> dict:
         return {"services": [
             {"name": "kafka", "label": "Kafka", "port": 19092,
              "running": self.running},
             {"name": "s3", "label": "S3 / MinIO", "port": 19000,
              "running": self.running},
             {"name": "nacos", "label": "Nacos", "port": 18848,
+             "running": self.running},
+            {"name": "doris", "label": "Apache Doris", "port": 9030,
              "running": self.running},
         ]}
 
@@ -59,7 +61,7 @@ class ServiceGateTests(unittest.TestCase):
     def test_stopped_service_keeps_console_itself_usable(self):
         with ConsoleTestServer(supervisor=StubSupervisor(False)) as server:
             for path in ("/api/health", "/api/services", "/"):
-                status, headers, body = server.request("GET", path)
+                status, _, body = server.request("GET", path)
                 self.assertEqual(status, 200, (path, body[:200]))
 
     def test_overview_does_not_read_stopped_service_db(self):
@@ -84,6 +86,16 @@ class ServiceGateTests(unittest.TestCase):
             status, payload = server.api("GET", "/api/kafka/overview")
             self.assertEqual(status, 200, payload)
             self.assertIn("stats", payload["data"])
+
+    def test_stopped_doris_blocks_data_api_without_creating_database(self):
+        with ConsoleTestServer(supervisor=StubSupervisor(False)) as server:
+            status, payload = server.api("GET", "/api/doris/overview")
+            self.assertEqual(status, 503, payload)
+            self.assertEqual(payload["error"]["service"], "doris")
+            self.assertFalse(os.path.exists(os.path.join(server.tmp, "doris.db")))
+            status, payload = server.api("POST", "/api/doris/demo")
+            self.assertEqual(status, 503, payload)
+            self.assertFalse(os.path.exists(os.path.join(server.tmp, "doris.db")))
 
     def test_without_supervisor_keeps_old_behaviour(self):
         with ConsoleTestServer() as server:

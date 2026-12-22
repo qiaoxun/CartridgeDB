@@ -22,6 +22,7 @@ import os
 import sqlite3
 import time
 
+from ..doris.session import DorisSession
 from ..es.store import EsStore
 from ..kafka.engine import KafkaEngine
 from ..kafka.records import Record
@@ -34,10 +35,10 @@ from ..s3.engine import S3Engine
 from ..vector.engine import VectorEngine
 from .base import ApiError, ok
 
-__all__ = ["handle", "SUPPORTED"]
+__all__ = ["SUPPORTED", "handle"]
 
 SUPPORTED = ("redis", "mongo", "es", "neo4j", "pgwire", "mysql57",
-             "mysql80", "vector", "s3", "kafka", "mqtt", "nacos")
+             "mysql80", "doris", "vector", "s3", "kafka", "mqtt", "nacos")
 
 #: 示例数据的固定命名（清理逻辑与写入逻辑共用）
 REDIS_PREFIX = b"demo:"
@@ -45,6 +46,11 @@ ES_INDEX = "demo-notes"
 NEO_LABEL = "Demo"
 PG_TABLE = "demo_particles"
 MYSQL_TABLE = "demo_users"
+DORIS_DEMO_DATABASE = "sqliteanything_demo"
+DORIS_DEMO_TABLE = "demo_events"
+DORIS_DEMO_OWNER_TABLE = "_sqliteanything_doris_demo_owner"
+DORIS_DEMO_OWNER_TOKEN = "doris-demo-v1"
+DORIS_DEMO_OWNER_COMMENT = "SQLiteAnything Doris demo v1"
 VECTOR_COLLECTION = "demo_concepts"
 S3_BUCKET = "demo-bucket"
 KAFKA_TOPIC = "demo-events"
@@ -592,6 +598,114 @@ def _nacos_clear(middleware):
         engine.close()
 
 
+def _doris_path(middleware) -> str:
+    supervisor = getattr(middleware, "supervisor", None)
+    if supervisor is not None:
+        project = supervisor.snapshot().get("project") or {}
+        data_dir = project.get("data") or middleware.data_dir
+    else:
+        data_dir = middleware.data_dir
+    os.makedirs(os.path.abspath(data_dir), exist_ok=True)
+    return os.path.join(os.path.abspath(data_dir), "doris.db")
+
+
+def _doris_demo_table_owned(session, conn) -> bool:
+    marker = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
+        (DORIS_DEMO_OWNER_TABLE,)).fetchone()
+    if marker is None:
+        return False
+    owner = conn.execute(
+        f"SELECT token FROM {DORIS_DEMO_OWNER_TABLE} WHERE database_name = ?",
+        (DORIS_DEMO_DATABASE,)).fetchone()
+    table = session.catalog.table(DORIS_DEMO_DATABASE, DORIS_DEMO_TABLE)
+    if owner is None or owner[0] != DORIS_DEMO_OWNER_TOKEN or table is None:
+        return False
+    expected = f"COMMENT '{DORIS_DEMO_OWNER_COMMENT}'"
+    return table["create_sql"].rstrip().rstrip(";").rstrip().endswith(expected)
+
+
+def _doris_seed(middleware):
+    path = _doris_path(middleware)
+    if os.path.exists(path):
+        conn = _sqlite(path)
+        session = DorisSession(conn)
+        try:
+            if DORIS_DEMO_DATABASE in session.catalog.list_databases():
+                tables = session.catalog.tables(DORIS_DEMO_DATABASE)
+                if (len(tables) != 1
+                        or not _doris_demo_table_owned(session, conn)):
+                    raise ApiError(
+                        f"数据库 {DORIS_DEMO_DATABASE} 含非示例数据；为保护数据，拒绝重建",
+                        status=409, code="DemoConflict")
+        finally:
+            session.close()
+    _doris_clear(middleware)
+    conn = _sqlite(path)
+    session = DorisSession(conn)
+    try:
+        if DORIS_DEMO_DATABASE in session.catalog.list_databases():
+            raise ApiError(
+                f"数据库 {DORIS_DEMO_DATABASE} 已存在且不归示例数据所有；为保护数据，拒绝覆盖",
+                status=409, code="DemoConflict")
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {DORIS_DEMO_OWNER_TABLE} ("
+            "database_name TEXT PRIMARY KEY, token TEXT NOT NULL)")
+        conn.execute("SAVEPOINT doris_demo_seed")
+        try:
+            session.execute(f"CREATE DATABASE {DORIS_DEMO_DATABASE}")
+            session.use_database(DORIS_DEMO_DATABASE)
+            session.execute(
+                f"CREATE TABLE {DORIS_DEMO_TABLE} (event_id BIGINT, category VARCHAR(32), "
+                f"amount DOUBLE) DUPLICATE KEY(event_id) "
+                f"COMMENT '{DORIS_DEMO_OWNER_COMMENT}'")
+            session.execute(
+                f"INSERT INTO {DORIS_DEMO_TABLE} VALUES "
+                "(1, 'detector', 13.6), (2, 'analysis', 42.0), (3, 'detector', 7.2)")
+            conn.execute(
+                f"INSERT INTO {DORIS_DEMO_OWNER_TABLE}(database_name, token) VALUES (?, ?)",
+                (DORIS_DEMO_DATABASE, DORIS_DEMO_OWNER_TOKEN))
+            conn.execute("RELEASE SAVEPOINT doris_demo_seed")
+        except Exception:
+            conn.execute("ROLLBACK TO SAVEPOINT doris_demo_seed")
+            conn.execute("RELEASE SAVEPOINT doris_demo_seed")
+            raise
+        return f"{DORIS_DEMO_DATABASE}.{DORIS_DEMO_TABLE}：3 条物理实验示例记录", 3
+    finally:
+        session.close()
+
+
+def _doris_clear(middleware):
+    path = _doris_path(middleware)
+    if not os.path.exists(path):
+        return "没有 doris.db，无需清理", 0
+    conn = _sqlite(path)
+    session = DorisSession(conn)
+    try:
+        if not _doris_demo_table_owned(session, conn):
+            return "没有由控制台创建的 Doris 示例，未清理任何数据", 0
+        removed = 0
+        conn.execute("SAVEPOINT doris_demo_clear")
+        try:
+            session.use_database(DORIS_DEMO_DATABASE)
+            session.execute(f"DROP TABLE {DORIS_DEMO_TABLE}")
+            removed += 1
+            if not session.catalog.tables(DORIS_DEMO_DATABASE):
+                session.execute(f"DROP DATABASE {DORIS_DEMO_DATABASE}")
+                removed += 1
+            conn.execute(
+                f"DELETE FROM {DORIS_DEMO_OWNER_TABLE} WHERE database_name = ?",
+                (DORIS_DEMO_DATABASE,))
+            conn.execute("RELEASE SAVEPOINT doris_demo_clear")
+        except Exception:
+            conn.execute("ROLLBACK TO SAVEPOINT doris_demo_clear")
+            conn.execute("RELEASE SAVEPOINT doris_demo_clear")
+            raise
+        return "清理控制台标记的 Doris 示例对象", removed
+    finally:
+        session.close()
+
+
 _SEEDERS = {
     "redis": _redis_seed,
     "mongo": _mongo_seed,
@@ -600,6 +714,7 @@ _SEEDERS = {
     "pgwire": _pgwire_seed,
     "mysql57": _mysql57_seed,
     "mysql80": _mysql80_seed,
+    "doris": _doris_seed,
     "vector": _vector_seed,
     "s3": _s3_seed,
     "kafka": _kafka_seed,
@@ -615,6 +730,7 @@ _CLEARERS = {
     "pgwire": _pgwire_clear,
     "mysql57": _mysql57_clear,
     "mysql80": _mysql80_clear,
+    "doris": _doris_clear,
     "vector": _vector_clear,
     "s3": _s3_clear,
     "kafka": _kafka_clear,

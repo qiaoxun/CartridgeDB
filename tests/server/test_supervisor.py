@@ -58,6 +58,28 @@ class SupervisorCase(unittest.TestCase):
     def reload(self):
         return load(self.config_path)
 
+    def test_doris_service_snapshot_defaults(self):
+        snapshot = self.sup.snapshot("alpha")
+        doris = next(item for item in snapshot["services"] if item["name"] == "doris")
+        self.assertEqual(doris["port"], 9030)
+        self.assertEqual(doris["dataFile"], "doris.db")
+        self.assertTrue(doris["console"])
+        self.assertFalse(doris["enabled"])
+        self.assertFalse(doris["running"])
+
+    def test_doris_start_stop_uses_project_database_file(self):
+        port = free_port()
+        snapshot = self.sup.start("doris", port=port, project="alpha", persist=True)
+        doris = next(item for item in snapshot["services"] if item["name"] == "doris")
+        self.assertTrue(doris["running"])
+        self.assertEqual(doris["port"], port)
+        self.assertEqual(doris["dataFile"], "doris.db")
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "alpha", "doris.db")))
+        snapshot = self.sup.stop("doris", project="alpha", persist=True)
+        doris = next(item for item in snapshot["services"] if item["name"] == "doris")
+        self.assertFalse(doris["running"])
+        self.assertTrue(closed(port))
+
     def test_start_stop_roundtrip_and_config(self):
         snapshot = self.sup.start("redis", project="alpha", persist=True)
         redis = next(item for item in snapshot["services"] if item["name"] == "redis")

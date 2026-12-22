@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-06",
+  "updated": "2026-12-15",
   "note": "能力状态：full=客户端可观察行为已覆盖；partial=核心可用但有明确边界；none=明确报错/未实现。tests 是进程内用例数，parity 是 tests/realenv 双目标用例数。",
   "middlewares": [
     {
@@ -305,6 +305,54 @@
       ]
     },
     {
+      "name": "doris",
+      "label": "Apache Doris (DorisCompat v1)",
+      "status": "partial",
+      "summary": "MySQL 文本协议的本地 Doris 子集；多逻辑库、Duplicate Key、分析 SQL 和 JSON 文本复合类型。",
+      "tests": 86,
+      "parity": 1,
+      "capabilities": [
+        {
+          "name": "协议连接与鉴权",
+          "status": "partial",
+          "note": "PyMySQL 文本协议已验证；9030 默认端口；本机默认无鉴权，非 loopback 必须配置非空密码的 mysql_native_password"
+        },
+        {
+          "name": "数据库与目录",
+          "status": "partial",
+          "note": "多个逻辑数据库共用项目 doris.db；SHOW/DESC/SHOW CREATE 与基础 information_schema"
+        },
+        {
+          "name": "表模型与 DDL",
+          "status": "partial",
+          "note": "Duplicate Key 不唯一；创建/删除/清空及基础列 ALTER；分区/分桶/副本仅解析、不模拟"
+        },
+        {
+          "name": "分析 SQL",
+          "status": "partial",
+          "note": "WHERE/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT 与常见聚合；基于 SQLite 执行"
+        },
+        {
+          "name": "复杂类型",
+          "status": "partial",
+          "note": "ARRAY/MAP/STRUCT/JSON 以 JSON 文本保存；支持基础访问；无 BITMAP/HLL"
+        },
+        {
+          "name": "控制台",
+          "status": "partial",
+          "note": "表/结构预览、只读 SQL、行数/字节/时间限制和带所有权标记的示例数据"
+        }
+      ],
+      "gaps": [
+        "服务端预处理语句、TLS、压缩",
+        "Stream Load、Unique/Aggregate Key、BITMAP/HLL",
+        "CTE、派生表子查询、UNION/INTERSECT/EXCEPT、窗口函数、通用事务",
+        "HAVING/ORDER BY 不支持比较被 COALESCE 等函数包裹的 DECIMAL 聚合别名",
+        "分布式存储、副本、分区管理、索引与 Rollup",
+        "完整 Doris catalog 与兼容发行版语义"
+      ]
+    },
+    {
       "name": "vector",
       "label": "Qdrant",
       "status": "full",
@@ -533,8 +581,8 @@
       "name": "ui",
       "label": "Web 控制台",
       "status": "full",
-      "summary": "ui/ 单页应用：离线 Lucide 图标、10 个中间件控制台、概览、性能监控、设置页、能力覆盖页。",
-      "tests": 52,
+      "summary": "ui/ 单页应用：离线 Lucide 图标、13 个中间件控制台、概览、性能监控、设置页、能力覆盖页。",
+      "tests": 71,
       "parity": 0,
       "capabilities": [
         {
@@ -555,7 +603,7 @@
         {
           "name": "示例数据（试跑）",
           "status": "full",
-          "note": "10 个中间件统一载入/清空，固定命名，只清示例数据"
+          "note": "13 个中间件统一载入/清空，固定命名，只清示例数据"
         },
         {
           "name": "Redis",
@@ -576,6 +624,11 @@
           "name": "Neo4j",
           "status": "full",
           "note": "标签/节点属性/Cypher；表格与力导向图谱双视图"
+        },
+        {
+          "name": "Apache Doris",
+          "status": "partial",
+          "note": "逻辑数据库、表结构与行预览、只读 SQL；仅供 DorisCompat v1 子集"
         },
         {
           "name": "S3 对象浏览器",

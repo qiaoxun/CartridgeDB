@@ -61,7 +61,7 @@ python scripts\build_release.py --no-smoke      :: 跳过启动冒烟
 5. 冒烟：用临时配置在随机端口启动 exe，检查
    - `/api/health` 返回 `ok`；
    - 首页与 `/assets/app.js`、`app.css`、`icons.js` 可访问；
-   - `/api/overview` 的 10 个中间件全部 `running`（同时验证 hidden-import）；
+   - `/api/overview` 的 11 个中间件全部 `running`（同时验证 hidden-import）；
    - `/api/completeness` 能读到随包 `docs/completeness.json`；
    - 结束后用 `taskkill /T` 结束 onefile 的引导进程与子进程，清理临时目录。
 
@@ -113,7 +113,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-CI 里同样会跑 10 个中间件全部启动的冒烟测试；失败就不会发布。
+CI 里同样会跑 11 个中间件全部启动的冒烟测试；失败就不会发布。
 
 ## 8. 常见问题
 

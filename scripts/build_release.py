@@ -47,9 +47,9 @@ from server.version import __version__ as CURRENT_VERSION  # noqa: E402
 
 HIDDEN_IMPORTS = (
     "server.redis", "server.mongo", "server.es", "server.neo4j",
-    "server.pgwire", "server.vector", "server.s3", "server.kafka",
+    "server.pgwire", "server.mysql", "server.doris", "server.vector", "server.s3", "server.kafka",
     "server.mqtt", "server.nacos", "server.console",
-    "server.console.api", "server.console.demo", "server.console.metrics",
+    "server.console.api", "server.console.doris", "server.console.demo", "server.console.metrics",
 )
 
 _SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$")
@@ -178,7 +178,7 @@ def _terminate_tree(proc: subprocess.Popen) -> None:
 
 def smoke_test(exe: Path) -> None:
     """起一个只开 UI 的临时配置，验证 exe 能启动并服务页面。"""
-    services = ("redis", "mongo", "es", "neo4j", "pgwire", "vector",
+    services = ("redis", "mongo", "es", "neo4j", "pgwire", "vector", "doris",
                 "s3", "kafka", "mqtt", "nacos")
     used: set[int] = set()
     def next_port() -> int:
@@ -245,7 +245,7 @@ def smoke_test(exe: Path) -> None:
                         f"http://127.0.0.1:{port}{asset}", timeout=3) as response:
                     if response.status != 200 or len(response.read()) < 500:
                         raise RuntimeError(f"静态资源异常：{asset}（ui/ 可能没打进去）")
-            # UI 是先起的，服务是随后逐个起的：轮询到 10 个都 running 为止。
+            # UI 是先起的，服务是随后逐个起的：轮询到 11 个都 running 为止。
             running = 0
             overview_deadline = time.monotonic() + 20
             while time.monotonic() < overview_deadline:

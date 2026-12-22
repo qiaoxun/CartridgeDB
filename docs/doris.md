@@ -1,0 +1,109 @@
+# Apache Doris 兼容服务（DorisCompat v1）
+
+SQLiteAnything 提供一个本地 Doris 兼容子集，使用 MySQL 文本协议监听端口 **9030**，数据存入每个项目自己的 `data/<项目>/doris.db`。它不是 Doris 集群，也不包含 FE/BE、分布式存储、Stream Load 或完整的 Doris SQL 引擎。DorisCompat 服务要求 **Python 3.11+**，以便在 SQLite 边界强制单值长度上限。
+
+Doris 的 MySQL 协议查询端口默认是 9030；客户端连接示例见 [Doris 官方连接文档](https://doris.apache.org/docs/4.x/connection-integration/mysql-proto/)。
+
+## 1. 启动与连接
+
+在设置页「服务与端口」启动 Apache Doris 服务，或在配置中启用自启动：
+
+```jsonc
+{
+  "projects": [{
+    "id": "default",
+    "name": "默认项目",
+    "data": "data",
+    "services": {
+      "doris": { "enabled": true, "port": 9030 }
+    }
+  }]
+}
+```
+
+PyMySQL 示例：
+
+```python
+import pymysql
+
+conn = pymysql.connect(
+    host="127.0.0.1", port=9030, user="root", password="",
+    charset="utf8mb4", autocommit=True,
+)
+try:
+    with conn.cursor() as cur:
+        cur.execute("CREATE DATABASE analytics")
+        cur.execute("USE analytics")
+        cur.execute(
+            "CREATE TABLE events (event_id BIGINT, category VARCHAR(32), amount DOUBLE) "
+            "DUPLICATE KEY(event_id) DISTRIBUTED BY HASH(event_id) BUCKETS 2")
+        cur.executemany(
+            "INSERT INTO events VALUES (%s, %s, %s)",
+            [(1, "beam", 13.6), (2, "analysis", 42.0)])
+        cur.execute("SELECT category, SUM(amount) FROM events GROUP BY category")
+        print(cur.fetchall())
+finally:
+    conn.close()
+```
+
+示例使用 `autocommit=True`。首版不模拟 `AUTOCOMMIT=0`、`BEGIN`、`COMMIT` 或 `ROLLBACK`；数据语句各自执行。不要依赖 Python 连接关闭时回滚尚未提交的修改。
+
+安装了 MySQL 命令行客户端时，可以连接并执行文本 SQL：
+
+```bash
+mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
+```
+
+服务通过 MySQL 协议发送版本串 `5.7.99-DorisCompat-v1-...`，以兼容会解析数值版本前缀的 MySQL 客户端；它不表示兼容某个完整 Doris 或 MySQL 发行版。`SELECT VERSION()` 返回 DorisCompat 标识。
+
+## 2. 配置与安全
+
+默认只监听 `127.0.0.1`，默认不鉴权。Doris 配置与项目共用全局 `server.bind`；若绑定到非 loopback 地址，Doris 必须设置带非空密码的 `auth`：
+
+```jsonc
+"doris": {
+  "enabled": true,
+  "port": 9030,
+  "auth": "root:change-me"
+}
+```
+
+服务仅支持 `mysql_native_password` 风格的单用户鉴权，不提供用户/角色/GRANT、TLS 或压缩。控制台没有登录鉴权，也应保持本机监听。不要把协议端口或控制台暴露到不可信网络。数据库、表和列标识符上限为 256 UTF-8 字节。
+
+## 3. DorisCompat v1 支持范围
+
+### 数据库与表
+
+- 多个逻辑数据库共存在一个项目的 `doris.db` 中；不同项目使用不同文件。
+- 支持 `CREATE/DROP DATABASE`、`SHOW DATABASES`、`USE`。未选库时访问未限定表名返回错误。
+- 支持 `DUPLICATE KEY` 表。键列会保留在元数据中，但不作为唯一约束；重复键行都保留。
+- 支持 `CREATE/DROP/TRUNCATE TABLE`、添加/删除/重命名列。
+- 支持常见 `ENGINE=OLAP`、`DISTRIBUTED BY ... BUCKETS ...`、`PARTITION BY RANGE ...` 和 `PROPERTIES(...)` 建表选项的语法解析；这些物理设置不会在 SQLite 中生效。
+
+### 查询与类型
+
+- `SELECT` 支持 `WHERE`、常见 JOIN、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`，以及 `database.table.column` 限定列名。
+- 字符串字面量按常见 MySQL 反斜杠转义解码；
+- 常用聚合：`COUNT`、`COUNT(DISTINCT ...)`、`SUM`、`AVG`、`MIN`、`MAX`。
+- 支持常见整数、浮点、DECIMAL（最大精度 38）、布尔、字符、日期/时间类型；不支持的类型会明确报错。
+- ARRAY、MAP、STRUCT 和 JSON 以 JSON 文本保存。基础操作包括数组下标（ARRAY 从 1 开始，JSON 路径下标从 0 开始）、`ARRAY_CONTAINS`、`ARRAY_LENGTH`、`SIZE`、Map 下标、一级 Struct 字段访问、`JSON_EXTRACT`、`GET_JSON_INT`、`GET_JSON_STRING`。
+- 支持 `SHOW TABLES`、`SHOW COLUMNS`、`DESC`、`SHOW CREATE TABLE`，以及基础的 `information_schema.tables` 和 `information_schema.columns` 查询。
+
+服务端预处理语句 `COM_STMT_*` 会明确返回不支持错误。每条 SQL 最多 4,096 个词法单元，圆括号最多嵌套 32 层；DECIMAL 聚合右侧比较的字符扫描每条语句最多 4 Mi 字符；超限会明确报错，以限制解析耗时和内存。未实现语法不会静默假装成功。协议握手/认证包最多 64 KiB，响应需在 5 秒内收完；命令空闲 8 小时后关闭；命令包从首字节开始需在 10 秒内收完。协议 SQL 单条最多 1 MiB，控制台 SQL 单条最多 16 KiB；协议查询单次最多 100,000 行、响应 16 MiB、单值/单行 8 MiB，并有 30 秒执行限制；SHOW/DESC 结果也遵守行数和字节上限。控制台查询只允许只读语句，SQL 结果和序列化后的 JSON 响应各不超过 4 MiB，最多返回 500 行，并有 5 秒执行限制；概览页最多列出 500 个数据库和 500 张表。含筛选、连接、分组、排序、计算表达式或重复投影列的有界查询最多返回 4 列，按 8 MiB 单值上限，单行结果值最多约 32 MiB；单表无复杂子句的直接投影（包括 `SELECT *`）受 SQLite 的 8 MiB 单行上限约束。超出响应预算的行会截断而不保留。information_schema 的本地快照最多 100,000 行 / 64 MiB。
+
+## 4. 明确不支持
+
+- Unique Key、Aggregate Key、BITMAP、HLL。
+- Stream Load、分区管理、分桶/副本实际分布、索引、Rollup、物化视图。
+- CTE、派生表子查询、UNION / INTERSECT / EXCEPT、窗口函数、通用事务、服务端预处理语句、TLS、压缩、完整系统变量与完整 catalog。
+- DECIMAL 聚合比较只支持数值/字符串字面量；`50 + 1` 等运算式及函数包裹的聚合会明确报错。HAVING / ORDER BY 中暂不支持比较 `COALESCE` 等标量函数包裹的聚合别名。
+- `LIKE` 模式仅支持字符串字面量；动态模式及反斜杠转义 `%` / `_` 的写法会明确报错。
+- Doris FE/BE 集群能力、分布式查询、高可用、生产级吞吐。
+
+项目定位是本地开发、测试和演示替身。以万级行数据为目标，性能脚本只报告环境和结果，不设硬性延迟门槛。
+
+## 5. 测试与控制台
+
+协议、目录隔离、SQL、类型、元数据与错误路径测试位于 `tests/doris/`；PyMySQL 子进程 E2E 位于 `tests/e2e/test_doris.py`。如果本机安装了 `mysql` 命令行客户端，另有可选客户端测试。`tests/console/test_doris.py` 覆盖表预览、只读查询和示例清理保护。
+
+控制台 Doris 页面提供逻辑数据库选择、表结构和数据预览、只读 SQL 试跑以及示例数据。真实 Doris 对照环境和 10k 行基准为可选任务，不属于默认测试启动依赖。

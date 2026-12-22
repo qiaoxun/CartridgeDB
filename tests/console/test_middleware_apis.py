@@ -20,7 +20,8 @@ class DataConsoleCase(unittest.TestCase):
 
     def test_static_pages_exist(self):
         for path in ("/redis/index.js", "/mongo/index.js", "/es/index.js",
-                     "/neo4j/index.js", "/kafka/index.js", "/mysql/index.js"):
+                     "/neo4j/index.js", "/kafka/index.js", "/mysql/index.js",
+                     "/doris/index.js"):
             status, headers, body = self.server.request("GET", path)
             self.assertEqual(status, 200, path)
             self.assertIn("text/javascript", headers["content-type"], path)
