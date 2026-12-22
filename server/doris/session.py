@@ -18,6 +18,29 @@ INFORMATION_SCHEMA = "information_schema"
 MAX_SQLITE_VALUE_BYTES = 8 * 1024 * 1024
 MAX_INFORMATION_SCHEMA_ROWS = 100_000
 MAX_INFORMATION_SCHEMA_BYTES = 64 * 1024 * 1024
+_MIN_LARGEINT = -(1 << 127)
+_MAX_LARGEINT = (1 << 127) - 1
+
+
+def _largeint_valid(value) -> int:
+    if value is None or isinstance(value, bool):
+        return int(value is None)
+    text = str(value)
+    if not re.fullmatch(r"[+-]?[0-9]{1,39}", text):
+        return 0
+    try:
+        number = int(text)
+    except ValueError:
+        return 0
+    return int(_MIN_LARGEINT <= number <= _MAX_LARGEINT)
+
+
+def _largeint_compare(left: str, right: str) -> int:
+    try:
+        first, second = int(left), int(right)
+        return (first > second) - (first < second)
+    except (TypeError, ValueError):
+        return (left > right) - (left < right)
 
 
 DEFAULT_TIMEZONE_OFFSET = "+08:00"
@@ -308,6 +331,9 @@ class DorisSession:
         conn.create_aggregate("DORIS_DECIMAL_SUM", 1, _DecimalSum)
         conn.create_aggregate("DORIS_DECIMAL_AVG", 1, _DecimalAverage)
         conn.create_collation("DORIS_DECIMAL", _decimal_compare)
+        conn.create_collation("DORIS_LARGEINT", _largeint_compare)
+        conn.create_function("DORIS_LARGEINT_VALID", 1, _largeint_valid,
+                             deterministic=True)
         conn.execute(
             "CREATE TEMP TABLE IF NOT EXISTS _doris_info_tables ("
             "TABLE_SCHEMA TEXT, TABLE_NAME TEXT, TABLE_TYPE TEXT, ENGINE TEXT, TABLE_ROWS INTEGER)")

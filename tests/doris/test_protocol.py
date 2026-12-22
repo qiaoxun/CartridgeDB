@@ -476,6 +476,33 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_wider_types_have_prepared_result_metadata(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE emulated (id INT, wide LARGEINT, "
+                    "amount DECIMAL256(76,8), payload JSONB, clock TIMEV2(6)) "
+                    "DUPLICATE KEY(id)")
+                large = "170141183460469231731687303715884105727"
+                amount = "12345678901234567890123456789012345678901234567890.12345678"
+                client.query(
+                    f"INSERT INTO emulated VALUES (1, {large}, {amount}, "
+                    "'{\"n\":1}', '12:34:56.123456')")
+                statement_id, _ = client.prepare(
+                    "SELECT wide, amount, payload, clock FROM emulated WHERE id = ?")
+                self.assertEqual(client.prepared_result_metadata, [
+                    ("wide", wire.MYSQL_TYPE_VAR_STRING),
+                    ("amount", wire.MYSQL_TYPE_NEWDECIMAL),
+                    ("payload", wire.MYSQL_TYPE_VAR_STRING),
+                    ("clock", wire.MYSQL_TYPE_VAR_STRING)])
+                result = client.execute(statement_id, [1])
+                self.assertEqual(result.rows, [[large, amount, '{"n":1}', "12:34:56.123456"]])
+            finally:
+                client.close()
+
     def test_empty_select_result_keeps_declared_column_type(self) -> None:
         with DorisServer() as server:
             client = server.connect()

@@ -309,7 +309,7 @@
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
       "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、日期时间与字符串函数、MurmurHash3、有边界的原子 MODIFY COLUMN。",
-      "tests": 207,
+      "tests": 208,
       "parity": 1,
       "capabilities": [
         {

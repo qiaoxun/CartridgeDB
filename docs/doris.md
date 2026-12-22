@@ -100,6 +100,10 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 - 日期时间：`NOW()`、`CURRENT_TIMESTAMP` / `CURRENT_TIMESTAMP()`、`FROM_UNIXTIME(seconds[, format])`、`TIMESTAMPDIFF(unit, start, end)`、`TIMESTAMPADD(unit, amount, datetime)`、Doris 参数顺序 `DATE_TRUNC(datetime, unit)`。单位仅支持 SECOND、MINUTE、HOUR、DAY、WEEK、MONTH、QUARTER；月份加法在目标月末截断，周从周一开始。`FROM_UNIXTIME` 的 format 使用 MySQL 子集 `%Y %y %m %c %d %e %H %k %h %I %l %i %s %S %f %p %T %r %%`，不支持的格式指令返回 `NULL`。无效/超出 Python datetime 范围的输入和 NULL 参数返回 `NULL`。
 - `NOW()` 与 current timestamp 在每条 SQL 执行开始时取一次时间，同一语句所有调用相同，精度为整秒；Unix 时间和 `TIMESTAMPADD` 按配置偏移产生 Doris 风格无时区后缀的墙上时间字符串，保留非零微秒。`DATE_TRUNC(..., SECOND)` 会去掉小数秒。`TIMESTAMPDIFF` 对 SECOND 到 WEEK 按完整经过单位向零截断，MONTH/QUARTER 按完整日历月计算。
 - 支持常见整数、浮点、DECIMAL（最大精度 38）、布尔、字符、日期/时间类型；不支持的类型会明确报错。
+- `LARGEINT`、`JSONB`、`IPV4`、`IPV6`、`VARIANT`、`TIMEV2` 和 `DECIMAL32/64/128/256` 保留声明类型、精度/小数位和 NULL 属性，catalog 元数据在重启和支持的 ALTER 后保留。它们都使用 SQLite `TEXT` 存储；DECIMAL 另使用 `DORIS_DECIMAL` 数值比较排序规则，数值型 INSERT 字面量先以原始十进制文本保存。LARGEINT 使用本地检查函数验证每次写入的值落在有符号 128 位范围内，并以数值排序规则比较/排序；涉及 LARGEINT 或 DECIMAL 列的算术表达式明确报不支持，避免静默转为 SQLite 浮点数。
+- `DECIMAL32`、`DECIMAL64`、`DECIMAL128`、`DECIMAL256` 声明精度上限分别为 9、18、38、76，声明 scale 不能大于 precision；`TIMEV2` 声明小数秒精度范围为 0–6。SQLite 不强制这些 DECIMAL 的每个值符合声明精度/scale，也不模拟宽度溢出或自动舍入；`SUM`/`AVG` 使用本地高精度十进制聚合，但其他 Doris DECIMAL 运算仍有限制。
+- `JSONB`、`VARIANT`、`IPV4`、`IPV6` 和 `TIMEV2` 仅以文本保存，不提供 JSONB 二进制格式、VARIANT 动态类型、IP 地址族/格式校验或规范化、TIMEV2 值范围/格式校验和专用运算。JSONB/VARIANT 不自动校验或规范化 JSON。上述类型名用于元数据兼容，不表示 SQLite 原生实现其 Doris 语义。
+- `HLL`、`BITMAP` 和 `QUANTILE_STATE` 仍明确拒绝，留待 Task 6.1。
 - ARRAY、MAP、STRUCT 和 JSON 以 JSON 文本保存。基础操作包括数组下标（ARRAY 从 1 开始，JSON 路径下标从 0 开始）、`ARRAY_CONTAINS`、`ARRAY_LENGTH`、`SIZE`、Map 下标、一级 Struct 字段访问、`JSON_EXTRACT`、`GET_JSON_INT`、`GET_JSON_STRING`。
 - 支持 `SHOW TABLES`、`SHOW COLUMNS`、`DESC`、`SHOW CREATE TABLE`，以及基础的 `information_schema.tables` 和 `information_schema.columns` 查询。
 

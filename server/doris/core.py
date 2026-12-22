@@ -678,7 +678,9 @@ def _column_type(rows: list[tuple], index: int, declared_type: str | None = None
             return wire.MYSQL_TYPE_FLOAT
         if base == "DOUBLE":
             return wire.MYSQL_TYPE_DOUBLE
-        if base in {"DECIMAL", "DECIMALV2", "DECIMALV3", "NUMERIC"}:
+        if base in {
+                "DECIMAL", "DECIMALV2", "DECIMALV3", "DECIMAL32", "DECIMAL64",
+                "DECIMAL128", "DECIMAL256", "NUMERIC"}:
             return wire.MYSQL_TYPE_NEWDECIMAL
         if base in {"BINARY", "VARBINARY", "BLOB", "TINYBLOB",
                     "MEDIUMBLOB", "LONGBLOB"}:

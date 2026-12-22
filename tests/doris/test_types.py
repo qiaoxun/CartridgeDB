@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 
 from server.doris.session import DorisError, DorisSession
 from server.doris.sql import _rewrite_decimal_comparison_literals
@@ -233,8 +235,182 @@ class DorisTypeTest(unittest.TestCase):
                 "FROM grouped_amounts GROUP BY category ORDER BY total DESC")
         self.assertEqual(wrapped_order.exception.code, 1235)
 
+    def test_wider_type_declarations_preserve_metadata_across_reopen_and_alter(self) -> None:
+        declarations = (
+            "wide LARGEINT NOT NULL, payload JSONB, address4 IPV4, address6 IPV6, "
+            "dynamic VARIANT, clock TIMEV2(6), d32 DECIMAL32(9,2), "
+            "d64 DECIMAL64(18,4), d128 DECIMAL128(38,8), "
+            "d256 DECIMAL256(70,10)")
+        expected_types = [
+            "LARGEINT", "JSONB", "IPV4", "IPV6", "VARIANT", "TIMEV2(6)",
+            "DECIMAL32(9,2)", "DECIMAL64(18,4)", "DECIMAL128(38,8)",
+            "DECIMAL256(76,10)"]
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "types.db"
+            session = DorisSession(sqlite3.connect(database_path, isolation_level=None))
+            session.execute("CREATE DATABASE analytics")
+            session.execute("USE analytics")
+            session.execute(
+                f"CREATE TABLE declarations (id INT, {declarations}) "
+                "DUPLICATE KEY(id)")
+            session.execute(
+                "ALTER TABLE declarations MODIFY COLUMN d256 DECIMAL256(76,10)")
+            session.close()
+
+            reopened = DorisSession(sqlite3.connect(database_path, isolation_level=None))
+            reopened.execute("USE analytics")
+            record = reopened.catalog.table("analytics", "declarations")
+            self.assertIsNotNone(record)
+            assert record is not None
+            self.assertEqual([column["type"] for column in record["columns"][1:]],
+                             [*expected_types[:-1], "DECIMAL256(76,10)"])
+            self.assertFalse(record["columns"][1]["nullable"])
+            self.assertEqual(
+                [row[1] for row in reopened.execute("DESC declarations").rows[1:]],
+                [*expected_types[:-1], "DECIMAL256(76,10)"])
+            self.assertEqual(
+                reopened.execute(
+                    "SELECT COLUMN_TYPE, IS_NULLABLE FROM information_schema.columns "
+                    "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='declarations' "
+                    "AND COLUMN_NAME='wide'").rows,
+                [("LARGEINT", "NO")])
+            reopened.execute(
+                "INSERT INTO declarations (id, wide) VALUES "
+                "(1, 170141183460469231731687303715884105727)")
+            self.assertEqual(reopened.execute(
+                "SELECT wide FROM declarations ORDER BY wide").rows,
+                [("170141183460469231731687303715884105727",)])
+            with self.assertRaises(DorisError):
+                reopened.execute(
+                    "INSERT INTO declarations (id, wide) VALUES "
+                    "(2, '170141183460469231731687303715884105728')")
+            reopened.execute("ALTER TABLE declarations ADD COLUMN extra IPV6")
+            extra = reopened.catalog.table("analytics", "declarations")["columns"][-1]
+            self.assertEqual(extra["type"], "IPV6")
+            self.assertTrue(extra["nullable"])
+            reopened.close()
+
+    def test_wider_types_use_explicit_text_affinity_and_decimal_precision_limits(self) -> None:
+        self.session.execute(
+            "CREATE TABLE wider (id INT, large LARGEINT, jsonb JSONB, address IPV6, "
+            "variant VARIANT, clock TIMEV2(3), small DECIMAL32(9,2), "
+            "wide DECIMAL256(76,2)) DUPLICATE KEY(id)")
+        record = self.session.catalog.table("analytics", "wider")
+        assert record is not None
+        actual = self.conn.execute(
+            f"PRAGMA table_info(\"{record['physical']}\")").fetchall()
+        self.assertEqual([row[2] for row in actual[1:]], ["TEXT"] * 7)
+        physical_sql = self.conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (record["physical"],)).fetchone()[0]
+        self.assertEqual(physical_sql.count("COLLATE DORIS_DECIMAL"), 2)
+
+        precise = "12345678901234567890123456789012345678901234567890123456789012345678901234.56"
+        self.session.execute(
+            "INSERT INTO wider (id, large, jsonb, address, variant, clock, small, wide) "
+            "VALUES (1, '170141183460469231731687303715884105727', '{\"x\":1}', "
+            "'2001:db8::1', '{\"a\":[1,2]}', '12:34:56.123', '9999999.99', "
+            f"{precise})")
+        self.assertEqual(self.session.execute(
+            "SELECT large, jsonb, address, variant, clock, wide FROM wider").rows,
+            [("170141183460469231731687303715884105727", '{"x":1}', "2001:db8::1",
+              '{"a":[1,2]}', "12:34:56.123", precise)])
+        self.assertEqual(self.session.execute("SELECT SUM(wide) FROM wider").rows,
+                         [(precise,)])
+
+        for declaration in (
+                "DECIMAL32(10,2)", "DECIMAL64(19,2)", "DECIMAL128(39,2)",
+                "DECIMAL256(77,2)", "DECIMAL32(9,10)", "TIMEV2(7)",
+                f"DECIMAL256({'9' * 5000},0)", f"TIMEV2({'9' * 5000})"):
+            with self.subTest(declaration=declaration):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(
+                        f"CREATE TABLE invalid_type (id INT, value {declaration}) "
+                        "DUPLICATE KEY(id)")
+                self.assertEqual(raised.exception.code, 1235)
+
+    def test_largeint_numeric_literals_are_preserved_and_range_checked(self) -> None:
+        self.session.execute(
+            "CREATE TABLE large_values (id INT, value LARGEINT) DUPLICATE KEY(id)")
+        maximum = "170141183460469231731687303715884105727"
+        minimum = "-170141183460469231731687303715884105728"
+        self.session.execute(
+            f"INSERT INTO large_values VALUES (1, {maximum}), (8, {minimum})")
+        self.assertEqual(self.session.execute(
+            "SELECT value FROM large_values WHERE id IN (1, 8) ORDER BY value").rows,
+            [(minimum,), (maximum,)])
+        self.session.execute("DELETE FROM large_values WHERE id = 8")
+        self.assertEqual(self.session.execute(
+            "SELECT value FROM large_values").rows, [(maximum,)])
+        self.session.execute("INSERT INTO large_values VALUES (2, 2), (3, 10)")
+        self.assertEqual(self.session.execute(
+            "SELECT value FROM large_values ORDER BY value").rows,
+            [("2",), ("10",), (maximum,)])
+        self.assertEqual(self.session.execute(
+            "SELECT value FROM large_values WHERE value > 2 ORDER BY value").rows,
+            [("10",), (maximum,)])
+        inserted_select = "170141183460469231731687303715884105726"
+        self.session.execute(
+            f"INSERT INTO large_values SELECT 4, {inserted_select}")
+        updated = "170141183460469231731687303715884105725"
+        self.session.execute(
+            f"UPDATE large_values SET value = {updated} WHERE id = 2")
+        self.assertEqual(self.session.execute(
+            "SELECT value FROM large_values WHERE id IN (2, 4) ORDER BY value").rows,
+            [(updated,), (inserted_select,)])
+
+        invalid = "170141183460469231731687303715884105728"
+        statements = (
+            f"INSERT INTO large_values VALUES (4, '{invalid}')",
+            f"INSERT INTO large_values SELECT 5, {invalid}",
+            f"UPDATE large_values SET value = '{invalid}' WHERE id = 2",
+        )
+        for statement in statements:
+            with self.subTest(statement=statement[:40]):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(statement)
+                self.assertEqual(raised.exception.code, 1264)
+        with self.assertRaises(DorisError) as bound:
+            self.session.execute(
+                "INSERT INTO large_values VALUES (6, ?)", parameters=(invalid,))
+        self.assertEqual(bound.exception.code, 1264)
+
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                f"INSERT INTO large_values VALUES (7, {invalid})")
+        self.assertEqual(raised.exception.code, 1264)
+
+    def test_wider_type_prepared_result_inference(self) -> None:
+        self.session.execute(
+            "CREATE TABLE inferred (id INT, large LARGEINT, jsonb JSONB, "
+            "clock TIMEV2(6), amount DECIMAL256(76,8)) DUPLICATE KEY(id)")
+        from server.doris.sql import describe_select
+        described = describe_select(
+            self.session, "SELECT large, jsonb, clock, amount FROM inferred", 0)
+        self.assertEqual(described.column_types,
+                         ["LARGEINT", "JSONB", "TIMEV2(6)", "DECIMAL256(76,8)"])
+
+    def test_exact_numeric_arithmetic_is_rejected_instead_of_rounded(self) -> None:
+        self.session.execute(
+            "CREATE TABLE exact_values (id INT, large_value LARGEINT, "
+            "decimal_value DECIMAL256(76,20)) DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO exact_values VALUES "
+            "(1, 170141183460469231731687303715884105727, "
+            "123456789012345678901234567890.12345678901234567890)")
+        for statement in (
+            "SELECT large_value + 1 FROM exact_values WHERE id = 1",
+            "SELECT decimal_value + 0 FROM exact_values WHERE id = 1",
+            ("SELECT (analytics.exact_values.decimal_value) + 0 "
+             "FROM analytics.exact_values WHERE id = 1"),
+        ):
+            with self.subTest(statement=statement):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(statement)
+                self.assertEqual(raised.exception.code, 1235)
+
     def test_unknown_and_unrepresentable_numeric_types_are_rejected(self) -> None:
-        for type_name in ("MADEUP", "LARGEINT", "BIGINT UNSIGNED"):
+        for type_name in ("MADEUP", "BIGINT UNSIGNED"):
             with self.subTest(type_name=type_name):
                 with self.assertRaises(DorisError) as raised:
                     self.session.execute(
@@ -249,8 +425,8 @@ class DorisTypeTest(unittest.TestCase):
                 "DUPLICATE KEY(values_array)")
         self.assertEqual(raised.exception.code, 1235)
 
-    def test_bitmap_and_hll_columns_are_rejected(self) -> None:
-        for type_name in ("BITMAP", "HLL"):
+    def test_bitmap_hll_and_quantile_state_columns_are_rejected(self) -> None:
+        for type_name in ("BITMAP", "HLL", "QUANTILE_STATE"):
             with self.subTest(type_name=type_name):
                 with self.assertRaises(DorisError) as raised:
                     self.session.execute(

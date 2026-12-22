@@ -21,7 +21,14 @@ MAX_IDENTIFIER_BYTES = 256
 MAX_SQL_NESTING = 32
 MAX_SQL_TOKENS = 4096
 MAX_DECIMAL_REWRITE_WORK_CHARS = 4 * 1024 * 1024
-_DECIMAL_TYPES = {"DECIMAL", "DECIMALV2", "DECIMALV3", "NUMERIC"}
+_DECIMAL_TYPES = {
+    "DECIMAL", "DECIMALV2", "DECIMALV3", "DECIMAL32", "DECIMAL64",
+    "DECIMAL128", "DECIMAL256", "NUMERIC",
+}
+_DECIMAL_PRECISION_LIMITS = {
+    "DECIMAL32": 9, "DECIMAL64": 18, "DECIMAL128": 38,
+    "DECIMAL256": 76,
+}
 _AUTO_INCREMENT_INTEGER_TYPES = {
     "TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "INT1", "INT2",
     "INT4", "INT8", "YEAR",
@@ -831,17 +838,19 @@ def _compatible_modify_type(old_type: str, new_type: str) -> bool:
     old_string = re.fullmatch(r"(?is)(CHAR|VARCHAR)\s*\(\s*(\d+)\s*\)", old_type)
     new_string = re.fullmatch(r"(?is)(CHAR|VARCHAR)\s*\(\s*(\d+)\s*\)", new_type)
     if old_string and new_string and old_string.group(1).upper() == new_string.group(1).upper():
-        return int(new_string.group(2)) >= int(old_string.group(2))
+        old_width = old_string.group(2).lstrip("0") or "0"
+        new_width = new_string.group(2).lstrip("0") or "0"
+        return (len(new_width), new_width) >= (len(old_width), old_width)
     if (old_root == "VARCHAR" and new_root in {"STRING", "TEXT"}
             or old_root in {"STRING", "TEXT"} and new_root in {"STRING", "TEXT"}):
         return True
 
     old_decimal = re.fullmatch(
-        r"(?is)(DECIMALV?[23]?|NUMERIC)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)",
-        old_type)
+        r"(?is)(DECIMAL(?:V[23]?|32|64|128|256)?|NUMERIC)"
+        r"\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", old_type)
     new_decimal = re.fullmatch(
-        r"(?is)(DECIMALV?[23]?|NUMERIC)\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)",
-        new_type)
+        r"(?is)(DECIMAL(?:V[23]?|32|64|128|256)?|NUMERIC)"
+        r"\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)", new_type)
     if (old_decimal and new_decimal
             and old_decimal.group(1).upper() == new_decimal.group(1).upper()):
         old_precision, old_scale = int(old_decimal.group(2)), int(old_decimal.group(3))
@@ -863,6 +872,9 @@ def _rebuild_modified_table(session: DorisSession, record: TableMetadata,
             definition += " NOT NULL"
         if column["default"] is not None:
             definition += f" DEFAULT {column['default']}"
+        if _type_root(column["type"]) == "LARGEINT":
+            quoted_name = _quote(column["name"])
+            definition += f" CHECK (DORIS_LARGEINT_VALID({quoted_name}) = 1)"
         definitions.append(definition)
     if record["key_model"] == "UNIQUE":
         definitions.append(
@@ -976,6 +988,9 @@ def _parse_columns(text: str) -> tuple[list[ColumnMetadata], list[str]]:
             definition += " NOT NULL"
         if default is not None:
             definition += f" DEFAULT {default}"
+        if _type_root(type_name) == "LARGEINT":
+            quoted_name = _quote(name)
+            definition += f" CHECK (DORIS_LARGEINT_VALID({quoted_name}) = 1)"
         definitions.append(definition)
     if not metadata:
         raise DorisError("表至少需要一列", code=1064, sqlstate="42000")
@@ -1139,11 +1154,14 @@ def _sqlite_type(type_name: str) -> str:
     integer_types = {"TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT",
                      "BOOLEAN", "BOOL", "YEAR", "INT1", "INT2", "INT4", "INT8"}
     float_types = {"FLOAT", "DOUBLE", "REAL"}
-    decimal_types = {"DECIMAL", "DECIMALV2", "DECIMALV3", "NUMERIC"}
-    text_types = {"CHAR", "VARCHAR", "STRING", "TEXT", "DATE", "DATEV2",
-                  "DATETIME", "DATETIMEV2", "TIME", "JSON"}
+    decimal_types = _DECIMAL_TYPES
+    text_types = {
+        "CHAR", "VARCHAR", "STRING", "TEXT", "DATE", "DATEV2",
+        "DATETIME", "DATETIMEV2", "TIME", "TIMEV2", "JSON", "JSONB",
+        "IPV4", "IPV6", "VARIANT", "LARGEINT",
+    }
     complex_types = {"ARRAY", "MAP", "STRUCT"}
-    if base in {"BITMAP", "HLL", "LARGEINT", "AGG_STATE", "QUANTILE_STATE"}:
+    if base in {"BITMAP", "HLL", "AGG_STATE", "QUANTILE_STATE"}:
         raise DorisError(f"DorisCompat v1 不支持 {base} 类型", code=1235,
                          sqlstate="42000")
     if base in complex_types:
@@ -1156,14 +1174,37 @@ def _sqlite_type(type_name: str) -> str:
     if base in float_types:
         return "REAL"
     if base in decimal_types:
-        precision = re.search(r"\((\d+)(?:\s*,\s*(\d+))?\)", type_name)
+        precision = re.fullmatch(
+            r"(?is)(?:DECIMAL(?:V[23]?|32|64|128|256)?|NUMERIC)"
+            r"\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\)", type_name)
+        if "(" in type_name and precision is None:
+            raise DorisError(f"DECIMAL 精度声明无效：{type_name}", code=1235,
+                             sqlstate="42000")
         if precision:
-            digits = int(precision.group(1))
-            scale = int(precision.group(2) or 0)
-            if digits > 38 or scale > digits:
+            precision_text = precision.group(1).lstrip("0") or "0"
+            scale_text = (precision.group(2) or "0").lstrip("0") or "0"
+            if len(precision_text) > 2 or len(scale_text) > 2:
+                raise DorisError(f"DECIMAL 精度超出 v1 范围：{type_name}", code=1235,
+                                 sqlstate="42000")
+            digits = int(precision_text)
+            scale = int(scale_text)
+            maximum = _DECIMAL_PRECISION_LIMITS.get(base, 38)
+            if digits < 1 or digits > maximum or scale > digits:
                 raise DorisError(f"DECIMAL 精度超出 v1 范围：{type_name}", code=1235,
                                  sqlstate="42000")
         return "TEXT COLLATE DORIS_DECIMAL"
+    if base == "TIMEV2":
+        fractional = re.fullmatch(r"(?is)TIMEV2\s*\(\s*(\d+)\s*\)", type_name)
+        if "(" in type_name:
+            fractional_digits = (fractional.group(1).lstrip("0")
+                                 if fractional is not None else "")
+            if (fractional is None or len(fractional_digits) > 1
+                    or int(fractional_digits or "0") > 6):
+                raise DorisError(f"TIMEV2 精度超出 v1 范围：{type_name}", code=1235,
+                                 sqlstate="42000")
+        return "TEXT"
+    if base == "LARGEINT":
+        return "TEXT COLLATE DORIS_LARGEINT"
     if base in text_types:
         return "TEXT"
     raise DorisError(f"DorisCompat v1 不支持列类型：{type_name}", code=1235,
@@ -1559,6 +1600,43 @@ def _update_statement_details(session: DorisSession, statement: str):
             selected, table_name, alias, record)
 
 
+def _rewrite_largeint_update_literals(session: DorisSession,
+                                      statement: str) -> str:
+    details = _update_statement_details(session, statement)
+    set_index, record = details[3], details[7]
+    tokens = _tokens(statement)
+    replacements = []
+    depth = 0
+    segment_start = set_index + 1
+    for index in range(segment_start, len(tokens) + 1):
+        token = tokens[index] if index < len(tokens) else None
+        if token is not None and token.value == "(":
+            depth += 1
+        elif token is not None and token.value == ")":
+            depth = max(0, depth - 1)
+        boundary = token is None or depth == 0 and (
+            token.value == "," or token.kind == "word"
+            and token.value.upper() in {"WHERE", "ORDER", "LIMIT"})
+        if not boundary:
+            continue
+        equals = next((candidate for candidate in range(segment_start, index)
+                       if tokens[candidate].value == "="), None)
+        if equals is not None and equals > segment_start:
+            column = _find_column(record["columns"], tokens[equals - 1].value)
+            if column is not None and _type_root(column["type"]) == "LARGEINT":
+                rhs = tokens[equals + 1:index]
+                if rhs:
+                    start, end = rhs[0].start, rhs[-1].end
+                    replacement = _largeint_literal_replacement(statement[start:end])
+                    if replacement is not None:
+                        replacements.append((start, end, replacement))
+        if token is not None and token.value == ",":
+            segment_start = index + 1
+        else:
+            break
+    return _apply_replacements(statement, replacements)
+
+
 def _rewrite_update_statement(session: DorisSession, statement: str) -> str:
     (target_start, _target_end, replacement_end, set_index,
      database, table_name, alias, record) = _update_statement_details(
@@ -1668,9 +1746,75 @@ def _rewrite_datetime_units(statement: str) -> str:
     return _apply_replacements(statement, replacements)
 
 
+def _reject_exact_numeric_arithmetic(session: DorisSession, statement: str) -> None:
+    tokens = _tokens(statement)
+    tables, aliases = _referenced_tables(session, statement)
+    exact_types = _DECIMAL_TYPES | {"LARGEINT"}
+    arithmetic = _DECIMAL_ARITHMETIC_OPERATORS
+    for index, token in enumerate(tokens):
+        if token.kind not in {"word", "identifier"}:
+            continue
+        end = index
+        type_name = None
+        if (index + 4 < len(tokens) and tokens[index + 1].value == "."
+                and tokens[index + 2].kind in {"word", "identifier"}
+                and tokens[index + 3].value == "."
+                and tokens[index + 4].kind in {"word", "identifier"}):
+            record = session.table_record(token.value, tokens[index + 2].value)
+            type_name = _column_type(record, tokens[index + 4].value)
+            end = index + 4
+        elif (index + 2 < len(tokens) and tokens[index + 1].value == "."
+              and tokens[index + 2].kind in {"word", "identifier"}):
+            record = aliases.get(token.value.casefold())
+            type_name = _column_type(record, tokens[index + 2].value)
+            end = index + 2
+        else:
+            type_name = _column_type_unqualified(tables, token.value)
+        if type_name is None or _type_root(type_name) not in exact_types:
+            continue
+        start = index
+        while True:
+            changed = False
+            if start > 0 and tokens[start - 1].value == "(":
+                depth = 0
+                for closing in range(start - 1, len(tokens)):
+                    if tokens[closing].value == "(":
+                        depth += 1
+                    elif tokens[closing].value == ")":
+                        depth -= 1
+                        if depth == 0:
+                            start, end = start - 1, max(end, closing)
+                            changed = True
+                            break
+            if end + 1 < len(tokens) and tokens[end + 1].value == ")":
+                depth = 0
+                for opening in range(end + 1, -1, -1):
+                    if tokens[opening].value == ")":
+                        depth += 1
+                    elif tokens[opening].value == "(":
+                        depth -= 1
+                        if depth == 0 and opening <= start:
+                            start, end = opening, end + 1
+                            changed = True
+                            break
+            if not changed:
+                break
+        left_operator = (start > 0 and tokens[start - 1].kind == "symbol"
+                         and tokens[start - 1].value in arithmetic)
+        right_operator = (end + 1 < len(tokens)
+                          and tokens[end + 1].kind == "symbol"
+                          and tokens[end + 1].value in arithmetic)
+        if left_operator or right_operator:
+            raise DorisError(
+                f"DorisCompat v1 暂不支持 { _type_root(type_name) } 算术表达式",
+                code=1235, sqlstate="42000")
+
+
 def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
                               bound_parameters: bool = False) -> str:
     _validate_like_patterns(statement, bound_parameters=bound_parameters)
+    if first_keyword(statement) == "SELECT":
+        _reject_exact_numeric_arithmetic(session, statement)
     rewritten = _rewrite_string_literals(statement)
     tokens = _tokens(rewritten)
     replacements = []
@@ -1684,11 +1828,12 @@ def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
     rewritten = _rewrite_datetime_units(
         _apply_replacements(rewritten, replacements))
     if first_keyword(statement) == "UPDATE":
+        rewritten = _rewrite_largeint_update_literals(session, rewritten)
         rewritten = _rewrite_update_statement(session, rewritten)
     if first_keyword(statement) == "SELECT":
         rewritten = _rewrite_database_qualified_columns(session, rewritten)
     if first_keyword(statement) == "INSERT":
-        rewritten = _rewrite_decimal_literals(session, rewritten)
+        rewritten = _rewrite_insert_literals(session, rewritten)
     rewritten = _rewrite_decimal_aggregates(session, rewritten)
     rewritten = _rewrite_decimal_aggregate_aliases(session, rewritten)
     rewritten = _rewrite_decimal_comparison_literals(rewritten)
@@ -2059,6 +2204,9 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
         raise
     except sqlite3.IntegrityError as exc:
         message = str(exc)
+        if "DORIS_LARGEINT_VALID" in message:
+            raise DorisError("LARGEINT 值必须是有符号 128 位整数",
+                             code=1264, sqlstate="22003") from None
         if "UNIQUE constraint failed" in message or "PRIMARY KEY" in message:
             raise DorisError(message, code=1062, sqlstate="23000") from None
         raise DorisError(message, code=1064, sqlstate="42000") from None
@@ -2108,7 +2256,34 @@ def _utf8_size(value: str) -> int:
                for start in range(0, len(value), _UTF8_SIZE_CHUNK_CHARS))
 
 
-def _rewrite_decimal_literals(session: DorisSession, statement: str) -> str:
+def _canonical_largeint_literal(value: str) -> str:
+    digits = value.lstrip("+-").lstrip("0") or "0"
+    if len(digits) > 39:
+        raise DorisError("LARGEINT 值超出有符号 128 位范围",
+                         code=1264, sqlstate="22003")
+    parsed = int(value)
+    if not -(1 << 127) <= parsed < (1 << 127):
+        raise DorisError("LARGEINT 值超出有符号 128 位范围",
+                         code=1264, sqlstate="22003")
+    return _sql_string(str(parsed))
+
+
+def _largeint_literal_replacement(value: str) -> str | None:
+    tokens = _tokens(value)
+    if (len(tokens) == 1 and tokens[0].kind == "word"
+            and re.fullmatch(r"[0-9]+", tokens[0].value)):
+        return _canonical_largeint_literal(tokens[0].value)
+    if (len(tokens) == 2 and tokens[0].kind == "symbol"
+            and tokens[0].value in {"+", "-"} and tokens[1].kind == "word"
+            and re.fullmatch(r"[0-9]+", tokens[1].value)):
+        return _canonical_largeint_literal(tokens[0].value + tokens[1].value)
+    if (len(tokens) == 1 and tokens[0].kind == "string"
+            and re.fullmatch(r"[+-]?[0-9]+", tokens[0].value)):
+        return _canonical_largeint_literal(tokens[0].value)
+    return None
+
+
+def _rewrite_insert_literals(session: DorisSession, statement: str) -> str:
     tokens = _tokens(statement)
     into_index = next((index for index, token in enumerate(tokens)
                        if token.kind == "word" and token.value.upper() == "INTO"), None)
@@ -2137,17 +2312,61 @@ def _rewrite_decimal_literals(session: DorisSession, statement: str) -> str:
         columns_text, position = _parenthesized(statement, position)
         column_names = [_read_identifier(item, 0)[0]
                         for item in _split_top_level(columns_text)]
-    decimal_positions = {index for index, name in enumerate(column_names)
-                         if (column := next((item for item in record["columns"]
-                                             if item["name"].casefold() == name.casefold()), None))
-                         and _type_root(column["type"]) in _DECIMAL_TYPES}
-    if not decimal_positions:
+    decimal_positions = {
+        index for index, name in enumerate(column_names)
+        if (column := next((item for item in record["columns"]
+                            if item["name"].casefold() == name.casefold()), None))
+        and _type_root(column["type"]) in _DECIMAL_TYPES
+    }
+    largeint_positions = {
+        index for index, name in enumerate(column_names)
+        if (column := next((item for item in record["columns"]
+                            if item["name"].casefold() == name.casefold()), None))
+        and _type_root(column["type"]) == "LARGEINT"
+    }
+    if not decimal_positions and not largeint_positions:
         return statement
     remaining_tokens = _tokens(statement[position:])
     values_token = next((token for token in remaining_tokens
                          if token.kind == "word" and token.value.upper() == "VALUES"), None)
     if values_token is None:
-        return statement
+        select_token = next((token for token in _tokens(statement[position:])
+                             if token.kind == "word"
+                             and token.value.upper() == "SELECT"), None)
+        if select_token is None or not largeint_positions:
+            return statement
+        projection_start = position + select_token.end
+        if re.match(r"(?is)\s*DISTINCT\b", statement[projection_start:]):
+            distinct = re.match(r"(?is)\s*DISTINCT\b", statement[projection_start:])
+            assert distinct is not None
+            projection_start += distinct.end()
+        tokens = _tokens(statement)
+        depth = 0
+        projection_end = len(statement)
+        for token in tokens:
+            if token.start < projection_start:
+                continue
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth = max(0, depth - 1)
+            elif (depth == 0 and token.kind == "word"
+                  and token.value.upper() == "FROM"):
+                projection_end = token.start
+                break
+        replacements = []
+        projection = statement[projection_start:projection_end]
+        for column_index, (start, stop) in enumerate(_split_top_level_spans(projection)):
+            if column_index not in largeint_positions:
+                continue
+            raw = projection[start:stop]
+            replacement = _largeint_literal_replacement(raw)
+            if replacement is not None:
+                left = len(raw) - len(raw.lstrip())
+                right = len(raw.rstrip())
+                replacements.append((projection_start + start + left,
+                                     projection_start + start + right, replacement))
+        return _apply_replacements(statement, replacements)
     index = position + values_token.end
     replacements: list[tuple[int, int, str]] = []
     while True:
@@ -2156,14 +2375,21 @@ def _rewrite_decimal_literals(session: DorisSession, statement: str) -> str:
             break
         contents, end = _parenthesized(statement, index)
         for column_index, (start, stop) in enumerate(_split_top_level_spans(contents)):
-            if column_index not in decimal_positions:
-                continue
             value = contents[start:stop].strip()
-            if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value):
+            if column_index in largeint_positions:
+                replacement = _largeint_literal_replacement(value)
+                if replacement is not None:
+                    left = start + len(contents[start:stop]) - len(contents[start:stop].lstrip())
+                    right = stop - (len(contents[start:stop]) - len(contents[start:stop].rstrip()))
+                    replacements.append((index + 1 + left, index + 1 + right,
+                                         replacement))
+            elif (column_index in decimal_positions
+                  and re.fullmatch(
+                      r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", value)):
                 left = start + len(contents[start:stop]) - len(contents[start:stop].lstrip())
                 right = stop - (len(contents[start:stop]) - len(contents[start:stop].rstrip()))
                 replacements.append((index + 1 + left, index + 1 + right,
-                                     "'" + value + "'"))
+                                     _sql_string(value)))
         index = _skip_space(statement, end)
         if index >= len(statement) or statement[index] != ",":
             break
