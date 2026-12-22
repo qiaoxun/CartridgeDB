@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import re
 import sqlite3
+import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -366,7 +367,14 @@ def _show_create_table(session: DorisSession, statement: str) -> Result:
     if record is None:
         raise DorisError(f"表不存在：{database}.{logical_name}", code=1146,
                          sqlstate="42S02")
-    return Result(["Table", "Create Table"], [(record["name"], record["create_sql"])])
+    create_sql = record["create_sql"]
+    for constraint in session.catalog.constraints(database, logical_name):
+        name = str(constraint["name"]).replace("`", "``")
+        columns = ", ".join(
+            "`" + str(column).replace("`", "``") + "`"
+            for column in constraint["columns"])
+        create_sql += f" CONSTRAINT `{name}` {constraint['constraint_type']} ({columns})"
+    return Result(["Table", "Create Table"], [(record["name"], create_sql)])
 
 
 def _create_table(session: DorisSession, statement: str) -> Result:
@@ -493,6 +501,10 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
             if record is None:
                 raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
                                  sqlstate="42S02")
+            if re.match(r"(?is)^ADD\s+CONSTRAINT\b", action):
+                _add_table_unique_constraint(
+                    session, database, table_name, action, record)
+                return Result([], [])
             columns = [dict(column) for column in record["columns"]]
             key_columns = list(record["key_columns"])
             create_options = _create_table_option_segments(record["create_sql"])
@@ -529,6 +541,11 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                 canonical_name = column["name"]
                 if column.get("auto_increment"):
                     raise DorisError("不能删除 AUTO_INCREMENT 列", code=1235,
+                                     sqlstate="42000")
+                if any(any(str(name).casefold() == canonical_name.casefold()
+                           for name in constraint["columns"])
+                       for constraint in session.catalog.constraints(database, table_name)):
+                    raise DorisError("不能删除 UNIQUE 约束列", code=1235,
                                      sqlstate="42000")
                 if any(name.casefold() == canonical_name.casefold()
                        for name in key_columns):
@@ -569,6 +586,8 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                            else item for item in columns]
                 key_columns = [new_name if name.casefold() == canonical_name.casefold()
                                else name for name in key_columns]
+                session.catalog.rename_constraint_column(
+                    database, table_name, canonical_name, new_name)
             elif table_rename and not rename:
                 new_name, end = _read_identifier(action, table_rename.end())
                 if action[end:].strip():
@@ -603,11 +622,86 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
     except DorisError:
         raise
     except CatalogError as exc:
+        if "约束名称已存在" in str(exc):
+            raise DorisError(str(exc), code=1061, sqlstate="23000") from None
         code = 1050 if "表已存在" in str(exc) else 1146
         raise DorisError(str(exc), code=code, sqlstate="42S02") from None
+    except sqlite3.IntegrityError as exc:
+        message = str(exc)
+        if "UNIQUE constraint failed" in message or "PRIMARY KEY" in message:
+            raise DorisError(message, code=1062, sqlstate="23000") from None
+        raise DorisError(message, code=1105) from None
     except sqlite3.Error as exc:
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
     return Result([], [])
+
+
+def _add_table_unique_constraint(session: DorisSession, database: str,
+                                 table_name: str, action: str,
+                                 record: TableMetadata) -> None:
+    start = re.match(r"(?is)^ADD\s+CONSTRAINT\b", action)
+    assert start is not None
+    constraint_name, position = _read_identifier(action, start.end())
+    position = _skip_sql_trivia(action, position)
+    kind = re.match(r"(?is)([A-Za-z_][A-Za-z0-9_]*)", action[position:])
+    if kind is None:
+        raise DorisError("ADD CONSTRAINT 缺少约束类型", code=1064,
+                         sqlstate="42000")
+    if kind.group(1).upper() != "UNIQUE":
+        raise DorisError("DorisCompat v1 仅支持 ADD CONSTRAINT ... UNIQUE",
+                         code=1235, sqlstate="42000")
+    position += kind.end()
+    position = _skip_sql_trivia(action, position)
+    if position >= len(action) or action[position] != "(":
+        raise DorisError("UNIQUE 约束缺少列列表", code=1064, sqlstate="42000")
+    column_text, end = _parenthesized(action, position)
+    if action[end:].strip():
+        raise DorisError("UNIQUE 约束后有多余内容", code=1064,
+                         sqlstate="42000")
+    items = _split_top_level(column_text)
+    if not items or any(not item.strip() for item in items):
+        raise DorisError("UNIQUE 约束列不能为空或重复", code=1064,
+                         sqlstate="42000")
+    requested = []
+    for item in items:
+        column_name, end = _read_identifier(item, 0)
+        if item[end:].strip():
+            raise DorisError("UNIQUE 约束列定义语法错误", code=1064,
+                             sqlstate="42000")
+        column = _find_column(record["columns"], column_name)
+        if column is None:
+            raise DorisError(f"未知约束列：{column_name}", code=1072,
+                             sqlstate="42000")
+        requested.append(column["name"])
+    if len({column.casefold() for column in requested}) != len(requested):
+        raise DorisError("UNIQUE 约束列不能为空或重复", code=1064,
+                         sqlstate="42000")
+
+    existing = session.catalog.constraints(database, table_name)
+    by_name = next((constraint for constraint in existing
+                    if str(constraint["name"]).casefold()
+                    == constraint_name.casefold()), None)
+    if by_name is not None:
+        identical = (
+            by_name["constraint_type"] == "UNIQUE"
+            and [str(column).casefold() for column in by_name["columns"]]
+            == [column.casefold() for column in requested])
+        if identical:
+            return
+        raise DorisError(f"约束名称已存在：{constraint_name}", code=1061,
+                         sqlstate="23000")
+
+    key_columns = {column.casefold() for column in record["key_columns"]}
+    constraint_columns = {column.casefold() for column in requested}
+    index_name = None
+    if record["key_model"] != "UNIQUE" or constraint_columns != key_columns:
+        index_name = "_doris_u_" + uuid.uuid4().hex
+        columns_sql = ", ".join(_quote(column) for column in requested)
+        session.conn.execute(
+            f"CREATE UNIQUE INDEX {_quote(index_name)} "
+            f"ON {_quote(record['physical'])} ({columns_sql})")
+    session.catalog.add_constraint(
+        database, table_name, constraint_name, "UNIQUE", requested, index_name)
 
 
 def _table_comment(create_sql: str) -> str | None:
@@ -2711,8 +2805,42 @@ def _rewrite_unique_key_insert(session: DorisSession, statement: str) -> str:
                          sqlstate="42S02")
     if record["key_model"] != "UNIQUE":
         return statement
-    return _apply_replacements(
-        statement, [(tokens[0].start, tokens[0].end, "INSERT OR REPLACE")])
+    keys = ", ".join(_quote(name) for name in record["key_columns"])
+    updates = ", ".join(
+        f"{_quote(column['name'])} = excluded.{_quote(column['name'])}"
+        for column in record["columns"])
+    clause = f" ON CONFLICT ({keys}) DO UPDATE SET {updates}"
+    select = next((token for token in tokens[2:]
+                   if token.kind == "word" and token.value.upper() == "SELECT"), None)
+    if select is not None:
+        depth = 0
+        has_where = False
+        where_position = None
+        for token in tokens:
+            if token.start < select.end:
+                continue
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0 and token.kind == "word":
+                keyword = token.value.upper()
+                if keyword == "WHERE":
+                    has_where = True
+                    break
+                if keyword in {"GROUP", "ORDER", "LIMIT"}:
+                    where_position = token.start
+                    break
+        if not has_where:
+            where_position = (tokens[-1].end if where_position is None
+                              else where_position)
+            where_clause = " WHERE 1 "
+            statement = (statement[:where_position] + where_clause
+                         + statement[where_position:])
+            insertion = tokens[-1].end + len(where_clause)
+            return statement[:insertion] + clause + statement[insertion:]
+    insertion = tokens[-1].end
+    return statement[:insertion] + clause + statement[insertion:]
 
 
 def _rewrite_table_references(session: DorisSession, statement: str,

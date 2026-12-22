@@ -51,6 +51,11 @@ class Catalog:
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS _doris_catalog_autoincrement ("
             "physical TEXT PRIMARY KEY, high_watermark INTEGER NOT NULL DEFAULT 0)")
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS _doris_catalog_constraints ("
+            "database_name TEXT NOT NULL, table_name TEXT NOT NULL, name TEXT NOT NULL, "
+            "constraint_type TEXT NOT NULL, columns_json TEXT NOT NULL, index_name TEXT, "
+            "PRIMARY KEY(database_name, table_name, name))")
         if not self._has_key_model_column():
             try:
                 self.conn.execute(
@@ -112,6 +117,9 @@ class Catalog:
                 "(SELECT physical FROM _doris_catalog_tables WHERE database_name = ?)",
                 (name,))
             self.conn.execute(
+                "DELETE FROM _doris_catalog_constraints WHERE database_name = ?",
+                (name,))
+            self.conn.execute(
                 "DELETE FROM _doris_catalog_tables WHERE database_name = ?", (name,))
             self.conn.execute(
                 "DELETE FROM _doris_catalog_databases WHERE name = ?", (name,))
@@ -151,6 +159,74 @@ class Catalog:
             "FROM _doris_catalog_tables WHERE database_name = ? AND name = ?",
             (database, name)).fetchone()
         return self._decode_table(row) if row is not None else None
+
+    def constraints(self, database: str, table: str) -> list[dict[str, object]]:
+        rows = self.conn.execute(
+            "SELECT name, constraint_type, columns_json, index_name "
+            "FROM _doris_catalog_constraints WHERE database_name = ? "
+            "AND table_name = ? ORDER BY name", (database, table)).fetchall()
+        result = []
+        for row in rows:
+            try:
+                columns = json.loads(row[2])
+            except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise CatalogError(f"约束目录元数据损坏：{exc}") from None
+            if (not isinstance(columns, list)
+                    or not all(isinstance(column, str) for column in columns)
+                    or row[1] != "UNIQUE"
+                    or (row[3] is not None and not isinstance(row[3], str))):
+                raise CatalogError("约束目录元数据损坏：约束定义错误")
+            result.append({
+                "name": str(row[0]),
+                "constraint_type": str(row[1]),
+                "columns": columns,
+                "index_name": row[3],
+            })
+        return result
+
+    def add_constraint(self, database: str, table: str, name: str,
+                       constraint_type: str, columns: list[str],
+                       index_name: str | None) -> bool:
+        if constraint_type != "UNIQUE":
+            raise CatalogError("不支持的约束类型")
+        if not columns or any(not isinstance(column, str) or not column for column in columns):
+            raise CatalogError("约束列不能为空")
+        if len({column.casefold() for column in columns}) != len(columns):
+            raise CatalogError("约束列不能重复")
+        with self._savepoint("doris_add_constraint"):
+            existing = self.constraints(database, table)
+            match = next((item for item in existing
+                          if str(item["name"]).casefold() == name.casefold()), None)
+            if match is not None:
+                same_definition = (
+                    match["constraint_type"] == constraint_type
+                    and [str(column).casefold() for column in match["columns"]]
+                    == [column.casefold() for column in columns])
+                if same_definition:
+                    return False
+                raise CatalogError(f"约束名称已存在：{name}")
+            if self.table(database, table) is None:
+                raise CatalogError(f"表不存在：{database}.{table}")
+            self.conn.execute(
+                "INSERT INTO _doris_catalog_constraints "
+                "(database_name, table_name, name, constraint_type, columns_json, index_name) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (database, table, name, constraint_type,
+                 json.dumps(columns, ensure_ascii=False, separators=(",", ":")),
+                 index_name))
+        return True
+
+    def rename_constraint_column(self, database: str, table: str,
+                                 old_name: str, new_name: str) -> None:
+        for constraint in self.constraints(database, table):
+            columns = [new_name if str(column).casefold() == old_name.casefold()
+                       else str(column) for column in constraint["columns"]]
+            if columns != constraint["columns"]:
+                self.conn.execute(
+                    "UPDATE _doris_catalog_constraints SET columns_json = ? "
+                    "WHERE database_name = ? AND table_name = ? AND name = ?",
+                    (json.dumps(columns, ensure_ascii=False, separators=(",", ":")),
+                     database, table, constraint["name"]))
 
     def create_auto_increment(self, physical: str) -> None:
         self.conn.execute(
@@ -252,6 +328,10 @@ class Catalog:
             if cursor.rowcount != 1:
                 raise CatalogError(f"表不存在：{database}.{old_name}")
             self.conn.execute(
+                "UPDATE _doris_catalog_constraints SET table_name = ? "
+                "WHERE database_name = ? AND table_name = ?",
+                (new_name, database, old_name))
+            self.conn.execute(
                 "UPDATE _doris_catalog_autoincrement SET physical = ? WHERE physical = ?",
                 (new_physical, table["physical"]))
 
@@ -263,6 +343,9 @@ class Catalog:
                 if if_exists:
                     return None
                 raise CatalogError(f"表不存在：{database}.{name}")
+            self.conn.execute(
+                "DELETE FROM _doris_catalog_constraints "
+                "WHERE database_name = ? AND table_name = ?", (database, name))
             self.conn.execute(
                 "DELETE FROM _doris_catalog_tables WHERE database_name = ? AND name = ?",
                 (database, name))

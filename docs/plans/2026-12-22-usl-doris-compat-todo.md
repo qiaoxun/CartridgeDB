@@ -103,10 +103,12 @@
 
 ### 2.4 Constraint DDL
 
-- [ ] Implement `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE (...)`.
-- [ ] Treat a constraint identical to the existing Doris `UNIQUE KEY` as idempotent while preserving its name in metadata.
-- [ ] Create and enforce additional local unique constraints when representable.
-- [ ] Reject unsupported constraint kinds with stable Doris errors rather than SQLite syntax errors.
+- [x] Implement `ALTER TABLE ... ADD CONSTRAINT ... UNIQUE (...)`.
+- [x] Treat a constraint identical to the existing Doris `UNIQUE KEY` as idempotent while preserving its name in metadata.
+- [x] Create and enforce additional local unique constraints when representable.
+- [x] Reject unsupported constraint kinds with stable Doris errors rather than SQLite syntax errors.
+
+Named constraints are stored in the additive SQLite catalog and rendered by `SHOW CREATE TABLE`. Additional constraints use local SQLite unique indexes; they do not represent Doris distributed indexes. Index creation and catalog updates share a savepoint, and duplicate existing rows return MySQL error 1062 without leaving partial state.
 
 ### 2.5 Column modification
 

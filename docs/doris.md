@@ -79,6 +79,7 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 - 支持 `DUPLICATE KEY` 和 `UNIQUE KEY` 表。Duplicate Key 的键列仅保留在元数据中，不作为唯一约束，重复键行都保留。Unique Key 仅接受标量且声明为 `NOT NULL` 的键列；普通 `INSERT` 对相同键执行本地 SQLite 原子整行替换。后续插入省略的非键列会取 SQLite 默认值或 `NULL`，不会保留旧行的值。
 - 支持每表一个标量整数 `AUTO_INCREMENT` 列（`TINYINT`、`SMALLINT`、`INT`、`INTEGER`、`BIGINT`、`INT1/2/4/8`、`YEAR`）。省略列、插入 `NULL` 或默认模式下插入 `0` 时由 DorisCompat 从私有 SQLite catalog 高水位分配 ID；显式非零整数 ID 会按插入顺序推进后续分配。高水位与行处于同一 SQLite 写事务，重启后保留，回滚会撤销未提交分配；SQLite 写锁负责并发分配。文本和 prepared INSERT 的 OK 包返回本次插入第一条生成 ID（若本次全为显式非零值则返回第一行 ID），`LAST_INSERT_ID()` 返回当前连接最近一次含该列插入的对应 ID。`DESC`、`SHOW CREATE TABLE` 和 `information_schema.columns.EXTRA` 显示 `auto_increment`。DUPLICATE KEY 表不会因 AUTO_INCREMENT 列增加唯一约束；UNIQUE KEY 仍只按声明的唯一键执行替换。
 - 支持 `CREATE/DROP/TRUNCATE TABLE`、`ALTER TABLE ... RENAME [TO] ...`，以及添加/删除/重命名普通列；这些操作会保留 AUTO_INCREMENT 元数据和序列。
+- 支持 `ALTER TABLE ... ADD CONSTRAINT <name> UNIQUE (<columns>)`。与表现有 `UNIQUE KEY` 列相同的约束只记录命名元数据，不重复建索引；额外约束由本地 SQLite 唯一索引强制，并显示在 `SHOW CREATE TABLE` 中。重复数据时报 MySQL duplicate-key 错误 1062，索引与 catalog 元数据在同一 SQLite 事务中回滚。约束可使用已支持的标量列；不支持其他约束种类。该行为仅是本地唯一性校验，不代表 Doris 分布式索引。
 - 支持 `UPDATE` 和 `DELETE FROM` 单表目标，含 `database.table`、可选目标别名和本地事务；UPDATE 支持绑定参数与表达式赋值，DELETE 支持 `WHERE` 条件和绑定谓词。两者均返回 SQLite 匹配行数，prepared UPDATE/DELETE 可用；Duplicate Key 删除所有匹配行，Unique Key 删除匹配键行。
 - `DELETE` 拒绝 `information_schema` 写入、多表/USING/JOIN、PARTITION 和 `RETURNING` 语法；prepared DELETE 参数经 MySQL 二进制协议解码后仍以绑定参数传给 SQLite，不会拼接进 SQL。
 - AUTO_INCREMENT 仅属于 SQLiteAnything 的 DorisCompat 层；没有修改 USL 仓库或启用 USL 写入。
@@ -99,7 +100,7 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 
 - Aggregate Key、BITMAP、HLL；Unique Key 不支持 partial updates、sequence columns、delete signs 或完整 Merge-on-Write 行为。
 - AUTO_INCREMENT 不支持多列、非整数/复合类型、列 DEFAULT、建表后 ADD/DROP AUTO_INCREMENT 列，或修改列触发的表重建；暂不支持通过重命名以外的表 swap/recovery 工作流。自动分配值单调递增；显式重复 ID 仍遵循表的键模型，DUPLICATE KEY 允许重复，UNIQUE KEY 按声明的键约束处理。AUTO_INCREMENT INSERT 不允许显式指定 SQLite 隐藏 `rowid` / `_rowid_` / `oid` 列名；若表声明了全部三个名称，则无法分配并会返回 Doris 错误。序列使用 SQLite 有符号 64 位范围，不模拟较窄 Doris 整数类型的溢出边界；零值始终表示生成 ID，不支持 `NO_AUTO_VALUE_ON_ZERO`。
-- Stream Load、分区管理、分桶/副本实际分布、索引、Rollup、物化视图。
+- Stream Load、分区管理、分桶/副本实际分布、Doris Bitmap/倒排/Bloom 索引与 Rollup；ADD CONSTRAINT 的唯一索引仅为 SQLite 本地行为。
 - `DELETE` 仅支持单表 `DELETE FROM [database.]table [alias] WHERE ...`；拒绝谓词子查询、多表 / USING / JOIN、分区和 `RETURNING` 形式。CTE、派生表子查询、UNION / INTERSECT / EXCEPT、窗口函数、游标与多结果集、TLS、压缩、完整系统变量与完整 catalog 不支持。
 - 事务是单个 SQLite 文件内的本地事务，不模拟 Doris FE/BE 的分布式事务、两阶段提交或副本协调。
 - 不提供 USL `storage-api` 或高级 `memory_block` HTTP API；Unique Key 仅移除了使用该类元数据表时最早的建表/插入阻塞。

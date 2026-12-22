@@ -1242,6 +1242,37 @@ class DorisProtocolTest(unittest.TestCase):
                 self.assertEqual(client.query("SELECT 1").rows, [["1"]])
             finally:
                 client.close()
+    def test_named_unique_constraint_over_mysql_protocol(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE settings (tenant_id INT NOT NULL, "
+                    "name VARCHAR(32) NOT NULL, email VARCHAR(100)) "
+                    "UNIQUE KEY(tenant_id, name)")
+                client.query(
+                    "ALTER TABLE settings ADD CONSTRAINT uq_settings UNIQUE "
+                    "(tenant_id, name)")
+                client.query(
+                    "ALTER TABLE settings ADD CONSTRAINT uq_email UNIQUE (email)")
+                create_sql = client.query("SHOW CREATE TABLE settings").rows[0][1]
+                self.assertIn(
+                    "CONSTRAINT `uq_settings` UNIQUE (`tenant_id`, `name`)", create_sql)
+                self.assertIn("CONSTRAINT `uq_email` UNIQUE (`email`)", create_sql)
+                client.query("INSERT INTO settings VALUES (1, 'first', 'a@example.test')")
+                with self.assertRaises(QueryError) as duplicate:
+                    client.query(
+                        "INSERT INTO settings VALUES (2, 'second', 'a@example.test')")
+                self.assertEqual(duplicate.exception.code, 1062)
+                with self.assertRaises(QueryError) as unsupported:
+                    client.query(
+                        "ALTER TABLE settings ADD CONSTRAINT ck_name CHECK (name <> '')")
+                self.assertEqual(unsupported.exception.code, 1235)
+                self.assertEqual(client.query("SELECT COUNT(*) FROM settings").rows, [["1"]])
+            finally:
+                client.close()
 
 
 if __name__ == "__main__":  # pragma: no cover

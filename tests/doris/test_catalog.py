@@ -218,6 +218,77 @@ class CatalogTest(unittest.TestCase):
         assert record is not None
         self.assertEqual(record["key_model"], "UNIQUE")
 
+    def test_constraint_catalog_migrates_additively_and_is_repeatable(self) -> None:
+        self.catalog.create_database("analytics")
+        self.catalog.register_table(
+            "analytics", "items", [], [], "ddl", key_model="DUPLICATE")
+        self.conn.execute("DROP TABLE _doris_catalog_constraints")
+
+        migrated = Catalog(self.conn)
+        migrated_again = Catalog(self.conn)
+
+        tables = {row[0] for row in self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertIn("_doris_catalog_constraints", tables)
+        self.assertIsNotNone(migrated.table("analytics", "items"))
+        self.assertEqual(migrated.constraints("analytics", "items"), [])
+        self.assertEqual(migrated_again.constraints("analytics", "items"), [])
+
+    def test_constraint_metadata_survives_catalog_reopen(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_constraints_") as tmp:
+            path = str(Path(tmp) / "doris.db")
+            conn = sqlite3.connect(path, isolation_level=None)
+            catalog = Catalog(conn)
+            catalog.create_database("analytics")
+            catalog.register_table(
+                "analytics", "items", [], [], "ddl", key_model="DUPLICATE")
+            catalog.add_constraint(
+                "analytics", "items", "uq_email", "UNIQUE", ["email"],
+                "_doris_u_test")
+            conn.close()
+
+            reopened = sqlite3.connect(path, isolation_level=None)
+            try:
+                metadata = Catalog(reopened).constraints("analytics", "items")
+                self.assertEqual(metadata[0]["name"], "uq_email")
+                self.assertEqual(metadata[0]["constraint_type"], "UNIQUE")
+                self.assertEqual(metadata[0]["columns"], ["email"])
+            finally:
+                reopened.close()
+
+    def test_constraints_persist_and_follow_table_rename_and_drop(self) -> None:
+        self.catalog.create_database("analytics")
+        physical = self.catalog.register_table(
+            "analytics", "items", [], [], "ddl", key_model="DUPLICATE")
+        assert physical is not None
+        self.catalog.add_constraint(
+            "analytics", "items", "uq_items", "UNIQUE", ["email"],
+            "_doris_u_test")
+
+        self.assertEqual(self.catalog.constraints("analytics", "items"), [{
+            "name": "uq_items", "constraint_type": "UNIQUE",
+            "columns": ["email"], "index_name": "_doris_u_test",
+        }])
+        self.catalog.rename_table(
+            "analytics", "items", "renamed", "renamed ddl",
+            rename_physical=lambda _old, _new: None)
+        self.assertEqual(len(self.catalog.constraints("analytics", "renamed")), 1)
+        self.catalog.drop_table("analytics", "renamed")
+        self.assertEqual(self.catalog.constraints("analytics", "renamed"), [])
+
+    def test_constraint_names_are_scoped_to_table_and_conflicts_reported(self) -> None:
+        self.catalog.create_database("analytics")
+        for table in ("first", "second"):
+            self.catalog.register_table(
+                "analytics", table, [], [], "ddl", key_model="DUPLICATE")
+        self.catalog.add_constraint(
+            "analytics", "first", "uq_name", "UNIQUE", ["a"], "_doris_u_a")
+        with self.assertRaisesRegex(CatalogError, "约束名称已存在"):
+            self.catalog.add_constraint(
+                "analytics", "first", "uq_name", "UNIQUE", ["b"], "_doris_u_b")
+        self.catalog.add_constraint(
+            "analytics", "second", "uq_name", "UNIQUE", ["b"], "_doris_u_c")
+
     def test_existing_catalog_migrates_to_duplicate_key_model(self) -> None:
         self.conn.execute("DROP TABLE _doris_catalog_tables")
         self.conn.execute(

@@ -319,6 +319,135 @@ class DorisDdlTest(unittest.TestCase):
         create_sql = self.session.execute("SHOW CREATE TABLE settings").rows[0][1]
         self.assertIn("UNIQUE KEY (`account_id`, `name`)", create_sql)
 
+    def test_add_named_unique_constraint_matching_unique_key_is_idempotent(self) -> None:
+        self.session.execute(
+            "CREATE TABLE settings (tenant_id INT NOT NULL, name VARCHAR(20) NOT NULL) "
+            "UNIQUE KEY(tenant_id, name)")
+
+        self.session.execute(
+            "ALTER TABLE settings ADD CONSTRAINT uq_settings UNIQUE (tenant_id, name)")
+        self.session.execute(
+            "ALTER TABLE settings ADD CONSTRAINT uq_settings UNIQUE (tenant_id, name)")
+
+        constraints = self.session.catalog.constraints("analytics", "settings")
+        self.assertEqual(len(constraints), 1)
+        self.assertEqual(constraints[0]["name"], "uq_settings")
+        self.assertEqual(constraints[0]["constraint_type"], "UNIQUE")
+        self.assertEqual(constraints[0]["columns"], ["tenant_id", "name"])
+        create_sql = self.session.execute("SHOW CREATE TABLE settings").rows[0][1]
+        self.assertIn("CONSTRAINT `uq_settings` UNIQUE (`tenant_id`, `name`)", create_sql)
+
+    def test_additional_unique_constraint_creates_enforced_local_index(self) -> None:
+        self.session.execute(
+            "CREATE TABLE users (id INT NOT NULL, email VARCHAR(100), "
+            "username VARCHAR(40)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO users VALUES (1, 'a@example.test', 'alice')")
+
+        self.session.execute(
+            "ALTER TABLE users ADD CONSTRAINT uq_email UNIQUE (email)")
+
+        record = self.session.catalog.table("analytics", "users")
+        assert record is not None
+        indexes = self.conn.execute(
+            f"PRAGMA index_list('{record['physical']}')").fetchall()
+        self.assertTrue(any(row[2] for row in indexes))
+        with self.assertRaises(DorisError) as duplicate:
+            self.session.execute(
+                "INSERT INTO users VALUES (2, 'a@example.test', 'bob')")
+        self.assertEqual(duplicate.exception.code, 1062)
+        self.assertEqual(self.session.execute(
+            "SELECT id, username FROM users").rows, [(1, "alice")])
+        constraints = self.session.catalog.constraints("analytics", "users")
+        self.assertEqual(constraints[0]["columns"], ["email"])
+        self.assertIn("CONSTRAINT `uq_email` UNIQUE (`email`)",
+                      self.session.execute("SHOW CREATE TABLE users").rows[0][1])
+
+    def test_add_unique_constraint_validates_before_mutation(self) -> None:
+        self.session.execute(
+            "CREATE TABLE users (id INT NOT NULL, email VARCHAR(100), "
+            "username VARCHAR(40)) DUPLICATE KEY(id)")
+        invalid = (
+            ("ALTER TABLE users ADD CONSTRAINT uq_unknown UNIQUE (missing)", 1072),
+            ("ALTER TABLE users ADD CONSTRAINT uq_empty UNIQUE ()", 1064),
+            ("ALTER TABLE users ADD CONSTRAINT uq_repeat UNIQUE (email, email)", 1064),
+            ("ALTER TABLE users ADD CONSTRAINT uq_bad CHECK (id > 0)", 1235),
+        )
+        for statement, code in invalid:
+            with self.subTest(statement=statement):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(statement)
+                self.assertEqual(raised.exception.code, code)
+        self.session.execute(
+            "ALTER TABLE users ADD CONSTRAINT uq_name UNIQUE (email)")
+        with self.assertRaises(DorisError) as conflict:
+            self.session.execute(
+                "ALTER TABLE users ADD CONSTRAINT uq_name UNIQUE (username)")
+        self.assertEqual(conflict.exception.code, 1061)
+        self.assertEqual([item["columns"] for item in
+                          self.session.catalog.constraints("analytics", "users")],
+                         [["email"]])
+
+    def test_duplicate_data_rolls_back_unique_index_and_catalog_metadata(self) -> None:
+        self.session.execute(
+            "CREATE TABLE users (id INT NOT NULL, email VARCHAR(100)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO users VALUES (1, 'same@example.test'), (2, 'same@example.test')")
+        record = self.session.catalog.table("analytics", "users")
+        assert record is not None
+        indexes_before = self.conn.execute(
+            f"PRAGMA index_list('{record['physical']}')").fetchall()
+
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                "ALTER TABLE users ADD CONSTRAINT uq_email UNIQUE (email)")
+
+        self.assertEqual(raised.exception.code, 1062)
+        self.assertEqual(self.session.catalog.constraints("analytics", "users"), [])
+        self.assertEqual(self.conn.execute(
+            f"PRAGMA index_list('{record['physical']}')").fetchall(), indexes_before)
+
+    def test_unique_constraint_catalog_failure_rolls_back_local_index(self) -> None:
+        self.session.execute(
+            "CREATE TABLE users (id INT NOT NULL, email VARCHAR(100)) "
+            "DUPLICATE KEY(id)")
+        record = self.session.catalog.table("analytics", "users")
+        assert record is not None
+        self.conn.execute(
+            "CREATE TRIGGER reject_constraint_metadata "
+            "BEFORE INSERT ON _doris_catalog_constraints BEGIN "
+            "SELECT RAISE(ABORT, 'blocked for test'); END")
+
+        with self.assertRaises(DorisError):
+            self.session.execute(
+                "ALTER TABLE users ADD CONSTRAINT uq_email UNIQUE (email)")
+
+        self.assertEqual(self.session.catalog.constraints("analytics", "users"), [])
+        self.assertEqual(self.conn.execute(
+            f"PRAGMA index_list('{record['physical']}')").fetchall(), [])
+
+    def test_unique_constraint_tracks_column_and_table_renames(self) -> None:
+        self.session.execute(
+            "CREATE TABLE users (id INT NOT NULL, email VARCHAR(100)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute("ALTER TABLE users ADD CONSTRAINT uq_email UNIQUE (email)")
+
+        self.session.execute("ALTER TABLE users RENAME COLUMN email TO address")
+        self.assertEqual(self.session.catalog.constraints(
+            "analytics", "users")[0]["columns"], ["address"])
+        self.session.execute("ALTER TABLE users RENAME TO accounts")
+        self.assertEqual(self.session.catalog.constraints(
+            "analytics", "accounts")[0]["name"], "uq_email")
+        self.assertIn("UNIQUE (`address`)",
+                      self.session.execute("SHOW CREATE TABLE accounts").rows[0][1])
+        self.session.execute(
+            "CREATE TABLE users (id INT NOT NULL, email VARCHAR(100)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "ALTER TABLE users ADD CONSTRAINT uq_email UNIQUE (email)")
+        self.assertEqual(self.session.catalog.constraints(
+            "analytics", "users")[0]["columns"], ["email"])
+
     def test_partition_distribution_and_properties_are_accepted_but_ignored(self) -> None:
         self.session.execute(
             "CREATE TABLE daily (id INT, day DATE) ENGINE=OLAP "

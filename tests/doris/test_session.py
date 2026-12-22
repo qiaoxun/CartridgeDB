@@ -42,6 +42,31 @@ class DorisSessionTest(unittest.TestCase):
             self.session.execute("SHOW DATABASES LIKE 'ana%'")
         self.assertEqual(raised.exception.code, 1235)
 
+    def test_unique_key_insert_does_not_replace_rows_for_secondary_constraint_conflict(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE settings (id INT NOT NULL, email VARCHAR(40) NOT NULL) "
+            "UNIQUE KEY(id)")
+        self.session.execute(
+            "ALTER TABLE settings ADD CONSTRAINT uq_email UNIQUE(email)")
+        self.session.execute(
+            "INSERT INTO settings VALUES (1, 'first@example.test'), "
+            "(2, 'second@example.test')")
+
+        with self.assertRaises(DorisError) as conflict:
+            self.session.execute(
+                "INSERT INTO settings VALUES (1, 'second@example.test')")
+        self.assertEqual(conflict.exception.code, 1062)
+        self.assertEqual(self.session.execute(
+            "SELECT id, email FROM settings ORDER BY id").rows,
+            [(1, "first@example.test"), (2, "second@example.test")])
+
+        self.session.execute("INSERT INTO settings VALUES (1, 'updated@example.test')")
+        self.assertEqual(self.session.execute(
+            "SELECT id, email FROM settings ORDER BY id").rows,
+            [(1, "updated@example.test"), (2, "second@example.test")])
+
     def test_duplicate_key_table_keeps_duplicate_rows_after_multirow_insert(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
         self.session.execute("USE analytics")
@@ -387,7 +412,9 @@ class DorisSessionTest(unittest.TestCase):
                     conn.execute("PRAGMA busy_timeout=5000")
 
                     def trace(statement: str) -> None:
-                        if statement.lstrip().upper().startswith("INSERT OR REPLACE INTO"):
+                        normalized = statement.lstrip().upper()
+                        if (normalized.startswith("INSERT INTO")
+                                and " ON CONFLICT (" in normalized):
                             with observation_lock:
                                 rewritten_insert_statements.append(statement)
                             try:
