@@ -324,14 +324,19 @@ def _create_table(session: DorisSession, statement: str) -> Result:
         raise DorisError("CREATE TABLE 缺少列定义", code=1064, sqlstate="42000")
     column_text, end = _parenthesized(statement, position)
     columns, definitions = _parse_columns(column_text)
-    key_columns, _tail = _parse_create_tail(statement[end:])
-    declared = {column["name"]: column for column in columns}
-    if not key_columns or any(column not in declared for column in key_columns):
-        raise DorisError("DUPLICATE KEY 必须引用已声明的列", code=1064,
+    key_model, key_columns, _tail = _parse_create_tail(statement[end:])
+    declared = {column["name"].casefold(): column for column in columns}
+    if any(column.casefold() not in declared for column in key_columns):
+        raise DorisError(f"{key_model} KEY 必须引用已声明的列", code=1064,
                          sqlstate="42000")
-    if any(_type_root(declared[name]["type"]) in {"ARRAY", "MAP", "STRUCT", "JSON"}
+    key_columns = [declared[name.casefold()]["name"] for name in key_columns]
+    if any(_type_root(declared[name.casefold()]["type"]) in {"ARRAY", "MAP", "STRUCT", "JSON"}
            for name in key_columns):
-        raise DorisError("复杂类型不能用作 Duplicate Key 列", code=1235,
+        raise DorisError(f"复杂类型不能用作 {key_model} KEY 列", code=1235,
+                         sqlstate="42000")
+    if (key_model == "UNIQUE"
+            and any(declared[name.casefold()]["nullable"] for name in key_columns)):
+        raise DorisError("UNIQUE KEY 列必须声明 NOT NULL", code=1235,
                          sqlstate="42000")
     database = _selected_database(session, database)
     if database.casefold() == INFORMATION_SCHEMA:
@@ -344,10 +349,13 @@ def _create_table(session: DorisSession, statement: str) -> Result:
     try:
         physical = session.catalog.register_table(
             database, table_name, columns, key_columns, statement,
-            if_not_exists=bool(match.group(1)))
+            key_model=key_model, if_not_exists=bool(match.group(1)))
         if physical is None:
             session.conn.execute("RELEASE SAVEPOINT doris_create_table")
             return Result([], [])
+        if key_model == "UNIQUE":
+            definitions.append(
+                "UNIQUE (" + ", ".join(_quote(name) for name in key_columns) + ")")
         definitions_sql = ", ".join(definitions)
         session.conn.execute(
             f"CREATE TABLE {_quote(physical)} ({definitions_sql})")
@@ -432,7 +440,8 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                     raise DorisError("一次只支持新增一列", code=1235,
                                      sqlstate="42000")
                 new_column = new_columns[0]
-                if any(column["name"] == new_column["name"] for column in columns):
+                if any(column["name"].casefold() == new_column["name"].casefold()
+                       for column in columns):
                     raise DorisError(f"列已存在：{new_column['name']}", code=1060,
                                      sqlstate="42S21")
                 session.conn.execute(
@@ -444,17 +453,20 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                 if action[end:].strip():
                     raise DorisError("DROP COLUMN 后有多余内容", code=1064,
                                      sqlstate="42000")
-                if column_name in key_columns:
-                    raise DorisError("不能删除 Duplicate Key 列", code=1235,
-                                     sqlstate="42000")
-                if not any(column["name"] == column_name for column in columns):
+                column = _find_column(columns, column_name)
+                if column is None:
                     raise DorisError(f"列不存在：{column_name}", code=1091,
+                                     sqlstate="42000")
+                canonical_name = column["name"]
+                if any(name.casefold() == canonical_name.casefold()
+                       for name in key_columns):
+                    raise DorisError("不能删除 Duplicate Key 列", code=1235,
                                      sqlstate="42000")
                 session.conn.execute(
                     f"ALTER TABLE {_quote(record['physical'])} "
-                    f"DROP COLUMN {_quote(column_name)}")
-                columns = [column for column in columns
-                           if column["name"] != column_name]
+                    f"DROP COLUMN {_quote(canonical_name)}")
+                columns = [item for item in columns
+                           if item["name"].casefold() != canonical_name.casefold()]
             elif rename:
                 old_name, end = _read_identifier(action, rename.end())
                 to = re.match(r"(?is)\s+TO\s+", action[end:])
@@ -465,25 +477,31 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                 if action[end:].strip():
                     raise DorisError("RENAME COLUMN 后有多余内容", code=1064,
                                      sqlstate="42000")
-                if not any(column["name"] == old_name for column in columns):
+                column = _find_column(columns, old_name)
+                if column is None:
                     raise DorisError(f"列不存在：{old_name}", code=1091,
                                      sqlstate="42000")
-                if any(column["name"] == new_name for column in columns):
+                canonical_name = column["name"]
+                if any(item["name"].casefold() == new_name.casefold()
+                       and item["name"].casefold() != canonical_name.casefold()
+                       for item in columns):
                     raise DorisError(f"列已存在：{new_name}", code=1060,
                                      sqlstate="42S21")
                 session.conn.execute(
                     f"ALTER TABLE {_quote(record['physical'])} "
-                    f"RENAME COLUMN {_quote(old_name)} TO {_quote(new_name)}")
-                columns = [dict(column, name=new_name) if column["name"] == old_name
-                           else column for column in columns]
-                key_columns = [new_name if name == old_name else name
-                               for name in key_columns]
+                    f"RENAME COLUMN {_quote(canonical_name)} TO {_quote(new_name)}")
+                columns = [dict(item, name=new_name)
+                           if item["name"].casefold() == canonical_name.casefold()
+                           else item for item in columns]
+                key_columns = [new_name if name.casefold() == canonical_name.casefold()
+                               else name for name in key_columns]
             else:
                 raise DorisError(f"ALTER TABLE 操作暂不支持：{action}", code=1235,
                                  sqlstate="42000")
+            create_options = _create_table_option_segments(record["create_sql"])
             create_sql = _render_create_sql(
-                table_name, columns, key_columns,
-                table_comment=_table_comment(record["create_sql"]))
+                table_name, columns, key_columns, record["key_model"],
+                create_options=create_options)
             session.catalog.update_table(
                 database, table_name, columns, key_columns, create_sql)
     except DorisError:
@@ -505,9 +523,32 @@ def _table_comment(create_sql: str) -> str | None:
     return None
 
 
+def _find_column(columns: list[ColumnMetadata], name: str) -> ColumnMetadata | None:
+    return next((column for column in columns
+                 if column["name"].casefold() == name.casefold()), None)
+
+
+def _create_table_option_segments(create_sql: str) -> tuple[str, str]:
+    match = re.match(r"(?is)^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?", create_sql)
+    if not match:
+        return "", ""
+    try:
+        _, _, position = _read_qualified_identifier(create_sql, match.end())
+        position = _skip_space(create_sql, position)
+        _, position = _parenthesized(create_sql, position)
+    except DorisError:
+        return "", ""
+    tail = create_sql[position:].strip().removesuffix(";").rstrip()
+    key_match = re.search(r"(?is)\b(?:DUPLICATE|UNIQUE)\s+KEY\s*\(", tail)
+    if key_match is None:
+        return "", ""
+    _, key_end = _parenthesized(tail, tail.find("(", key_match.start()))
+    return tail[:key_match.start()].strip(), tail[key_end:].strip()
+
+
 def _render_create_sql(table_name: str, columns: list[ColumnMetadata],
-                       key_columns: list[str], *,
-                       table_comment: str | None = None) -> str:
+                       key_columns: list[str], key_model: str, *,
+                       create_options: tuple[str, str] = ("", "")) -> str:
     declarations = []
     for column in columns:
         declaration = f"`{column['name'].replace('`', '``')}` {column['type']}"
@@ -520,11 +561,14 @@ def _render_create_sql(table_name: str, columns: list[ColumnMetadata],
         declarations.append(declaration)
     keys = ", ".join(f"`{name.replace('`', '``')}`" for name in key_columns)
     table = table_name.replace("`", "``")
-    result = (f"CREATE TABLE `{table}` ({', '.join(declarations)}) "
-              f"DUPLICATE KEY ({keys})")
-    if table_comment is not None:
-        result += " COMMENT '" + table_comment.replace("'", "''") + "'"
-    return result
+    before_key, after_key = create_options
+    parts = [f"CREATE TABLE `{table}` ({', '.join(declarations)})"]
+    if before_key:
+        parts.append(before_key)
+    parts.append(f"{key_model} KEY ({keys})")
+    if after_key:
+        parts.append(after_key)
+    return " ".join(parts)
 
 
 @contextmanager
@@ -655,27 +699,39 @@ def _normalize_default(value: str) -> str:
                      sqlstate="42000")
 
 
-def _parse_create_tail(tail: str) -> tuple[list[str], str]:
+def _parse_create_tail(tail: str) -> tuple[str, list[str], str]:
     remaining = tail.strip()
     model_match = re.search(r"(?is)\b(DUPLICATE|UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*\(",
                             remaining)
     if model_match is None:
-        raise DorisError("首版只支持显式 DUPLICATE KEY 表", code=1235,
+        raise DorisError("首版只支持显式 DUPLICATE 或 UNIQUE KEY 表", code=1235,
                          sqlstate="42000")
-    model = model_match.group(1).upper()
-    if model != "DUPLICATE":
-        raise DorisError(f"首版不支持 {model} KEY 表", code=1235,
+    key_model = model_match.group(1).upper()
+    if key_model not in {"DUPLICATE", "UNIQUE"}:
+        raise DorisError(f"首版不支持 {key_model} KEY 表", code=1235,
                          sqlstate="42000")
     open_position = remaining.find("(", model_match.start())
     key_text, close_position = _parenthesized(remaining, open_position)
-    key_columns = [_read_identifier(item, 0)[0]
-                   for item in _split_top_level(key_text) if item.strip()]
+    key_items = _split_top_level(key_text)
+    if not key_items or any(not item.strip() for item in key_items):
+        raise DorisError(f"{key_model} KEY 列不能为空或重复", code=1064,
+                         sqlstate="42000")
+    key_columns = []
+    for item in key_items:
+        name, item_end = _read_identifier(item, 0)
+        if item[item_end:].strip():
+            raise DorisError(f"{key_model} KEY 列定义语法错误", code=1064,
+                             sqlstate="42000")
+        key_columns.append(name)
+    if len({name.casefold() for name in key_columns}) != len(key_columns):
+        raise DorisError(f"{key_model} KEY 列不能为空或重复", code=1064,
+                         sqlstate="42000")
     remaining = remaining[:model_match.start()] + remaining[close_position:]
     remaining = _strip_create_options(remaining)
     if remaining.strip():
         raise DorisError(f"CREATE TABLE 选项暂不支持：{remaining.strip()}",
                          code=1235, sqlstate="42000")
-    return key_columns, remaining
+    return key_model, key_columns, remaining
 
 
 def _strip_create_options(tail: str) -> str:
