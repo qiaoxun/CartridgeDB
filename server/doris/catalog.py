@@ -52,6 +52,11 @@ class Catalog:
             "CREATE TABLE IF NOT EXISTS _doris_catalog_autoincrement ("
             "physical TEXT PRIMARY KEY, high_watermark INTEGER NOT NULL DEFAULT 0)")
         self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS _doris_external_tables ("
+            "catalog_name TEXT NOT NULL, database_name TEXT NOT NULL, schema_name TEXT NOT NULL, "
+            "name TEXT NOT NULL, physical TEXT NOT NULL UNIQUE, columns_json TEXT NOT NULL, "
+            "source TEXT NOT NULL, PRIMARY KEY(catalog_name, schema_name, name))")
+        self.conn.execute(
             "CREATE TABLE IF NOT EXISTS _doris_catalog_constraints ("
             "database_name TEXT NOT NULL, table_name TEXT NOT NULL, name TEXT NOT NULL, "
             "constraint_type TEXT NOT NULL, columns_json TEXT NOT NULL, index_name TEXT, "

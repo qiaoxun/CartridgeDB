@@ -308,8 +308,8 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、swap=False 同库本地表替换、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、SET NAMES/CHARACTER SET 安全词法兼容、日期时间与字符串函数、MurmurHash3、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义。",
-      "tests": 267,
+      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、swap=False 同库本地表替换、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、SET NAMES/CHARACTER SET 安全词法兼容、日期时间与字符串函数、MurmurHash3、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义；可配置有界本地 JSONL 快照并以只读三段 `catalog.schema.table` 关系公开，不提供 JDBC 或远端连通性。",
+      "tests": 278,
       "parity": 1,
       "capabilities": [
         {

@@ -11,6 +11,7 @@ import time
 from decimal import Decimal, InvalidOperation, localcontext
 
 from .catalog import Catalog, ColumnMetadata, TableMetadata
+from .external import external_table, iter_external_tables
 from .functions import doris_length, left, murmur_hash3_64, right
 from .sql import DorisError, Result, _table_comment, _value_size, execute
 
@@ -475,6 +476,9 @@ class DorisSession:
             return _SYSTEM_TABLES.get(name.casefold())
         return self.catalog.table(database, name)
 
+    def external_table_record(self, catalog: str, schema: str, name: str):
+        return external_table(self.conn, catalog, schema, name)
+
     def use_database(self, name: str) -> None:
         if name.casefold() == INFORMATION_SCHEMA:
             self.database = INFORMATION_SCHEMA
@@ -616,6 +620,17 @@ class DorisSession:
                         append("statistics", self._statistics_row(
                             database, table["name"], 0 if unique else 1,
                             index_name, position, column_name, direction, column))
+
+        # External snapshots intentionally appear only as logical schema/table/column rows.
+        # They are local, imported copies, not live JDBC catalog metadata.
+        for snapshot in iter_external_tables(self.conn):
+            append("tables", (snapshot["schema"], snapshot["name"], "BASE TABLE", "LOCAL SNAPSHOT",
+                              None, f"snapshot: {snapshot['source']} (refresh by import)", None))
+            for ordinal, column in enumerate(snapshot["columns"], 1):
+                type_name = column["type"]
+                data_type = re.split(r"[<(]", type_name, maxsplit=1)[0].strip()
+                append("columns", (snapshot["schema"], snapshot["name"], column["name"], ordinal,
+                                   None, "YES", data_type, type_name, "local snapshot", ""))
 
         for key in _SYSTEM_TABLES:
             flush(key)

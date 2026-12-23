@@ -73,7 +73,30 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 
 服务仅支持 `mysql_native_password` 风格的单用户鉴权，不提供用户/角色/GRANT、TLS 或压缩。控制台没有登录鉴权，也应保持本机监听。不要把协议端口或控制台暴露到不可信网络。数据库、表和列标识符上限为 256 UTF-8 字节。
 
-## 3. DorisCompat v1 支持范围
+## 3. 本地快照外部目录（Task 5.3）
+
+可为**单个项目**的 Doris 服务设置 `snapshot_import_root` 与 `snapshot_manifest`。相对 `snapshot_import_root` 按项目 `data` 目录解析。服务启动时只从该本地根目录导入 JSONL，不会连接 PostgreSQL、JDBC 或任何网络服务。两个选项必须一起设置；导入失败会阻止服务启动，并保留已有数据库文件中的上一份成功快照。
+
+```jsonc
+"doris": {
+  "enabled": true,
+  "port": 9030,
+  "snapshot_import_root": "imports/salesforce",
+  "snapshot_manifest": "manifest.json"
+}
+```
+
+`manifest.json` 必须是 UTF-8 JSON，格式如下。`database` 是逻辑快照命名空间；USL 保持使用未改写的三段关系名 `catalog.schema.table`，例如 `pg_salesforce.00112233-4455-6677-8899-aabbccddeeff.staging_department`。UUID-like schema 名也可不加引号。
+
+```json
+{"version":1,"catalogs":[{"name":"pg_salesforce","database":"snapshot","schemas":[{"name":"00112233-4455-6677-8899-aabbccddeeff","tables":[{"name":"staging_department","snapshot":"department.jsonl","format":"jsonl","columns":[{"name":"id","type":"BIGINT"},{"name":"name","type":"VARCHAR"}]}]}]}]}
+```
+
+每个 JSONL 行必须是 UTF-8 JSON 对象，字段集与 `columns` 完全一致，值必须匹配声明类型。导入拒绝绝对路径、`..` traversal、符号链接、非法标识符、畸形 JSON/JSONL、超过 64 MiB 或 100,000 行的快照。数据先写入 staging 表，在同一 SQLite savepoint 中原子替换；失败不会替换最后一份成功快照。当前只实现 JSONL，CSV 尚未实现。
+
+外部表只读，可用于 SELECT、JOIN、prepared 参数、CTE、集合及已支持的窗口查询。INSERT、UPDATE、DELETE、DROP、ALTER 和引用外部表的 CTAS 返回 Doris 只读错误。`information_schema.tables`/`columns` 显示逻辑 schema/table/column，并将表类型标为 `LOCAL SNAPSHOT`、注释为刷新提示；不会公开 `_doris_ext_*` 物理表名。它不声称或模拟 live JDBC、PostgreSQL 连通性、远端 schema discovery、增量同步、权限映射或事务。
+
+## 4. DorisCompat v1 支持范围
 
 ### 数据库与表
 

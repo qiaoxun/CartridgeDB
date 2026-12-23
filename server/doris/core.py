@@ -15,6 +15,7 @@ from ..log import log
 from ..mysql import auth, wire
 from ..version import __version__
 from .catalog import Catalog
+from .external import ExternalCatalogError, SnapshotCatalogImporter
 from .prepared import PreparedStatement, count_parameters
 from .session import (
     DorisError,
@@ -79,6 +80,23 @@ class DorisMiddleware(Middleware):
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self._init_db()
+        import_root = config.get("snapshot_import_root")
+        manifest = config.get("snapshot_manifest")
+        if bool(import_root) != bool(manifest):
+            raise ValueError("doris 快照目录和 manifest 必须同时配置")
+        if import_root:
+            root = str(import_root)
+            if not os.path.isabs(root):
+                root = os.path.join(self.data_dir, root)
+            root = os.path.abspath(root)
+            try:
+                conn = sqlite3.connect(self.path, isolation_level=None, timeout=30.0)
+                try:
+                    SnapshotCatalogImporter(conn, root).import_manifest(str(manifest))
+                finally:
+                    conn.close()
+            except ExternalCatalogError as exc:
+                raise ValueError(f"doris 快照导入失败：{exc}") from None
 
     def _init_db(self) -> None:
         conn = sqlite3.connect(self.path, isolation_level=None, timeout=30.0)

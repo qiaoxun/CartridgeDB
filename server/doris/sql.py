@@ -361,6 +361,8 @@ def execute(session: DorisSession, statement: str, *,
     head = first_keyword(text)
     second = tokens[1].value.upper() if len(tokens) > 1 and tokens[1].kind == "word" else ""
     _validate_select_subset(head, tokens, text)
+    if head in {"INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE"}:
+        _reject_external_write(session, text)
     if head == "CREATE" and second == "DATABASE":
         session.begin_if_needed()
         return _create_database(session, text)
@@ -479,6 +481,20 @@ def execute(session: DorisSession, statement: str, *,
         return _execute_sqlite(session, text, parameters=parameters)
     raise DorisError(f"DorisCompat v1 暂不支持语句：{head}", code=1235,
                      sqlstate="42000")
+
+
+def _reject_external_write(session: DorisSession, statement: str) -> None:
+    """Reject DML/DDL mentioning an allowlisted three-part snapshot relation."""
+    tokens = _tokens(statement)
+    for index in range(len(tokens) - 4):
+        if (tokens[index].kind in {"word", "identifier"}
+                and tokens[index + 1].value == "."
+                and tokens[index + 2].kind in {"word", "identifier"}
+                and tokens[index + 3].value == "."
+                and tokens[index + 4].kind in {"word", "identifier"}
+                and session.external_table_record(tokens[index].value, tokens[index + 2].value,
+                                                  tokens[index + 4].value) is not None):
+            raise DorisError("只读快照外部表不支持写入或 DDL", code=1044, sqlstate="HY000")
 
 
 def _reject_sqlite_insert_conflict_syntax(tokens: list[_Token]) -> None:
@@ -4221,16 +4237,28 @@ def _referenced_tables(session: DorisSession, statement: str, *,
         database = None
         table_name = first.value
         end_index = first_index
-        if (first_index + 2 < len(tokens) and tokens[first_index + 1].value == "."
-                and tokens[first_index + 2].kind in {"word", "identifier"}):
-            database = first.value
-            table_name = tokens[first_index + 2].value
-            end_index = first_index + 2
-        database = _selected_database(session, database)
-        record = session.table_record(database, table_name)
-        if record is None:
-            raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
-                             sqlstate="42S02")
+        record = None
+        if (first_index + 4 < len(tokens) and tokens[first_index + 1].value == "."
+                and tokens[first_index + 2].kind in {"word", "identifier"}
+                and tokens[first_index + 3].value == "."
+                and tokens[first_index + 4].kind in {"word", "identifier"}):
+            record = session.external_table_record(first.value, tokens[first_index + 2].value,
+                                                   tokens[first_index + 4].value)
+            table_name = tokens[first_index + 4].value
+            end_index = first_index + 4
+            if record is None:
+                raise DorisError(f"外部目录/schema/表不存在：{first.value}.{tokens[first_index + 2].value}.{table_name}", code=1146, sqlstate="42S02")
+        else:
+            if (first_index + 2 < len(tokens) and tokens[first_index + 1].value == "."
+                    and tokens[first_index + 2].kind in {"word", "identifier"}):
+                database = first.value
+                table_name = tokens[first_index + 2].value
+                end_index = first_index + 2
+            database = _selected_database(session, database)
+            record = session.table_record(database, table_name)
+            if record is None:
+                raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                                 sqlstate="42S02")
         tables.append(record)
         aliases[table_name.casefold()] = record
         alias_index = end_index + 1
@@ -4378,20 +4406,35 @@ def _rewrite_table_references(session: DorisSession, statement: str,
         table_name = first.value
         table_index = first_index
         end = first.end
-        if (first_index + 2 < len(tokens) and tokens[first_index + 1].value == "."
-                and tokens[first_index + 2].kind in {"word", "identifier"}):
-            database = first.value
-            table_name = tokens[first_index + 2].value
-            table_index = first_index + 2
+        external = False
+        record = None
+        if (first_index + 4 < len(tokens) and tokens[first_index + 1].value == "."
+                and tokens[first_index + 2].kind in {"word", "identifier"}
+                and tokens[first_index + 3].value == "."
+                and tokens[first_index + 4].kind in {"word", "identifier"}):
+            catalog_name, schema_name = first.value, tokens[first_index + 2].value
+            table_name = tokens[first_index + 4].value
+            table_index = first_index + 4
             end = tokens[table_index].end
-        database = _selected_database(session, database)
-        if database.casefold() == INFORMATION_SCHEMA and token.value.upper() == "INTO":
-            raise DorisError("information_schema 是只读系统数据库", code=1044,
-                             sqlstate="42000")
-        record = session.table_record(database, table_name)
-        if record is None:
-            raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
-                             sqlstate="42S02")
+            record = session.external_table_record(catalog_name, schema_name, table_name)
+            external = True
+            if record is None:
+                raise DorisError(f"外部目录/schema/表不存在：{catalog_name}.{schema_name}.{table_name}", code=1146, sqlstate="42S02")
+        else:
+            if (first_index + 2 < len(tokens) and tokens[first_index + 1].value == "."
+                    and tokens[first_index + 2].kind in {"word", "identifier"}):
+                database = first.value
+                table_name = tokens[first_index + 2].value
+                table_index = first_index + 2
+                end = tokens[table_index].end
+            database = _selected_database(session, database)
+            if database.casefold() == INFORMATION_SCHEMA and token.value.upper() == "INTO":
+                raise DorisError("information_schema 是只读系统数据库", code=1044, sqlstate="42000")
+            record = session.table_record(database, table_name)
+            if record is None:
+                raise DorisError(f"表不存在：{database}.{table_name}", code=1146, sqlstate="42S02")
+        if external and token.value.upper() not in {"FROM", "JOIN"}:
+            raise DorisError("只读快照外部表不支持写入或 DDL", code=1044, sqlstate="HY000")
         physical = _quote(record["physical"])
         if token.value.upper() in {"FROM", "JOIN"}:
             alias_index = table_index + 1
@@ -4421,6 +4464,8 @@ def _rewrite_database_qualified_columns(session: DorisSession,
     qualified = [index for index, token in enumerate(tokens)
                  if token.kind in {"word", "identifier"}
                  and index + 4 < len(tokens)
+                 and not (index > 0 and tokens[index - 1].kind == "word"
+                          and tokens[index - 1].value.upper() in {"FROM", "JOIN"})
                  and tokens[index + 1].value == "."
                  and tokens[index + 2].kind in {"word", "identifier"}
                  and tokens[index + 3].value == "."
@@ -4718,6 +4763,12 @@ def _tokens(text: str) -> list[_Token]:
             value, index = _quoted(text, index, string_literal=char == "'")
             kind = "string" if char == "'" else "identifier"
             tokens.append(_Token(kind, value, start, index))
+            continue
+        uuid_match = re.match(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}(?![A-Za-z0-9_$])", text[index:])
+        if uuid_match:
+            start = index
+            index += len(uuid_match.group(0))
+            tokens.append(_Token("word", text[start:index], start, index))
             continue
         if char.isalnum() or char in "_$":
             start = index

@@ -237,11 +237,11 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 5.3 PostgreSQL JDBC catalog emulation
 
-- [ ] Implement configured external catalog metadata and three-part `catalog.database.table` resolution.
+- [x] Implement configured, allowlisted local JSONL snapshot metadata and three-part `catalog.schema.table` resolution for the unchanged `pg_salesforce.<UUID-like schema>.staging_department` form. The manifest retains a logical `database` snapshot namespace but it is not a live JDBC database.
 - [ ] Add a PostgreSQL source adapter without modifying USL; keep credentials out of logs.
 - [ ] Push down supported SELECTs or materialize bounded results locally with strict row/byte/time limits.
-- [ ] Support the `pg_salesforce` source patterns used by USL dbt models.
-- [ ] Reject unsupported cross-engine writes and distributed pushdown explicitly.
+- [x] Support bounded local snapshot reads for `pg_salesforce` source patterns: joins, parameters, CTE/set/window queries, metadata discovery, and explicit external-write rejection.
+- [x] Reject unsupported external writes and distributed pushdown explicitly. CSV and live JDBC remain unsupported.
 
 **Acceptance:** Unchanged USL dbt models can read their PostgreSQL source and materialize supported Doris targets locally.
 
