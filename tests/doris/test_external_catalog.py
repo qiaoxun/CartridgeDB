@@ -217,6 +217,36 @@ class SnapshotCatalogTest(unittest.TestCase):
         self.assertEqual(result.rows, [("staging_department",)])
         self.assertNotIn("_doris_ext_", str(result.rows))
 
+    def test_metadata_columns_include_length_precision_and_scale(self) -> None:
+        schema = "00112233-4455-6677-8899-aabbccddeeff"
+        (self.root / "metrics.jsonl").write_text(
+            '{"id":1,"name":"Sales","code":"SLS","amount":12.5}\n',
+            encoding="utf-8")
+        (self.root / "manifest.json").write_text(json.dumps({
+            "version": 1,
+            "catalogs": [{"name": "pg_salesforce", "database": "snapshot",
+                          "schemas": [{"name": schema, "tables": [
+                              {"name": "staging_metrics", "snapshot": "metrics.jsonl",
+                               "format": "jsonl", "columns": [
+                                   {"name": "id", "type": "BIGINT"},
+                                   {"name": "name", "type": "VARCHAR"},
+                                   {"name": "code", "type": "VARCHAR(64)"},
+                                   {"name": "amount", "type": "DOUBLE"}]}]}]}]}),
+            encoding="utf-8")
+        self.importer.import_manifest("manifest.json")
+        result = self.session.execute(
+            f"select column_name as `column`, column_type as `dtype`, "
+            f"character_maximum_length as char_size, numeric_precision, numeric_scale "
+            f"from information_schema.columns "
+            f"where table_schema = '{schema}' and table_name = 'staging_metrics' "
+            f"order by ordinal_position")
+        self.assertEqual(result.rows, [
+            ("id", "BIGINT", None, None, None),
+            ("name", "VARCHAR", None, None, None),
+            ("code", "VARCHAR(64)", 64, None, None),
+            ("amount", "DOUBLE", None, None, None),
+        ])
+
     def test_normal_doris_session_creates_external_metadata_table(self) -> None:
         self.assertIsNotNone(self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_doris_external_tables'").fetchone())

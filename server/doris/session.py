@@ -303,6 +303,22 @@ def _system_column(name: str, type_name: str) -> ColumnMetadata:
     return {"name": name, "type": type_name, "nullable": True, "default": None}
 
 
+def _column_type_metrics(type_name: str) -> tuple[int | None, int | None, int | None]:
+    """Return (character_maximum_length, numeric_precision, numeric_scale)."""
+    normalized = type_name.strip().upper()
+    char_match = re.fullmatch(r"(?:VAR)?CHAR\s*\(\s*(\d+)\s*\)", normalized)
+    if char_match:
+        return int(char_match.group(1)), None, None
+    decimal_match = re.fullmatch(
+        r"(?:DECIMAL(?:V[23]?|32|64|128|256)?|NUMERIC)"
+        r"\s*\(\s*(\d+)(?:\s*,\s*(\d+))?\s*\)",
+        normalized,
+    )
+    if decimal_match:
+        return None, int(decimal_match.group(1)), int(decimal_match.group(2) or 0)
+    return None, None, None
+
+
 _SYSTEM_TABLES: dict[str, TableMetadata] = {
     "tables": {
         "name": "TABLES",
@@ -333,6 +349,9 @@ _SYSTEM_TABLES: dict[str, TableMetadata] = {
             _system_column("COLUMN_TYPE", "VARCHAR(256)"),
             _system_column("COLUMN_COMMENT", "VARCHAR(1024)"),
             _system_column("EXTRA", "VARCHAR(256)"),
+            _system_column("CHARACTER_MAXIMUM_LENGTH", "BIGINT"),
+            _system_column("NUMERIC_PRECISION", "BIGINT"),
+            _system_column("NUMERIC_SCALE", "BIGINT"),
         ],
         "key_columns": [],
         "create_sql": "",
@@ -630,7 +649,8 @@ class DorisSession:
                 append("columns", (
                     INFORMATION_SCHEMA, system["name"], column["name"], ordinal,
                     column["default"], "YES" if column["nullable"] else "NO",
-                    data_type, type_name, column.get("comment", ""), ""))
+                    data_type, type_name, column.get("comment", ""), "",
+                    *_column_type_metrics(type_name)))
 
         for routine_name in sorted(self._registered_functions):
             append("routines", (
@@ -649,7 +669,8 @@ class DorisSession:
                         database, table["name"], column["name"], ordinal,
                         column["default"], "YES" if column["nullable"] else "NO",
                         data_type, type_name, column.get("comment", ""),
-                        "auto_increment" if column.get("auto_increment") else ""))
+                        "auto_increment" if column.get("auto_increment") else "",
+                        *_column_type_metrics(type_name)))
 
                 if table["key_model"] == "UNIQUE":
                     index_name = "PRIMARY"
@@ -725,7 +746,8 @@ class DorisSession:
                 type_name = column["type"]
                 data_type = re.split(r"[<(]", type_name, maxsplit=1)[0].strip()
                 append("columns", (snapshot["schema"], snapshot["name"], column["name"], ordinal,
-                                   None, "YES", data_type, type_name, "local snapshot", ""))
+                                   None, "YES", data_type, type_name, "local snapshot", "",
+                                   *_column_type_metrics(type_name)))
 
         for key in _SYSTEM_TABLES:
             flush(key)

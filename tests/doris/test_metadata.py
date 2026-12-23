@@ -65,6 +65,59 @@ class DorisMetadataTest(unittest.TestCase):
         self.assertEqual(columns.rows,
                          [("id", "BIGINT"), ("title", "VARCHAR"), ("score", "DECIMAL")])
 
+    def test_dbt_doris_get_columns_in_relation_metrics(self) -> None:
+        self.session.execute(
+            "CREATE TABLE dbt_types ("
+            "col_varchar VARCHAR(255), "
+            "col_char CHAR(8), "
+            "col_string STRING, "
+            "col_decimal DECIMAL(12,4), "
+            "col_decimal_default_scale DECIMAL(10), "
+            "col_bigint BIGINT, "
+            "col_int INT, "
+            "col_double DOUBLE, "
+            "col_date DATE"
+            ") DUPLICATE KEY(col_bigint)")
+        query = """
+            select column_name as `column`, column_type as `dtype`,
+                   character_maximum_length as char_size, numeric_precision, numeric_scale
+            from information_schema.columns
+            where table_schema = 'analytics' and table_name = 'dbt_types'
+            order by ordinal_position
+        """
+        result = self.session.execute(query)
+        self.assertEqual(result.columns, [
+            "column", "dtype", "char_size", "NUMERIC_PRECISION", "NUMERIC_SCALE"])
+        self.assertEqual(result.rows, [
+            ("col_varchar", "VARCHAR(255)", 255, None, None),
+            ("col_char", "CHAR(8)", 8, None, None),
+            ("col_string", "STRING", None, None, None),
+            ("col_decimal", "DECIMAL(12,4)", None, 12, 4),
+            ("col_decimal_default_scale", "DECIMAL(10)", None, 10, 0),
+            ("col_bigint", "BIGINT", None, None, None),
+            ("col_int", "INT", None, None, None),
+            ("col_double", "DOUBLE", None, None, None),
+            ("col_date", "DATE", None, None, None),
+        ])
+        all_cols = self.session.execute(
+            "SELECT * FROM information_schema.columns "
+            "WHERE TABLE_SCHEMA = 'analytics' AND TABLE_NAME = 'dbt_types' "
+            "AND COLUMN_NAME = 'col_decimal'")
+        self.assertEqual(all_cols.columns, [
+            "TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "ORDINAL_POSITION",
+            "COLUMN_DEFAULT", "IS_NULLABLE", "DATA_TYPE", "COLUMN_TYPE",
+            "COLUMN_COMMENT", "EXTRA", "CHARACTER_MAXIMUM_LENGTH",
+            "NUMERIC_PRECISION", "NUMERIC_SCALE"])
+        self.assertEqual(all_cols.rows, [
+            ("analytics", "dbt_types", "col_decimal", 4, None, "YES",
+             "DECIMAL", "DECIMAL(12,4)", "", "", None, 12, 4)])
+        sys_col = self.session.execute(
+            "SELECT CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE "
+            "FROM information_schema.columns "
+            "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'TABLES' "
+            "AND COLUMN_NAME = 'TABLE_SCHEMA'")
+        self.assertEqual(sys_col.rows, [(128, None, None)])
+
     def test_usl_catalog_cte_returns_table_comments_owners_and_column_metadata(self) -> None:
         self.session.execute(
             "CREATE TABLE commented (id INT COMMENT 'identifier') "
