@@ -29,6 +29,7 @@ from .session import (
 from .sql import (
     describe_select,
     first_keyword,
+    normalize_statement,
     validate_prepared_delete,
     validate_prepared_insert,
     validate_prepared_update,
@@ -395,7 +396,7 @@ class DorisHandler(Handler):
         try:
             if self.session is None:
                 raise DorisError("连接会话未初始化")
-            statement = payload.decode("utf-8")
+            statement = normalize_statement(payload.decode("utf-8"))
             statement_bytes = len(payload)
             if (len(self.prepared) >= MAX_PREPARED_STATEMENTS
                     or self._prepared_sql_bytes + statement_bytes

@@ -81,7 +81,36 @@ class Result:
 # ---------------------------------------------------------------------------
 
 
-def _segments(sql: str) -> list[tuple[bool, str]]:
+def _is_dash_comment(sql: str, index: int) -> bool:
+    """Whether ``--`` at *index* starts a MySQL standard comment."""
+    if not sql.startswith("--", index):
+        return False
+    follower = index + 2
+    return follower >= len(sql) or sql[follower].isspace() or ord(sql[follower]) < 32
+
+
+def _is_version_comment(sql: str, index: int) -> bool:
+    return sql.startswith("/*!", index)
+
+
+def _line_comment_end(sql: str, index: int) -> int:
+    """Return the first CR or LF after a line-comment opener."""
+    end = index
+    while end < len(sql) and sql[end] not in "\r\n":
+        end += 1
+    return end
+
+
+def _version_comment_sql(body: str, version_gate: int | None) -> str | None:
+    """Return executable version-comment SQL, or ``None`` when gated out."""
+    inner = body[3:-2]
+    match = re.match(r"^(\d{5,6})", inner)
+    if match is not None and version_gate is not None and int(match.group(1)) > version_gate:
+        return None
+    return inner[match.end():] if match is not None else inner
+
+
+def _segments(sql: str, version_gate: int | None = None) -> list[tuple[bool, str]]:
     """切成长度为 2 的 ``(是否代码, 文本)``；字符串/注释/反引号不参与改写。"""
     segments: list[tuple[bool, str]] = []
     buffer: list[str] = []
@@ -101,7 +130,7 @@ def _segments(sql: str) -> list[tuple[bool, str]]:
             start = index
             index += 1
             while index < length:
-                if sql[index] == "\\" and quote == "'":
+                if sql[index] == "\\" and quote in ("'", '"'):
                     index += 2
                     continue
                 if sql[index] == quote:
@@ -125,27 +154,40 @@ def _segments(sql: str) -> list[tuple[bool, str]]:
                     break
                 index += 1
             segments.append((False, sql[start:index]))
-        elif char == "#":
+        elif char == "#" or _is_dash_comment(sql, index):
             flush()
-            end = sql.find("\n", index)
-            index = length if end < 0 else end
-        elif char == "-" and sql[index:index + 2] == "--" and (
-                index + 2 >= length or sql[index + 2] in " \t\r\n"):
-            flush()
-            end = sql.find("\n", index)
-            index = length if end < 0 else end
+            end = _line_comment_end(sql, index)
+            segments.append((False, sql[index:end]))
+            index = end
         elif char == "/" and sql[index:index + 2] == "/*":
             flush()
             end = sql.find("*/", index + 2)
-            body = sql[index:length if end < 0 else end + 2]
-            # MySQL 版本注释 ``/*!40101 SET ... */`` 里的内容是有效 SQL
+            if end < 0:
+                raise MySQLError(wire.ER_PARSE_ERROR,
+                                 "unterminated block comment", "42000")
+            body = sql[index:end + 2]
+            # MySQL 版本注释 ``/*!40101 SET ... */`` 里的内容是有效 SQL.
+            # Segment an enabled body again so quotes and comments inside it
+            # receive the same lexical treatment as top-level SQL.
             if body.startswith("/*!"):
-                inner = body[3:]
-                inner = re.sub(r"^\d+", "", inner)
-                if inner.endswith("*/"):
-                    inner = inner[:-2]
-                segments.append((True, " " + inner + " "))
-            index = length if end < 0 else end + 2
+                inner = _version_comment_sql(body, version_gate)
+                if inner is None:
+                    segments.append((False, body))
+                else:
+                    segments.append((True, " "))
+                    segments.extend(_segments(inner, version_gate))
+                    segments.append((True, " "))
+            else:
+                segments.append((False, body))
+            index = end + 2
+        elif char == "-":
+            # SQLite treats any ``--`` as a comment. Preserve every dash in a
+            # MySQL non-comment run as an individual arithmetic operator.
+            end = index + 1
+            while end < length and sql[end] == "-":
+                end += 1
+            buffer.append(" ".join("-" for _ in range(end - index)))
+            index = end
         else:
             buffer.append(char)
             index += 1
@@ -153,43 +195,79 @@ def _segments(sql: str) -> list[tuple[bool, str]]:
     return segments
 
 
-def _rewrite(sql: str, func) -> str:
+def _rewrite(sql: str, func, version_gate: int | None = None) -> str:
     """只对代码段调用 ``func``。"""
     return "".join(func(text) if is_code else text
-                   for is_code, text in _segments(sql))
+                   for is_code, text in _segments(sql, version_gate))
 
 
-def strip_comments(sql: str) -> str:
+def normalize_statement(sql: str, version_gate: int | None = None) -> str:
+    """Remove only leading SQL trivia before dispatching anchored parsers.
+
+    Executable MySQL version comments remain code. Comments elsewhere remain
+    part of the statement so parameter scanning and rewriting retain their
+    source positions. Unterminated block comments are parse errors.
+    """
+    _segments(sql, version_gate)  # Validate unterminated block comments anywhere in the input.
+    index = 0
+    length = len(sql)
+    while True:
+        while index < length and sql[index].isspace():
+            index += 1
+        if _is_dash_comment(sql, index) or sql.startswith("#", index):
+            newline = _line_comment_end(sql, index)
+            index = length if newline >= length else newline + 1
+            continue
+        if sql.startswith("/*", index):
+            if _is_version_comment(sql, index):
+                end = sql.find("*/", index + 2)
+                if end < 0:
+                    raise MySQLError(wire.ER_PARSE_ERROR,
+                                     "unterminated block comment", "42000")
+                if _version_comment_sql(sql[index:end + 2], version_gate) is not None:
+                    return sql[index:]
+                index = end + 2
+                continue
+            end = sql.find("*/", index + 2)
+            if end < 0:
+                raise MySQLError(wire.ER_PARSE_ERROR,
+                                 "unterminated block comment", "42000")
+            index = end + 2
+            continue
+        return sql[index:]
+
+
+def strip_comments(sql: str, version_gate: int | None = None) -> str:
     """去掉注释（保留 MySQL 版本注释里的 SQL），压缩空白。"""
     text = "".join(part if is_code else (part if part.startswith(("'", '"', "`")) else " ")
-                   for is_code, part in _segments(sql))
+                   for is_code, part in _segments(sql, version_gate))
     return re.sub(r"\s+", " ", text).strip()
 
 
-def first_keyword(sql: str) -> str:
+def first_keyword(sql: str, version_gate: int | None = None) -> str:
     """首关键字（大写），忽略前导括号与空白。"""
-    text = strip_comments(sql)
+    text = strip_comments(sql, version_gate)
     match = re.match(r"[\(\s]*([A-Za-z_]+)", text)
     return match.group(1).upper() if match else ""
 
 
-def strip_final_semicolon(sql: str) -> str:
+def strip_final_semicolon(sql: str, version_gate: int | None = None) -> str:
     """去掉语句末尾的分号（字符串里的分号不动）。"""
     text = sql.rstrip()
+    segments = _segments(text, version_gate)
     if not text.endswith(";"):
-        return text
-    segments = _segments(text)
+        return "".join(part for _, part in segments).strip()
     if segments and segments[-1][0] and segments[-1][1].rstrip().endswith(";"):
         is_code, part = segments[-1]
         segments[-1] = (is_code, part.rstrip()[:-1])
     return "".join(part for _, part in segments).strip()
 
 
-def split_statements(sql: str) -> list[str]:
+def split_statements(sql: str, version_gate: int | None = None) -> list[str]:
     """按顶层分号切多条语句（字符串/注释里的分号不切）。"""
     statements: list[str] = []
     buffer: list[str] = []
-    for is_code, part in _segments(sql):
+    for is_code, part in _segments(sql, version_gate):
         if not is_code:
             buffer.append(part)
             continue
@@ -468,6 +546,9 @@ class Session:
         self.database = database
         self.user = user
         self.server_version = server_version
+        match = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", server_version)
+        self.version_gate = (int(match.group(1)) * 10000 + int(match.group(2)) * 100
+                             + int(match.group(3) or 0)) if match else None
         self.connection_id = connection_id
         self.charset = charset
         self.autocommit = True
@@ -686,10 +767,11 @@ class Session:
     # ------------------------------------------------------------ 执行入口
 
     def execute(self, sql: str) -> Result:
-        text = strip_final_semicolon(strip_comments(sql))
+        text = strip_final_semicolon(
+            normalize_statement(sql, self.version_gate), self.version_gate)
         if not text:
             return Result()
-        keyword = first_keyword(text)
+        keyword = first_keyword(text, self.version_gate)
         if keyword == "SET":
             return self._handle_set(text)
         if keyword == "USE":
@@ -1184,11 +1266,11 @@ _INSERT_IGNORE_RE = re.compile(r"(?is)^\s*INSERT\s+IGNORE\b")
 _STRING_TOKEN = "__SQLITESTR{}__"
 
 
-def _mask_strings(sql: str) -> tuple[str, list[str]]:
+def _mask_strings(sql: str, version_gate: int | None = None) -> tuple[str, list[str]]:
     """把字符串/反引号段替换成占位符，让跨引号的函数改写也能匹配。"""
     parts: list[str] = []
     originals: list[str] = []
-    for is_code, part in _segments(sql):
+    for is_code, part in _segments(sql, version_gate):
         if is_code or part.startswith("`"):
             # 反引号是标识符，不是字符串：保留原名，否则 ``INSERT INTO `t``` 里的
             # 表名会被换成占位符，UPSERT 找不到冲突目标。
@@ -1322,7 +1404,7 @@ def _replace_functions(text: str, session: "Session",
 
 
 def _normalize_sql(text: str, session: "Session") -> str:
-    masked, originals = _mask_strings(text)
+    masked, originals = _mask_strings(text, session.version_gate)
     masked = _LIMIT_RE.sub(
         lambda m: f"LIMIT {m.group(2)} OFFSET {m.group(1)}", masked)
     masked = _FOR_UPDATE_RE.sub("", masked)
@@ -1341,10 +1423,10 @@ def translate(sql: str, session: "Session") -> str:
     return _normalize_sql(sql, session).strip()
 
 
-def bind_literals(sql: str, values) -> str:
+def bind_literals(sql: str, values, version_gate: int | None = None) -> str:
     """把 ``?`` 占位符替换成字面量（COM_STMT_EXECUTE 用）。"""
     iterator = iter(values)
-    segments = _segments(sql)
+    segments = _segments(sql, version_gate)
     output = []
     for is_code, part in segments:
         if not is_code:
@@ -1363,10 +1445,10 @@ def bind_literals(sql: str, values) -> str:
     return "".join(output)
 
 
-def param_count(sql: str) -> int:
+def param_count(sql: str, version_gate: int | None = None) -> int:
     """数 ``?`` 占位符（忽略字符串/注释）。"""
     total = 0
-    for is_code, part in _segments(sql):
+    for is_code, part in _segments(sql, version_gate):
         if is_code:
             total += part.count("?")
     return total
@@ -1696,7 +1778,7 @@ def _translate_truncate(sql: str, session: "Session") -> list[str]:
 
 def translate_ddl(sql: str, session: "Session") -> list[str]:
     """DDL 翻译成 SQLite 语句列表（可能一条拆成多条）。"""
-    text = strip_comments(sql)
+    text = strip_comments(sql, session.version_gate)
     upper = text.upper()
     if upper.startswith("CREATE TABLE") or upper.startswith("CREATE TEMPORARY TABLE"):
         return [_normalize_sql(statement, session)

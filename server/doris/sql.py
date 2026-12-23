@@ -39,7 +39,61 @@ _DECIMAL_LITERAL_CHARS = frozenset("0123456789.eE+-")
 _DECIMAL_ARITHMETIC_OPERATORS = {"+", "-", "*", "/", "%", "&", "|", "^", "~"}
 _UTF8_SIZE_CHUNK_CHARS = 8192
 _MAX_COMPLEX_RESULT_COLUMNS = 4
-_SQL_TRIVIA = r"(?:\s|/\*.*?\*/|--[^\n]*(?:\n|$)|\#[^\n]*(?:\n|$))*"
+_SQL_TRIVIA = r"(?:\s|/\*.*?\*/|--[^\r\n]*(?:\r\n|[\r\n]|$)|\#[^\r\n]*(?:\r\n|[\r\n]|$))*"
+
+
+def _is_dash_comment(text: str, index: int) -> bool:
+    """Whether ``--`` at *index* starts a MySQL-compatible comment."""
+    if not text.startswith("--", index):
+        return False
+    follower = index + 2
+    return follower >= len(text) or text[follower].isspace() or ord(text[follower]) < 32
+
+
+def _is_mysql_version_comment(text: str, index: int) -> bool:
+    return text.startswith("/*!", index)
+
+
+def _line_comment_end(text: str, index: int) -> int:
+    """Return the first CR or LF after a line-comment opener."""
+    end = index
+    while end < len(text) and text[end] not in "\r\n":
+        end += 1
+    return end
+
+
+def _separate_noncomment_dashes(text: str) -> str:
+    """Keep MySQL's non-comment ``--`` from becoming SQLite comments."""
+    pieces: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char in "'\"`":
+            start = index
+            _, index = _quoted(text, index, string_literal=char == "'")
+            pieces.append(text[start:index])
+        elif text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            if end < 0:
+                raise DorisError("块注释未闭合", code=1064, sqlstate="42000")
+            pieces.append(text[index:end + 2])
+            index = end + 2
+        elif _is_dash_comment(text, index) or char == "#":
+            end = _line_comment_end(text, index)
+            pieces.append(text[index:end])
+            index = end
+        elif char == "-":
+            # SQLite turns every ``--`` into a comment. Preserve complete
+            # MySQL non-comment dash runs as separate arithmetic operators.
+            end = index + 1
+            while end < len(text) and text[end] == "-":
+                end += 1
+            pieces.append(" ".join("-" for _ in range(end - index)))
+            index = end
+        else:
+            pieces.append(char)
+            index += 1
+    return "".join(pieces)
 
 
 @dataclass
@@ -403,13 +457,20 @@ def _validate_window_subset(tokens: list[_Token]) -> None:
                 code=1235, sqlstate="42000")
 
 
+def normalize_statement(statement: str) -> str:
+    """Normalize leading Doris-compatible SQL trivia and non-comment dash runs."""
+    text = _separate_noncomment_dashes(statement.strip())
+    text = text[_skip_sql_trivia(text, 0):]
+    if text.endswith(";"):
+        text = text[:-1].rstrip()
+    return text
+
+
 def execute(session: DorisSession, statement: str, *,
             max_rows: int | None = None,
             max_bytes: int | None = None,
             parameters: Sequence | None = None) -> Result:
-    text = statement.strip()
-    if text.endswith(";"):
-        text = text[:-1].rstrip()
+    text = normalize_statement(statement)
     if not text:
         raise DorisError("空 SQL 语句", code=1064, sqlstate="42000")
     tokens = _tokens(text)
@@ -3881,11 +3942,14 @@ def _skip_sql_trivia(statement: str, position: int) -> int:
         if statement[position].isspace():
             position += 1
             continue
-        if statement.startswith("--", position) or statement[position] == "#":
-            newline = statement.find("\n", position)
-            position = len(statement) if newline < 0 else newline + 1
+        if _is_dash_comment(statement, position) or statement[position] == "#":
+            newline = _line_comment_end(statement, position)
+            position = len(statement) if newline >= len(statement) else newline + 1
             continue
         if statement.startswith("/*", position):
+            if _is_mysql_version_comment(statement, position):
+                raise DorisError("DorisCompat v1 不支持 MySQL 版本注释", code=1235,
+                                 sqlstate="42000")
             end = statement.find("*/", position + 2)
             if end < 0:
                 raise DorisError("块注释未闭合", code=1064, sqlstate="42000")
@@ -5136,11 +5200,14 @@ def _tokens(text: str) -> list[_Token]:
         if char.isspace():
             index += 1
             continue
-        if text.startswith("--", index) or char == "#":
-            end = text.find("\n", index)
-            index = len(text) if end < 0 else end + 1
+        if _is_dash_comment(text, index) or char == "#":
+            end = _line_comment_end(text, index)
+            index = len(text) if end >= len(text) else end + 1
             continue
         if text.startswith("/*", index):
+            if _is_mysql_version_comment(text, index):
+                raise DorisError("DorisCompat v1 不支持 MySQL 版本注释", code=1235,
+                                 sqlstate="42000")
             end = text.find("*/", index + 2)
             if end < 0:
                 raise DorisError("块注释未闭合", code=1064, sqlstate="42000")

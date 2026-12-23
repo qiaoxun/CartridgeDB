@@ -19,6 +19,40 @@ class QueryTest(unittest.TestCase):
         self.assertEqual(self.client.query("SELECT 1").rows, [["1"]])
         self.assertEqual(self.client.query("SELECT 1+2*3").rows, [["7"]])
 
+    def test_dash_dash_without_a_whitespace_follower_is_not_a_comment(self) -> None:
+        self.assertEqual(self.client.query("SELECT 1--2").rows, [["3"]])
+        with self.assertRaises(QueryError) as raised:
+            self.client.query("--not-a-comment\nSELECT 1")
+        self.assertEqual(raised.exception.code, 1064)
+
+    def test_version_comments_respect_the_configured_handler_version(self) -> None:
+        for version in ("5.7", "8.0"):
+            with self.subTest(version=version), MyServer(version=version) as server:
+                client = server.connect(database="demo")
+                try:
+                    self.assertEqual(client.query("/*!40101 SELECT 8 */").rows, [["8"]])
+                    self.assertEqual(client.query("/*!40101 SELECT 1--2 */").rows, [["3"]])
+                    self.assertTrue(client.query("/*!99999 SELECT 8 */").ok)
+                    statement_id, params = client.prepare("/*!40101 SELECT ? */")
+                    self.assertEqual(params, 1)
+                    self.assertEqual(client.execute(statement_id, [8]).rows, [[8]])
+                    ignored_id, ignored_params = client.prepare("/*!99999 SELECT ? */")
+                    self.assertEqual(ignored_params, 0)
+                    self.assertTrue(client.execute(ignored_id, []).ok)
+                finally:
+                    client.close()
+
+    def test_cr_line_comments_terminate_before_sql_and_parameters(self) -> None:
+        self.assertEqual(self.client.query("-- comment\rSELECT 1").rows, [["1"]])
+        self.assertEqual(self.client.query("# comment\r\nSELECT 1").rows, [["1"]])
+        statement_id, params = self.client.prepare("-- ignored ?\rSELECT ?")
+        self.assertEqual(params, 1)
+        self.assertEqual(self.client.execute(statement_id, [8]).rows, [[8]])
+
+    def test_dash_runs_are_operators_not_generated_comments(self) -> None:
+        self.assertEqual(self.client.query("SELECT 1---2").rows, [["-1"]])
+        self.assertEqual(self.client.query("SELECT 1----2").rows, [["3"]])
+
     def test_version_database_variables(self) -> None:
         self.assertEqual(self.client.query("SELECT VERSION()").rows,
                          [["8.0.36"]])

@@ -18,6 +18,32 @@ class DorisDdlTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.conn.close()
 
+    def test_leading_comments_are_ignored_for_supported_statements(self) -> None:
+        self.session.execute("-- create\n# create\n/* create */\nCREATE TABLE commented (id INT) DUPLICATE KEY(id)")
+        self.session.execute("/* insert */ INSERT INTO commented VALUES (1)")
+        self.session.execute("-- alter\nALTER TABLE commented ADD COLUMN value INT")
+        self.session.execute("# set\nSET AUTOCOMMIT = 1")
+        self.assertEqual(self.session.execute("/* show */ SHOW TABLES").rows,
+                         [("commented",)])
+
+    def test_dash_dash_without_a_whitespace_follower_is_not_a_comment(self) -> None:
+        self.assertEqual(self.session.execute("SELECT 1--2").rows, [(3,)])
+        for statement in ("--not-a-comment\nSELECT 1", "/*!40101 SELECT 1 */"):
+            with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
+                self.session.execute(statement)
+            self.assertEqual(raised.exception.code, 1064 if statement.startswith("--") else 1235)
+
+    def test_dash_runs_and_cr_line_comments_are_handled_without_sqlite_comments(self) -> None:
+        self.assertEqual(self.session.execute("SELECT 1---2").rows, [(-1,)])
+        self.assertEqual(self.session.execute("SELECT 1----2").rows, [(3,)])
+        self.assertEqual(self.session.execute("-- comment\rSELECT 1").rows, [(1,)])
+        self.assertEqual(self.session.execute("# comment\r\nSELECT 1").rows, [(1,)])
+
+        for statement in ("/* never closes", "-- only\n# only\n/* only */"):
+            with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
+                self.session.execute(statement)
+            self.assertEqual(raised.exception.code, 1064)
+
     def test_ctas_persists_inferred_schema_and_stable_create_sql(self) -> None:
         self.session.execute(
             "CREATE TABLE source (id BIGINT NOT NULL, label VARCHAR(20)) "

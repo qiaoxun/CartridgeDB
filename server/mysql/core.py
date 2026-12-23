@@ -27,6 +27,7 @@ from .sql import (
     Session,
     bind_literals,
     first_keyword,
+    normalize_statement,
     param_count,
     split_statements,
     strip_final_semicolon,
@@ -357,9 +358,15 @@ class MySQLHandler(Handler):
             return
         if self.mw.verbose:
             log("INFO", f"[mysql] Q {sql[:160]}")
-        statements = split_statements(sql) if (
+        raw_statements = split_statements(sql, self.session.version_gate) if (
             self.capabilities & wire.CLIENT_MULTI_STATEMENTS) else [sql]
+        statements = [normalized for statement in raw_statements
+                      if (normalized := normalize_statement(
+                          statement, self.session.version_gate))]
         total = len(statements)
+        if not statements:
+            self._ok()
+            return
         for index, statement in enumerate(statements):
             if not statement.strip():
                 continue
@@ -432,7 +439,7 @@ class MySQLHandler(Handler):
     def _handle_prepare(self, data: bytes) -> None:
         assert self.session is not None
         sql = data.decode("utf-8", "replace").strip().rstrip("\x00")
-        params = param_count(sql)
+        params = param_count(sql, self.session.version_gate)
         statement_id = next(self._statement_ids)
         self.prepared[statement_id] = Prepared(statement_id, sql, params)
         response = bytearray(b"\x00")
@@ -506,7 +513,8 @@ class MySQLHandler(Handler):
             value, offset = wire.decode_binary_value(data, offset, type_code, unsigned)
             values.append(value)
         statement.long_data.clear()
-        bound = bind_literals(statement.sql, values) if count else statement.sql
+        bound = (bind_literals(statement.sql, values, self.session.version_gate)
+                 if count else statement.sql)
         result = self.session.execute(bound)
         self._send_result(result, binary=True)
 

@@ -96,7 +96,60 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
-    def test_handshake_ping_and_query_without_database(self) -> None:
+    def test_comment_prefixed_queries_and_prepared_parameters_over_protocol(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query("-- schema\nCREATE TABLE events (id INT, label VARCHAR(20)) DUPLICATE KEY(id)")
+                statement_id, count = client.prepare(
+                    "/* ignored ? */ INSERT INTO events VALUES (?, ?) -- ignored ?")
+                self.assertEqual(count, 2)
+                client.execute(statement_id, [7, "kept"])
+                self.assertEqual(client.query("# show\nSELECT id, label FROM events").rows,
+                                 [["7", "kept"]])
+            finally:
+                client.close()
+
+    def test_non_comment_dash_dash_and_version_comments_fail_over_protocol(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                self.assertEqual(client.query("SELECT 1--2").rows, [["3"]])
+                for statement in ("--not-a-comment\nSELECT 1", "/*!40101 SELECT 1 */"):
+                    with self.subTest(statement=statement), self.assertRaises(QueryError) as raised:
+                        client.query(statement)
+                    self.assertEqual(raised.exception.code,
+                                     1064 if statement.startswith("--") else 1235)
+                for statement in ("--not-a-comment\nSELECT ?", "/*!40101 SELECT ? */"):
+                    with self.subTest(statement=statement), self.assertRaises(QueryError) as raised:
+                        client.prepare(statement)
+                    self.assertEqual(raised.exception.code, 1235)
+            finally:
+                client.close()
+
+    def test_dash_runs_and_cr_line_comments_work_over_protocol_and_prepare(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                self.assertEqual(client.query("SELECT 1---2").rows, [["-1"]])
+                self.assertEqual(client.query("SELECT 1----2").rows, [["3"]])
+                self.assertEqual(client.query("-- comment\rSELECT 1").rows, [["1"]])
+                self.assertEqual(client.query("# comment\r\nSELECT 1").rows, [["1"]])
+                statement_id, count = client.prepare("-- ignored ?\rSELECT ?")
+                self.assertEqual(count, 1)
+                self.assertEqual(client.execute(statement_id, [8]).rows, [[8]])
+                for statement, expected in (("SELECT 1---?", -1),
+                                            ("SELECT 1----?", 3)):
+                    with self.subTest(statement=statement):
+                        statement_id, count = client.prepare(statement)
+                        self.assertEqual(count, 1)
+                        self.assertEqual(client.execute(statement_id, [2]).rows,
+                                         [[expected]])
+            finally:
+                client.close()
+
         with DorisServer() as server:
             client = server.connect()
             try:
