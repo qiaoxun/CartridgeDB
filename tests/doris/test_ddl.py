@@ -113,6 +113,119 @@ class DorisDdlTest(unittest.TestCase):
             with self.subTest(statement=statement), self.assertRaises(DorisError):
                 self.session.execute(statement)
 
+    def test_ctas_accepts_empty_and_nonempty_comment_before_properties(self) -> None:
+        self.session.execute(
+            "CREATE TABLE `analytics`.`empty_comment__dbt_tmp` COMMENT '' "
+            'PROPERTIES ( "replication_num" = "1" ) as SELECT 1 AS id, \'a\' AS label')
+        empty_create = self.session.execute(
+            "SHOW CREATE TABLE analytics.empty_comment__dbt_tmp").rows[0][1]
+        self.assertIn("COMMENT ''", empty_create)
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='empty_comment__dbt_tmp'").rows,
+            [("",)])
+
+        self.session.execute(
+            "CREATE TABLE analytics.staged COMMENT 'user staging' "
+            "PROPERTIES ('replication_num'='1') AS SELECT 1 AS id")
+        staged_create = self.session.execute("SHOW CREATE TABLE analytics.staged").rows[0][1]
+        self.assertIn("COMMENT 'user staging'", staged_create)
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='staged'").rows,
+            [("user staging",)])
+
+        self.session.execute("ALTER TABLE analytics.staged ADD COLUMN note VARCHAR(20)")
+        self.assertIn("COMMENT 'user staging'",
+                      self.session.execute("SHOW CREATE TABLE analytics.staged").rows[0][1])
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='staged'").rows,
+            [("user staging",)])
+
+        self.session.execute(
+            r"CREATE TABLE analytics.escaped COMMENT 'it\'s a \\ path\nline2\tcol\rend\0x' "
+            "PROPERTIES ('replication_num'='1') AS SELECT 1 AS id")
+        escaped_create = self.session.execute("SHOW CREATE TABLE analytics.escaped").rows[0][1]
+        for control_char in ("\n", "\r", "\t", "\0"):
+            self.assertNotIn(control_char, escaped_create)
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='escaped'").rows,
+            [("it's a \\ path\nline2\tcol\rend\0x",)])
+
+        self.session.execute(
+            'CREATE TABLE analytics.dquoted COMMENT "user ""staging"" \\raw" AS SELECT 1 AS id')
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='dquoted'").rows,
+            [('user "staging" \\raw',)])
+
+        for bad_dq in (
+            'CREATE TABLE analytics.bad_dq1 COMMENT "a\\"b" AS SELECT 1 AS id',
+            'CREATE TABLE analytics.bad_dq2 (id INT) DUPLICATE KEY(id) COMMENT "a\\"b\\"c"',
+            'CREATE TABLE analytics.bad_dq3 COMMENT "a \\" ; \\" b" AS SELECT 1 AS id',
+            'CREATE TABLE analytics.bad_dq4 COMMENT "a \\" -- \\" b" AS SELECT 1 AS id',
+            'CREATE TABLE analytics.bad_dq5 COMMENT "a \\" /* \\" b" AS SELECT 1 AS id',
+        ):
+            with self.subTest(bad_dq=bad_dq), self.assertRaises(DorisError):
+                self.session.execute(bad_dq)
+
+        self.session.execute(
+            "CREATE TABLE analytics.tricky COMMENT 'note (AS SELECT 1) PROPERTIES (\"k\"=\"v\")' "
+            "AS SELECT 1 AS id")
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='tricky'").rows,
+            [('note (AS SELECT 1) PROPERTIES ("k"="v")',)])
+
+        slot_cases = (
+            ("slot_engine", "ENGINE=OLAP COMMENT 'after engine' DUPLICATE KEY(id)", "after engine"),
+            ("slot_key", "DUPLICATE KEY(id) COMMENT 'after key' DISTRIBUTED BY HASH(id) BUCKETS 1", "after key"),
+            ("slot_dist", "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 COMMENT 'after dist' PROPERTIES ('replication_num'='1')", "after dist"),
+            ("slot_props", "PROPERTIES ('replication_num'='1') COMMENT 'after props'", "after props"),
+        )
+        for tbl, options, expected in slot_cases:
+            with self.subTest(tbl=tbl):
+                self.session.execute(f"CREATE TABLE analytics.{tbl} {options} AS SELECT 1 AS id")
+                self.assertEqual(self.session.execute(
+                    f"SELECT TABLE_COMMENT FROM information_schema.tables "
+                    f"WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='{tbl}'").rows,
+                    [(expected,)])
+
+        self.session.execute(
+            "CREATE TABLE analytics.col_comment_only (id INT COMMENT 'col only') DUPLICATE KEY(id)")
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='col_comment_only'").rows,
+            [(None,)])
+
+        from server.doris.sql import _table_comment
+        self.assertIsNone(_table_comment("CREATE TABLE t (id INT) DUPLICATE KEY(id) COMMENT `not_a_literal`"))
+        self.assertIsNone(_table_comment("CREATE TABLE t (id INT COMMENT 'col') DUPLICATE KEY(id)"))
+
+        self.session.execute("CREATE TABLE analytics.no_comment AS SELECT 1 AS id")
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='no_comment'").rows,
+            [(None,)])
+
+    def test_ctas_rejects_duplicate_and_malformed_comment(self) -> None:
+        cases = (
+            "CREATE TABLE bad_dup COMMENT 'a' COMMENT 'b' AS SELECT 1 AS id",
+            "CREATE TABLE bad_dup2 ENGINE=OLAP COMMENT 'a' DUPLICATE KEY(id) COMMENT 'b' AS SELECT 1 AS id",
+            "CREATE TABLE bad_dup3 DUPLICATE KEY(id) COMMENT 'a' DISTRIBUTED BY HASH(id) BUCKETS 1 COMMENT 'b' AS SELECT 1 AS id",
+            "CREATE TABLE bad_dup4 COMMENT 'a' PROPERTIES ('replication_num'='1') COMMENT 'b' AS SELECT 1 AS id",
+            "CREATE TABLE bad_missing COMMENT AS SELECT 1 AS id",
+            "CREATE TABLE bad_num COMMENT 123 AS SELECT 1 AS id",
+            "CREATE TABLE bad_unclosed COMMENT 'abc AS SELECT 1 AS id",
+        )
+        for statement in cases:
+            with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
+                self.session.execute(statement)
+            self.assertEqual(raised.exception.code, 1064)
+            self.assertEqual(raised.exception.sqlstate, "42000")
+
     def test_drop_table_removes_logical_and_physical_table(self) -> None:
         self.session.execute(
             "CREATE TABLE events (id INT) DUPLICATE KEY(id)")

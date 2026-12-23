@@ -58,11 +58,62 @@ class SnapshotCatalogTest(unittest.TestCase):
     def test_writes_and_unknown_names_are_rejected(self) -> None:
         self._import()
         name = "pg_salesforce.00112233-4455-6677-8899-aabbccddeeff.staging_department"
-        for statement in (f"INSERT INTO {name} VALUES (2, 'x')", f"UPDATE {name} SET name='x'", f"DELETE FROM {name}", f"DROP TABLE {name}", f"ALTER TABLE {name} ADD COLUMN x INT", f"CREATE TABLE x AS SELECT * FROM {name}"):
-            with self.assertRaisesRegex(Exception, "只读快照外部表"):
+        for statement in (
+                f"INSERT INTO {name} VALUES (2, 'x')",
+                f"UPDATE {name} SET name='x'",
+                f"DELETE FROM {name}",
+                f"DROP TABLE {name}",
+                f"ALTER TABLE {name} ADD COLUMN x INT",
+                f"CREATE TABLE {name} (id INT)",
+                f"CREATE TABLE {name} AS SELECT 1 AS id",
+                f"CREATE TABLE {name} AS SELECT * FROM {name}"):
+            with self.subTest(statement=statement), self.assertRaisesRegex(Exception, "只读快照外部表") as raised:
                 self.session.execute(statement)
+            self.assertEqual(getattr(raised.exception, "code", None), 1044)
+            self.assertEqual(getattr(raised.exception, "sqlstate", None), "HY000")
         with self.assertRaisesRegex(Exception, "外部目录|外部 schema|外部表"):
             self.session.execute("SELECT * FROM pg_salesforce.missing.staging_department")
+
+    def test_ctas_local_table_can_read_from_external_snapshot_source(self) -> None:
+        self._import('{"id":1,"name":"Sales"}\n{"id":2,"name":"Eng"}\n')
+        name = "pg_salesforce.00112233-4455-6677-8899-aabbccddeeff.staging_department"
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            f"CREATE TABLE `analytics`.`dept__dbt_tmp` COMMENT '' "
+            f'PROPERTIES ( "replication_num" = "1" ) as '
+            f"SELECT id, name FROM {name} WHERE id > ?",
+            parameters=(0,))
+        self.assertEqual(self.session.execute(
+            "SELECT id, name FROM analytics.dept__dbt_tmp ORDER BY id").rows,
+            [(1, "Sales"), (2, "Eng")])
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='dept__dbt_tmp'").rows,
+            [("",)])
+        self.session.execute(
+            f"CREATE TABLE analytics.dept_copy AS SELECT id, name FROM {name}")
+        self.assertEqual(self.session.execute(
+            "SELECT COUNT(*) FROM analytics.dept_copy").rows, [(2,)])
+        self.session.execute(
+            f"CREATE TABLE analytics.dept_cte AS "
+            f"WITH d AS (SELECT id, name FROM {name}) SELECT id, name FROM d")
+        self.assertEqual(self.session.execute(
+            "SELECT id, name FROM analytics.dept_cte ORDER BY id").rows,
+            [(1, "Sales"), (2, "Eng")])
+        self.session.execute(
+            f"CREATE TABLE analytics.dept_fake_comment "
+            f"COMMENT 'AS SELECT {name}' /* AS SELECT {name} */ AS SELECT id FROM {name}")
+        self.assertEqual(self.session.execute(
+            "SELECT COUNT(*) FROM analytics.dept_fake_comment").rows, [(2,)])
+        for rejected in (
+            f"CREATE TABLE {name} AS SELECT id FROM analytics.dept_copy",
+            f"CREATE TABLE IF NOT EXISTS {name} AS SELECT id FROM analytics.dept_copy",
+        ):
+            with self.subTest(rejected=rejected), self.assertRaisesRegex(Exception, "只读快照外部表") as raised:
+                self.session.execute(rejected)
+            self.assertEqual(getattr(raised.exception, "code", None), 1044)
+            self.assertEqual(getattr(raised.exception, "sqlstate", None), "HY000")
 
     def test_rejects_path_escape_symlink_oversize_and_malformed_rows_atomically(self) -> None:
         self._import()

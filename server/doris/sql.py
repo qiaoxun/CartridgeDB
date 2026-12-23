@@ -771,17 +771,54 @@ def execute(session: DorisSession, statement: str, *,
                      sqlstate="42000")
 
 
+def _ctas_as_token_index(tokens: list[_Token]) -> int | None:
+    if (len(tokens) < 4
+            or tokens[0].kind != "word" or tokens[0].value.upper() != "CREATE"
+            or tokens[1].kind != "word" or tokens[1].value.upper() != "TABLE"):
+        return None
+    position = 2
+    if (position + 2 < len(tokens)
+            and tokens[position].kind == "word" and tokens[position].value.upper() == "IF"
+            and tokens[position + 1].kind == "word" and tokens[position + 1].value.upper() == "NOT"
+            and tokens[position + 2].kind == "word" and tokens[position + 2].value.upper() == "EXISTS"):
+        position += 3
+    if position >= len(tokens) or tokens[position].kind not in {"word", "identifier"}:
+        return None
+    position += 1
+    while (position + 1 < len(tokens)
+           and tokens[position].kind == "symbol" and tokens[position].value == "."
+           and tokens[position + 1].kind in {"word", "identifier"}):
+        position += 2
+    if position < len(tokens) and tokens[position].kind == "symbol" and tokens[position].value == "(":
+        return None
+    depth = 0
+    for index in range(position, len(tokens) - 1):
+        token = tokens[index]
+        if token.kind == "symbol" and token.value == "(":
+            depth += 1
+        elif token.kind == "symbol" and token.value == ")":
+            depth = max(0, depth - 1)
+        elif (depth == 0 and token.kind == "word" and token.value.upper() == "AS"
+              and tokens[index + 1].kind == "word"
+              and tokens[index + 1].value.upper() in {"SELECT", "WITH"}):
+            return index
+    return None
+
+
 def _reject_external_write(session: DorisSession, statement: str) -> None:
-    """Reject DML/DDL mentioning an allowlisted three-part snapshot relation."""
+    """Reject DML/DDL targeting or writing an allowlisted three-part snapshot relation."""
     tokens = _tokens(statement)
-    for index in range(len(tokens) - 4):
-        if (tokens[index].kind in {"word", "identifier"}
-                and tokens[index + 1].value == "."
-                and tokens[index + 2].kind in {"word", "identifier"}
-                and tokens[index + 3].value == "."
-                and tokens[index + 4].kind in {"word", "identifier"}
-                and session.external_table_record(tokens[index].value, tokens[index + 2].value,
-                                                  tokens[index + 4].value) is not None):
+    as_index = _ctas_as_token_index(tokens)
+    scan_tokens = tokens if as_index is None else tokens[:as_index]
+    for index in range(len(scan_tokens) - 4):
+        if (scan_tokens[index].kind in {"word", "identifier"}
+                and scan_tokens[index + 1].value == "."
+                and scan_tokens[index + 2].kind in {"word", "identifier"}
+                and scan_tokens[index + 3].value == "."
+                and scan_tokens[index + 4].kind in {"word", "identifier"}
+                and session.external_table_record(scan_tokens[index].value,
+                                                  scan_tokens[index + 2].value,
+                                                  scan_tokens[index + 4].value) is not None):
             raise DorisError("只读快照外部表不支持写入或 DDL", code=1044, sqlstate="HY000")
 
 
@@ -1216,6 +1253,27 @@ def _parse_ctas(statement: str):
     if engine is not None:
         before_key = options[engine[0]:engine[1]].strip()
 
+    table_comment: str | None = None
+
+    def consume_comment() -> bool:
+        nonlocal option_position, table_comment
+        found = consume(r"COMMENT\b")
+        if found is None:
+            return False
+        if table_comment is not None:
+            raise DorisError("CTAS COMMENT 不能重复", code=1064, sqlstate="42000")
+        skip()
+        if option_position >= len(options) or options[option_position] not in "'\"":
+            raise DorisError("CTAS COMMENT 缺少字符串字面量", code=1064,
+                             sqlstate="42000")
+        quote = options[option_position]
+        table_comment, option_position = _quoted(
+            options, option_position, string_literal=quote == "'")
+        return True
+
+    while consume_comment():
+        pass
+
     skip()
     key_model = "DUPLICATE"
     key_columns = []
@@ -1249,6 +1307,9 @@ def _parse_ctas(statement: str):
         raise DorisError(f"CTAS 不支持 {model.group(1).upper()} KEY 表",
                          code=1235, sqlstate="42000")
 
+    while consume_comment():
+        pass
+
     distributed = consume(r"DISTRIBUTED\s+BY\s+")
     if distributed is not None:
         distributed_start = distributed[0]
@@ -1270,6 +1331,9 @@ def _parse_ctas(statement: str):
                              sqlstate="42000")
         after_key.append(options[distributed_start:option_position].strip())
 
+    while consume_comment():
+        pass
+
     skip()
     if re.match(r"(?is)PARTITION\b|TABLET\b", options[option_position:]):
         raise DorisError("CTAS 不支持 Doris 物理分区或 tablet 定义",
@@ -1282,6 +1346,10 @@ def _parse_ctas(statement: str):
                              sqlstate="42000")
         _, option_position = _parenthesized(options, opening)
         after_key.append(options[properties[0]:option_position].strip())
+
+    while consume_comment():
+        pass
+
     skip()
     if option_position != len(options):
         tail = options[option_position:].strip()
@@ -1290,6 +1358,17 @@ def _parse_ctas(statement: str):
                              code=1235, sqlstate="42000")
         raise DorisError(f"CTAS 选项暂不支持：{tail}", code=1235,
                          sqlstate="42000")
+
+    if table_comment is not None:
+        escaped_comment = table_comment.translate(str.maketrans({
+            "\\": "\\\\",
+            "'": "''",
+            "\n": "\\n",
+            "\r": "\\r",
+            "\t": "\\t",
+            "\0": "\\0",
+        }))
+        after_key.insert(0, f"COMMENT '{escaped_comment}'")
 
     return (bool(match.group(1)), database, table_name, key_model,
             key_columns, (before_key, " ".join(after_key)), select)
@@ -1979,12 +2058,41 @@ def _add_table_unique_constraint(session: DorisSession, database: str,
         database, table_name, constraint_name, "UNIQUE", requested, index_name)
 
 
+def _is_comment_literal(source: str, token: _Token) -> bool:
+    return token.kind == "string" or (
+        token.kind == "identifier" and not source.startswith("`", token.start))
+
+
 def _table_comment(create_sql: str) -> str | None:
     text = create_sql.strip().removesuffix(";").rstrip()
+    match = re.match(r"(?is)^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?", text)
+    if match is not None:
+        try:
+            _, _, position = _read_qualified_identifier(text, match.end())
+            position = _skip_sql_trivia(text, position)
+            if position < len(text) and text[position] == "(":
+                _, tail_start = _parenthesized(text, position)
+                tail = text[tail_start:]
+                tokens = _tokens(tail)
+                depth = 0
+                comment: str | None = None
+                for index, token in enumerate(tokens):
+                    if token.kind == "symbol" and token.value == "(":
+                        depth += 1
+                    elif token.kind == "symbol" and token.value == ")":
+                        depth = max(0, depth - 1)
+                    elif (depth == 0 and token.kind == "word"
+                          and token.value.upper() == "COMMENT"
+                          and index + 1 < len(tokens)
+                          and _is_comment_literal(tail, tokens[index + 1])):
+                        comment = tokens[index + 1].value
+                return comment
+        except DorisError:
+            pass
     tokens = _tokens(text)
     if (len(tokens) >= 2 and tokens[-2].kind == "word"
             and tokens[-2].value.upper() == "COMMENT"
-            and tokens[-1].kind in {"string", "identifier"}):
+            and _is_comment_literal(text, tokens[-1])):
         return tokens[-1].value
     return None
 
@@ -2398,7 +2506,8 @@ def _strip_create_options(tail: str) -> str:
             continue
         match = re.match(r"(?is)^COMMENT\s+(['\"])", remaining)
         if match:
-            _, end = _quoted(remaining, match.end() - 1, string_literal=True)
+            _, end = _quoted(remaining, match.end() - 1,
+                             string_literal=match.group(1) == "'")
             remaining = remaining[end:]
             continue
         raise DorisError(f"CREATE TABLE 选项暂不支持：{remaining}",
