@@ -92,6 +92,7 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 ### 查询与类型
 
 - `SELECT` 支持 `WHERE`、常见 JOIN、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`，以及 `database.table.column` 限定列名。支持 SQLite 可执行的非递归 `WITH cte AS (SELECT ...) SELECT ...` 和逗号分隔 CTE、派生表、标量子查询、`EXISTS` / `NOT EXISTS`、`IN (SELECT ...)` 与相关引用；同一 `WITH` 列表中的 CTE 名称按 SQLite 可见性解析，包含前向引用，嵌套 CTE 可局部遮蔽外层名称，CTE 名称优先于同名逻辑表。CTE 与嵌套 SQL 中的逻辑基础表名按词法 token 重写，prepared 参数仍按 SQL 文本顺序绑定。
+- 窗口函数仅支持 `ROW_NUMBER() OVER (ORDER BY ...)` 与可选 `PARTITION BY ... ORDER BY ...`。窗口和行号按 SQLite 执行，因此 `CASE` 排序表达式、`NULLS FIRST/LAST` 及 SQLite 默认 NULL 排序均保留；prepared 结果列类型报告为 `BIGINT`。其他窗口函数、缺少 `ORDER BY` 的窗口、命名窗口和显式 frame 子句会明确返回不支持错误。
 - 字符串字面量按常见 MySQL 反斜杠转义解码；
 - 常用聚合：`COUNT`、`COUNT(DISTINCT ...)`、`SUM`、`AVG`、`MIN`、`MAX`。
 - 字符与标量函数：SQLite 内建的 `LOWER`、`CAST(... AS CHAR)`、`COALESCE`、`NULLIF`、`HEX`、`TRIM`、`FLOOR` 和 `CASE` 可直接执行。Doris `LENGTH` 按 UTF-8 字节数计算（含嵌入的 NUL）；SQLite 原生字符串 `LENGTH` 按字符计数且在 NUL 处停止，因此兼容层覆盖了该函数。SQLite 的 `LOWER` 只转换 ASCII 字母，非 ASCII 大小写转换仍有差异。
@@ -114,7 +115,7 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 - Aggregate Key、BITMAP、HLL；Unique Key 不支持 partial updates、sequence columns、delete signs 或完整 Merge-on-Write 行为。
 - AUTO_INCREMENT 不支持多列、非整数/复合类型、列 DEFAULT、建表后 ADD/DROP AUTO_INCREMENT 列，或直接修改 AUTO_INCREMENT 列；其他列重建时保留其序列元数据。`MODIFY COLUMN` 拒绝键列和命名 UNIQUE 约束列、缩窄/跨 SQLite 存储类型的变更及无法证明等价的类型转换；不支持通过 MODIFY 删除列或移除 DEFAULT。暂不支持通过重命名以外的表 swap/recovery 工作流。自动分配值单调递增；显式重复 ID 仍遵循表的键模型，DUPLICATE KEY 允许重复，UNIQUE KEY 按声明的键约束处理。AUTO_INCREMENT INSERT 不允许显式指定 SQLite 隐藏 `rowid` / `_rowid_` / `oid` 列名；若表声明了全部三个名称，则无法分配并会返回 Doris 错误。序列使用 SQLite 有符号 64 位范围，不模拟较窄 Doris 整数类型的溢出边界；零值始终表示生成 ID，不支持 `NO_AUTO_VALUE_ON_ZERO`。
 - Stream Load、分区管理、分桶/副本实际分布、Doris Bitmap/倒排/Bloom 索引与 Rollup；ADD CONSTRAINT 的唯一索引仅为 SQLite 本地行为。
-- `DELETE` 仅支持单表 `DELETE FROM [database.]table [alias] WHERE ...`；拒绝谓词子查询、多表 / USING / JOIN、分区和 `RETURNING` 形式。SELECT 支持上述非递归 CTE 子集与 SQLite 等价嵌套查询；递归 CTE、UNION / INTERSECT / EXCEPT、窗口函数、游标与多结果集、TLS、压缩、完整系统变量与完整 catalog 不支持。
+- `DELETE` 仅支持单表 `DELETE FROM [database.]table [alias] WHERE ...`；拒绝谓词子查询、多表 / USING / JOIN、分区和 `RETURNING` 形式。SELECT 支持上述非递归 CTE 子集、受限 `ROW_NUMBER` 窗口和 SQLite 等价嵌套查询；递归 CTE、UNION / INTERSECT / EXCEPT、其他窗口函数与 frame 子句、游标与多结果集、TLS、压缩、完整系统变量与完整 catalog 不支持。
 - 事务是单个 SQLite 文件内的本地事务，不模拟 Doris FE/BE 的分布式事务、两阶段提交或副本协调。
 - 不提供 USL `storage-api` 或高级 `memory_block` HTTP API；Unique Key 仅移除了使用该类元数据表时最早的建表/插入阻塞。
 - DECIMAL 聚合比较只支持数值/字符串字面量；`50 + 1` 等运算式及函数包裹的聚合会明确报错。HAVING / ORDER BY 中暂不支持比较 `COALESCE` 等标量函数包裹的聚合别名。

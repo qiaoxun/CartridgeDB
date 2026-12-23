@@ -224,10 +224,8 @@ def _cte_relation_indexes(statement: str,
 
 def _validate_select_subset(head: str, tokens: list[_Token],
                             statement: str) -> None:
-    if any(token.kind == "word" and token.value.upper() == "OVER"
-           for token in tokens):
-        raise DorisError("DorisCompat v1 不支持窗口函数", code=1235,
-                         sqlstate="42000")
+    if head == "SELECT":
+        _validate_window_subset(tokens)
     if any(token.kind == "word" and token.value.upper() == "WITH"
            for token in tokens):
         _cte_relation_indexes(statement, tokens)
@@ -236,6 +234,79 @@ def _validate_select_subset(head: str, tokens: list[_Token],
                 "UNION", "INTERSECT", "EXCEPT"} for token in tokens):
         raise DorisError("DorisCompat v1 暂不支持集合查询",
                          code=1235, sqlstate="42000")
+
+
+def _validate_window_subset(tokens: list[_Token]) -> None:
+    """Allow only ROW_NUMBER with an ordered SQLite window specification."""
+    windows = [index for index, token in enumerate(tokens)
+               if token.kind == "word" and token.value.upper() == "OVER"]
+    row_number_calls = [index for index, token in enumerate(tokens)
+                        if token.kind == "word"
+                        and token.value.upper() == "ROW_NUMBER"
+                        and index + 1 < len(tokens)
+                        and tokens[index + 1].value == "("]
+    for index in row_number_calls:
+        if (index + 3 >= len(tokens) or tokens[index + 2].value != ")"
+                or tokens[index + 3].kind != "word"
+                or tokens[index + 3].value.upper() != "OVER"):
+            raise DorisError("DorisCompat v1 仅支持 ROW_NUMBER() OVER (...)",
+                             code=1235, sqlstate="42000")
+    for index in windows:
+        if (index < 3 or tokens[index - 1].value != ")"
+                or tokens[index - 2].value != "("
+                or tokens[index - 3].kind != "word"
+                or tokens[index - 3].value.upper() != "ROW_NUMBER"):
+            raise DorisError("DorisCompat v1 仅支持 ROW_NUMBER() 窗口函数",
+                             code=1235, sqlstate="42000")
+        if index + 1 >= len(tokens) or tokens[index + 1].value != "(":
+            raise DorisError("窗口定义必须使用括号", code=1235,
+                             sqlstate="42000")
+        depth = 0
+        close = None
+        for candidate in range(index + 1, len(tokens)):
+            if tokens[candidate].value == "(":
+                depth += 1
+            elif tokens[candidate].value == ")":
+                depth -= 1
+                if depth == 0:
+                    close = candidate
+                    break
+        if close is None:
+            raise DorisError("窗口定义括号不匹配", code=1064,
+                             sqlstate="42000")
+        specification = tokens[index + 2:close]
+        if any(token.kind == "word" and token.value.upper() in {
+                "ROWS", "RANGE", "GROUPS", "EXCLUDE"}
+               for token in specification):
+            raise DorisError("DorisCompat v1 暂不支持窗口 frame", code=1235,
+                             sqlstate="42000")
+        depth = 0
+        partition_index = None
+        order_index = None
+        for offset, token in enumerate(specification):
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth -= 1
+            elif depth == 0 and token.kind == "word":
+                keyword = token.value.upper()
+                if keyword == "PARTITION":
+                    partition_index = offset
+                elif keyword == "ORDER":
+                    order_index = offset
+        valid_partition = (partition_index is None or
+                           partition_index + 1 < len(specification)
+                           and specification[partition_index + 1].kind == "word"
+                           and specification[partition_index + 1].value.upper() == "BY")
+        valid_order = (order_index is not None
+                       and order_index + 1 < len(specification)
+                       and specification[order_index + 1].kind == "word"
+                       and specification[order_index + 1].value.upper() == "BY")
+        if (not valid_order or not valid_partition
+                or partition_index is not None and partition_index > order_index):
+            raise DorisError(
+                "ROW_NUMBER 窗口仅支持可选 PARTITION BY 和必需 ORDER BY",
+                code=1235, sqlstate="42000")
 
 
 def execute(session: DorisSession, statement: str, *,
@@ -3247,6 +3318,8 @@ def _infer_expression_type(expression: str, tables, aliases) -> str | None:
         return "BLOB"
     if head == "X" and len(tokens) == 2 and tokens[1].kind == "string":
         return "BLOB"
+    if head == "ROW_NUMBER":
+        return "BIGINT"
     if head == "COUNT":
         return "BIGINT"
     if head in {"SUM", "MIN", "MAX", "AVG"} and len(tokens) > 2:

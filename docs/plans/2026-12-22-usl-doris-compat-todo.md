@@ -176,13 +176,15 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 - [x] Support prepared parameters inside CTE bodies and outer queries in textual order.
 - [x] Explicitly reject recursive CTE variants, including nested `WITH RECURSIVE`, and malformed/unsupported CTE syntax with Doris errors.
 
-**Limits:** CTE bodies and outer queries use SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. Set operations and windows remain explicitly rejected.
+**Limits:** CTE bodies and outer queries use SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. Set operations and unsupported window forms remain explicitly rejected.
 
 ### 4.3 Window functions
 
-- [ ] Support `ROW_NUMBER() OVER (ORDER BY ...)` and USL-used partition/frame variants.
-- [ ] Preserve exact ordering and NULL behavior.
-- [ ] Reject unsupported Doris-only frames with stable errors.
+- [x] Support `ROW_NUMBER() OVER (ORDER BY ...)` and USL-used `PARTITION BY ... ORDER BY ...` variants.
+- [x] Preserve SQLite ordering semantics, including `CASE` expressions and NULL ordering.
+- [x] Reject other window functions and explicit frame clauses with stable errors. Explicit frames stay unsupported unless a tested USL fixture requires one.
+
+**Limits:** Ranking and expressions execute in SQLite. Window frames and named windows remain explicitly unsupported.
 
 ### 4.4 Set operations
 

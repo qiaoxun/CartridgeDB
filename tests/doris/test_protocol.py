@@ -1440,6 +1440,33 @@ class DorisProtocolTest(unittest.TestCase):
                 self.assertEqual(client.query("SELECT 1").rows, [["1"]])
             finally:
                 client.close()
+
+    def test_prepared_row_number_reports_bigint_and_executes_parameters(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE scores (id INT, team VARCHAR(8), score INT) "
+                    "DUPLICATE KEY(id)")
+                client.query(
+                    "INSERT INTO scores VALUES (1, 'a', 20), (2, 'a', 10)")
+                statement_id, count = client.prepare(
+                    "SELECT id, ROW_NUMBER() OVER (PARTITION BY team "
+                    "ORDER BY CASE WHEN score IS NULL THEN 1 ELSE 0 END, score) "
+                    "AS position FROM scores WHERE team = ? ORDER BY position")
+
+                self.assertEqual(count, 1)
+                self.assertEqual(client.prepared_result_metadata, [
+                    ("id", wire.MYSQL_TYPE_LONG),
+                    ("position", wire.MYSQL_TYPE_LONGLONG),
+                ])
+                self.assertEqual(client.execute(statement_id, ["a"]).rows,
+                                 [[2, 1], [1, 2]])
+            finally:
+                client.close()
+
     def test_named_unique_constraint_over_mysql_protocol(self) -> None:
         with DorisServer() as server:
             client = server.connect()

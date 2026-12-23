@@ -711,15 +711,54 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(rejected_write.exception.code, 1235)
         self.assertEqual(self.session.execute("SELECT id FROM events").rows, [])
 
-    def test_set_operations_and_window_functions_remain_rejected_in_ctes(self) -> None:
+    def test_row_number_order_partition_case_nulls_cte_and_parameters(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE scores (id INT, team VARCHAR(8), score INT) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO scores VALUES "
+            "(1, 'a', 20), (2, 'a', NULL), (3, 'a', 10), "
+            "(4, 'b', NULL), (5, 'b', 5)")
+
+        ordered = self.session.execute(
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY score, id) AS position "
+            "FROM scores ORDER BY position")
+        partitioned = self.session.execute(
+            "SELECT id, ROW_NUMBER() OVER (PARTITION BY team ORDER BY "
+            "CASE WHEN score IS NULL THEN 1 ELSE 0 END, score, id) AS position "
+            "FROM scores WHERE team = ? ORDER BY position",
+            parameters=("a",))
+        nulls_last = self.session.execute(
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY score NULLS LAST, id) "
+            "AS position FROM scores WHERE team = 'a' ORDER BY position")
+        cte = self.session.execute(
+            "WITH ranked AS (SELECT id, team, ROW_NUMBER() OVER "
+            "(PARTITION BY team ORDER BY score, id) AS position FROM scores) "
+            "SELECT id, position FROM ranked WHERE team = 'b' ORDER BY position")
+
+        self.assertEqual(ordered.rows, [(2, 1), (4, 2), (5, 3), (3, 4), (1, 5)])
+        self.assertEqual(partitioned.rows, [(3, 1), (1, 2), (2, 3)])
+        self.assertEqual(nulls_last.rows, [(3, 1), (1, 2), (2, 3)])
+        self.assertEqual(cte.rows, [(4, 1), (5, 2)])
+
+    def test_row_number_rejects_unsupported_frames_and_functions(self) -> None:
         for statement in (
-                ("WITH values_cte AS (SELECT 1 UNION SELECT 2) "
-                 "SELECT * FROM values_cte"),
-                ("WITH values_cte AS (SELECT ROW_NUMBER() OVER () AS n) "
-                 "SELECT * FROM values_cte")):
+                ("SELECT ROW_NUMBER() OVER (ORDER BY 1 ROWS BETWEEN 1 PRECEDING "
+                 "AND CURRENT ROW)"),
+                "SELECT RANK() OVER (ORDER BY 1)",
+                "SELECT ROW_NUMBER() OVER ()"):
             with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
                 self.session.execute(statement)
             self.assertEqual(raised.exception.code, 1235)
+
+    def test_set_operations_remain_rejected_in_ctes(self) -> None:
+        statement = ("WITH values_cte AS (SELECT 1 UNION SELECT 2) "
+                     "SELECT * FROM values_cte")
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(statement)
+        self.assertEqual(raised.exception.code, 1235)
 
     def test_unqualified_table_requires_selected_database(self) -> None:
         with self.assertRaises(DorisError) as raised:
