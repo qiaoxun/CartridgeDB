@@ -308,8 +308,8 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；mysql_async 启动变量 `@@socket`/`@@max_allowed_packet`/`@@wait_timeout` 受限兼容；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、swap=False 同库本地表替换、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、SET NAMES/CHARACTER SET 安全词法兼容、日期时间与字符串函数、MurmurHash3、本地确定性 BITMAP、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义；可配置有界本地 JSONL 快照并以只读三段 `catalog.schema.table` 关系公开，不提供 JDBC 或远端连通性。 Opt-in loopback-only FE bootstrap health endpoint and one virtual local backend support SHOW BACKENDS plus idempotent local ALTER SYSTEM ADD BACKEND.",
-      "tests": 316,
+      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；mysql_async 启动变量 `@@socket`/`@@max_allowed_packet`/`@@wait_timeout` 受限兼容、完全等价的重复 ALTER ADD COLUMN 本地 no-op；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、swap=False 同库本地表替换、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、SET NAMES/CHARACTER SET 安全词法兼容、日期时间与字符串函数、MurmurHash3、本地确定性 BITMAP、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义；可配置有界本地 JSONL 快照并以只读三段 `catalog.schema.table` 关系公开，不提供 JDBC 或远端连通性。 Opt-in loopback-only FE bootstrap health endpoint and one virtual local backend support SHOW BACKENDS plus idempotent local ALTER SYSTEM ADD BACKEND.",
+      "tests": 326,
       "parity": 1,
       "capabilities": [
         {
@@ -335,7 +335,7 @@
         {
           "name": "表模型与 DDL",
           "status": "partial",
-          "note": "Duplicate Key 保留重复行；Unique Key 对标量 NOT NULL 键执行本地原子整行替换；支持 same-database `ALTER TABLE ... REPLACE WITH TABLE ... PROPERTIES('swap'='False')` 原子移交数据、键模型、命名 UNIQUE 索引和 AUTO_INCREMENT 高水位并删除 staging 目录项；CTAS 推断并保存输出列元数据和不含查询文本的 CREATE 定义，未给键时以首列作为 Duplicate Key，Unique Key 的键列 NOT NULL；命名 UNIQUE 约束用本地 SQLite 唯一索引强制并记录在 catalog/SHOW CREATE；每表一个整数 AUTO_INCREMENT，高水位持久化并参与事务；支持原子 MODIFY COLUMN 的安全同存储类型放宽、默认值/NULL 变更，拒绝键/自增/命名唯一列、缩窄和不兼容类型；创建/删除/清空、表与列重命名及普通列 ALTER；分区/分桶/副本仅解析、不模拟"
+          "note": "Duplicate Key 保留重复行；Unique Key 对标量 NOT NULL 键执行本地原子整行替换；支持 same-database `ALTER TABLE ... REPLACE WITH TABLE ... PROPERTIES('swap'='False')` 原子移交数据、键模型、命名 UNIQUE 索引和 AUTO_INCREMENT 高水位并删除 staging 目录项；CTAS 推断并保存输出列元数据和不含查询文本的 CREATE 定义，未给键时以首列作为 Duplicate Key，Unique Key 的键列 NOT NULL；命名 UNIQUE 约束用本地 SQLite 唯一索引强制并记录在 catalog/SHOW CREATE；每表一个整数 AUTO_INCREMENT，高水位持久化并参与事务；支持原子 MODIFY COLUMN 的安全同存储类型放宽、默认值/NULL 变更，拒绝键/自增/命名唯一列、缩窄和不兼容类型；创建/删除/清空、表与列重命名及普通列 ALTER；完全等价的重复 ADD COLUMN（列名大小写无关，类型/NULL/DEFAULT/AUTO_INCREMENT/COMMENT 一致）返回 no-op，其他重复仍为 1060；分区/分桶/副本仅解析、不模拟"
         },
         {
           "name": "DML",

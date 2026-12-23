@@ -1515,13 +1515,15 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                     raise DorisError("一次只支持新增一列", code=1235,
                                      sqlstate="42000")
                 new_column = new_columns[0]
+                existing = _find_column(columns, new_column["name"])
+                if existing is not None:
+                    if _equivalent_add_column(existing, new_column):
+                        return Result([], [], affected_rows=0)
+                    raise DorisError(f"列已存在：{new_column['name']}", code=1060,
+                                     sqlstate="42S21")
                 if new_column.get("auto_increment"):
                     raise DorisError("ALTER TABLE ADD AUTO_INCREMENT 列暂不支持",
                                      code=1235, sqlstate="42000")
-                if any(column["name"].casefold() == new_column["name"].casefold()
-                       for column in columns):
-                    raise DorisError(f"列已存在：{new_column['name']}", code=1060,
-                                     sqlstate="42S21")
                 session.conn.execute(
                     f"ALTER TABLE {_quote(record['physical'])} "
                     f"ADD COLUMN {definitions[0]}")
@@ -1831,6 +1833,18 @@ def _table_comment(create_sql: str) -> str | None:
 def _find_column(columns: list[ColumnMetadata], name: str) -> ColumnMetadata | None:
     return next((column for column in columns
                  if column["name"].casefold() == name.casefold()), None)
+
+
+def _equivalent_add_column(existing: ColumnMetadata, requested: ColumnMetadata) -> bool:
+    """Return whether a duplicate ADD COLUMN has the same stored definition."""
+    return (
+        re.sub(r"\s+", "", existing["type"]).casefold()
+        == re.sub(r"\s+", "", requested["type"]).casefold()
+        and existing["nullable"] == requested["nullable"]
+        and existing["default"] == requested["default"]
+        and bool(existing.get("auto_increment")) == bool(requested.get("auto_increment"))
+        and existing.get("comment") == requested.get("comment")
+    )
 
 
 def _create_table_option_segments(create_sql: str) -> tuple[str, str]:

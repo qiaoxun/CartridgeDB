@@ -327,6 +327,7 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 ### 9.2 Unchanged `storage-api`
 
+- [x] Treat an unchanged migration's duplicate `ALTER TABLE ... ADD COLUMN` as a no-op only when the case-insensitive name and normalized declared type, NULL state, DEFAULT, AUTO_INCREMENT flag, and COMMENT exactly match the stored DorisCompat column. Mismatches retain 1060; direct, protocol, transaction-rollback, and unsupported prepared-DDL behavior are covered without changing USL.
 - [ ] Build and run unchanged Rust `storage-api` against DorisCompat.
 - [ ] Pass database bootstrap, `init.sql`, all migrations, metadata loading, basic CRUD, authz, PAT, schema lifecycle, and recovery suites.
 

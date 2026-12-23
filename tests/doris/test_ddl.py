@@ -149,6 +149,63 @@ class DorisDdlTest(unittest.TestCase):
         self.assertEqual(self.session.execute("SELECT category FROM events").rows,
                          [("kept",)])
 
+    def test_identical_alter_add_column_is_a_noop(self) -> None:
+        self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+        statement = (
+            "ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) "
+            "NOT NULL DEFAULT '' COMMENT 'USL domain'")
+        self.session.execute(statement)
+
+        result = self.session.execute(statement)
+
+        self.assertEqual(result.affected_rows, 0)
+        self.assertEqual(self.session.catalog.table("analytics", "events")["columns"], [
+            {"name": "id", "type": "INT", "nullable": True, "default": None},
+            {"name": "domain_id", "type": "VARCHAR(255)", "nullable": False,
+             "default": "''", "comment": "USL domain"},
+        ])
+
+    def test_duplicate_alter_add_column_requires_an_exact_definition(self) -> None:
+        self.session.execute(
+            "CREATE TABLE events (id INT, domain_id VARCHAR(255) NOT NULL DEFAULT '' "
+            "COMMENT 'USL domain') DUPLICATE KEY(id)")
+        original = self.session.catalog.table("analytics", "events")["columns"]
+        for statement in (
+                ("ALTER TABLE events ADD COLUMN domain_id INT NOT NULL DEFAULT '' "
+                 "COMMENT 'USL domain'"),
+                ("ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NULL DEFAULT '' "
+                 "COMMENT 'USL domain'"),
+                ("ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT 'x' "
+                 "COMMENT 'USL domain'"),
+                ("ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT '' "
+                 "COMMENT 'different'")):
+            with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
+                self.session.execute(statement)
+            self.assertEqual(raised.exception.code, 1060)
+            self.assertEqual(self.session.catalog.table("analytics", "events")["columns"], original)
+
+    def test_identical_duplicate_add_matches_column_name_case_insensitively(self) -> None:
+        self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+        self.session.execute("ALTER TABLE events ADD COLUMN Domain_ID VARCHAR(255) NOT NULL DEFAULT ''")
+
+        result = self.session.execute(
+            "ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT ''")
+
+        self.assertEqual(result.affected_rows, 0)
+        self.assertEqual(self.session.catalog.table("analytics", "events")["columns"][1]["name"],
+                         "Domain_ID")
+
+    def test_duplicate_add_column_rollback_does_not_mutate_schema(self) -> None:
+        self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+        self.session.execute("BEGIN")
+        self.session.execute("ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT ''")
+        self.assertEqual(self.session.execute(
+            "ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT ''").affected_rows, 0)
+        self.session.execute("ROLLBACK")
+
+        self.assertEqual(self.session.catalog.table("analytics", "events")["columns"], [
+            {"name": "id", "type": "INT", "nullable": True, "default": None}])
+
     def test_auto_increment_metadata_and_show_create_survive_column_rename(self) -> None:
         self.session.execute(
             "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
@@ -384,9 +441,8 @@ class DorisDdlTest(unittest.TestCase):
             "CREATE TABLE events (OrderID INT, DisplayName VARCHAR(20)) "
             "DUPLICATE KEY(OrderID)")
 
-        with self.assertRaises(DorisError) as raised:
-            self.session.execute("ALTER TABLE events ADD COLUMN displayname VARCHAR(20)")
-        self.assertEqual(raised.exception.code, 1060)
+        self.assertEqual(self.session.execute(
+            "ALTER TABLE events ADD COLUMN displayname VARCHAR(20)").affected_rows, 0)
 
         self.session.execute(
             "ALTER TABLE events RENAME COLUMN dIsPlAyNaMe TO Category")

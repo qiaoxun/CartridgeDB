@@ -112,6 +112,28 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_identical_add_column_is_a_noop_over_protocol_and_prepared_execution(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+                statement = "ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT ''"
+                client.query(statement)
+                self.assertTrue(client.query(statement).ok)
+                with self.assertRaises(QueryError) as prepared:
+                    client.prepare(statement)
+                self.assertEqual(prepared.exception.code, 1235)
+                statement_id, count = client.prepare("SELECT ?")
+                self.assertEqual(count, 1)
+                self.assertEqual(client.execute(statement_id, [7]).rows, [[7]])
+                with self.assertRaises(QueryError) as raised:
+                    client.query("ALTER TABLE events ADD COLUMN domain_id VARCHAR(128) NOT NULL DEFAULT ''")
+                self.assertEqual(raised.exception.code, 1060)
+            finally:
+                client.close()
+
     def test_non_comment_dash_dash_and_version_comments_fail_over_protocol(self) -> None:
         with DorisServer() as server:
             client = server.connect()
