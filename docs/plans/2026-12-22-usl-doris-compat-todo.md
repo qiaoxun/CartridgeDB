@@ -162,12 +162,12 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 4.1 Nested and correlated queries
 
-- [x] Remove blanket multi-`SELECT` rejection while retaining CTE, set-operation, and window rejection.
+- [x] Remove blanket multi-`SELECT` rejection while retaining CTE and window validation; set operations follow §4.4.
 - [x] Keep existing token-aware logical table, decimal, complex-type, and qualified-name rewrites working within SQLite-supported nested query shapes.
 - [x] Support SQLite-equivalent derived tables, scalar subqueries, `EXISTS`, `NOT EXISTS`, `IN (SELECT ...)`, and correlated references; preserve positional prepared bindings.
 - [ ] Add unchanged-USL ABAC, relation traversal, migration seed, and count-query fixtures.
 
-**Limits:** Nested SQL uses SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. CTE behavior is specified in §4.2; set operations and windows remain explicitly rejected.
+**Limits:** Nested SQL uses SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. CTE and set-operation behavior is specified in §§4.2 and 4.4; unsupported window forms remain explicitly rejected.
 
 ### 4.2 CTEs
 
@@ -176,7 +176,7 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 - [x] Support prepared parameters inside CTE bodies and outer queries in textual order.
 - [x] Explicitly reject recursive CTE variants, including nested `WITH RECURSIVE`, and malformed/unsupported CTE syntax with Doris errors.
 
-**Limits:** CTE bodies and outer queries use SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. Set operations and unsupported window forms remain explicitly rejected.
+**Limits:** CTE bodies and outer queries use SQLite execution and its query planner. Prepared metadata propagates known types through dependent/forward CTEs; unknown computed CTE outputs use a consistent `VARCHAR` wire type. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. Set operations are supported only within the §4.4 subset; unsupported window forms remain explicitly rejected.
 
 ### 4.3 Window functions
 
@@ -188,8 +188,14 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 4.4 Set operations
 
-- [ ] Support `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT` where SQLite behavior matches.
-- [ ] Preserve column metadata and prepared parameters across branches.
+- [x] Support `UNION`, `UNION ALL`, `INTERSECT`, and `EXCEPT` where SQLite behavior matches.
+- [x] Preserve first-branch result columns/types and prepared parameters in textual order across branches.
+- [x] Cover direct execution and MySQL prepared protocol, including duplicate behavior, nested queries/CTEs, ordering/limits, invalid column counts, and unsupported modifiers.
+- [x] Explicitly reject `INTERSECT ALL`, `EXCEPT ALL`, mixed `INTERSECT` with `UNION`/`EXCEPT` in the same compound chain, and `GROUPING SETS`; normalize explicit `DISTINCT` modifiers to SQLite's default distinct operation.
+
+**Limits:** Compound queries execute in SQLite and retain the existing 32-level nesting, 4,096-token, row, response-byte, and deadline limits. Result names/types come from the first branch. Branch column-count mismatch reports SQLite's syntax error. Doris grouping sets and compound operator combinations with different precedence are not emulated.
+
+**Acceptance:** `tests/doris/test_session.py` and `tests/doris/test_protocol.py` verify duplicate handling, nested and CTE branches, branch rewrites, result metadata, textual prepared bindings, ordering/limits, and rejection behavior. No USL files were modified.
 
 ### 4.5 CTAS and overwrite
 

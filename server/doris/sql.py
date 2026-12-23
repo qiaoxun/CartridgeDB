@@ -229,11 +229,45 @@ def _validate_select_subset(head: str, tokens: list[_Token],
     if any(token.kind == "word" and token.value.upper() == "WITH"
            for token in tokens):
         _cte_relation_indexes(statement, tokens)
-    if head == "SELECT" and any(
-            token.kind == "word" and token.value.upper() in {
-                "UNION", "INTERSECT", "EXCEPT"} for token in tokens):
-        raise DorisError("DorisCompat v1 暂不支持集合查询",
-                         code=1235, sqlstate="42000")
+    if head == "SELECT":
+        _validate_set_operations(tokens)
+
+
+def _validate_set_operations(tokens: list[_Token]) -> None:
+    operators_by_scope: dict[int, set[str]] = {}
+    scopes = [0]
+    next_scope = 1
+    for index, token in enumerate(tokens):
+        if token.value == "(":
+            scopes.append(next_scope)
+            next_scope += 1
+            continue
+        if token.value == ")":
+            if len(scopes) > 1:
+                scopes.pop()
+            continue
+        if token.kind != "word":
+            continue
+        keyword = token.value.upper()
+        if keyword == "GROUPING" and index + 1 < len(tokens):
+            following = tokens[index + 1]
+            if following.kind == "word" and following.value.upper() == "SETS":
+                raise DorisError("DorisCompat v1 不支持 GROUPING SETS",
+                                 code=1235, sqlstate="42000")
+        if keyword not in {"UNION", "INTERSECT", "EXCEPT"}:
+            continue
+        operators_by_scope.setdefault(scopes[-1], set()).add(keyword)
+        if index + 1 < len(tokens) and tokens[index + 1].kind == "word":
+            modifier = tokens[index + 1].value.upper()
+            if keyword in {"INTERSECT", "EXCEPT"} and modifier == "ALL":
+                raise DorisError(f"DorisCompat v1 不支持 {keyword} ALL",
+                                 code=1235, sqlstate="42000")
+    for operators in operators_by_scope.values():
+        if "INTERSECT" in operators and operators & {"UNION", "EXCEPT"}:
+            raise DorisError(
+                "DorisCompat v1 不支持混合 INTERSECT 与 UNION/EXCEPT；"
+                "请拆分为嵌套查询",
+                code=1235, sqlstate="42000")
 
 
 def _validate_window_subset(tokens: list[_Token]) -> None:
@@ -2026,6 +2060,15 @@ def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
         _reject_exact_numeric_arithmetic(session, statement)
     rewritten = _rewrite_string_literals(statement)
     tokens = _tokens(rewritten)
+    distinct_modifiers = [
+        (token.start, tokens[index + 1].end, token.value.upper())
+        for index, token in enumerate(tokens[:-1])
+        if (token.kind == "word"
+            and token.value.upper() in {"UNION", "INTERSECT", "EXCEPT"}
+            and tokens[index + 1].kind == "word"
+            and tokens[index + 1].value.upper() == "DISTINCT")]
+    rewritten = _apply_replacements(rewritten, distinct_modifiers)
+    tokens = _tokens(rewritten)
     replacements = []
     for index, token in enumerate(tokens):
         if token.kind != "word" or token.value.upper() != "CURRENT_TIMESTAMP":
@@ -3127,6 +3170,9 @@ def _expression_column_type(tokens, tables, aliases) -> str | None:
     return None
 
 
+_CONSERVATIVE_CTE_TYPE = "VARCHAR"  # Unknown computed CTE expressions stay wire-stable.
+
+
 def _cte_projection_column_type(expression: str, aliases) -> tuple[bool, str | None]:
     tokens = _tokens(expression.strip())
     if len(tokens) == 1 and tokens[0].kind in {"word", "identifier"}:
@@ -3136,7 +3182,7 @@ def _cte_projection_column_type(expression: str, aliases) -> tuple[bool, str | N
                    for column in record["columns"]
                    if column["name"].casefold() == name]
         if len(matches) == 1:
-            return True, matches[0]["type"] or "VARCHAR"
+            return True, matches[0]["type"] or _CONSERVATIVE_CTE_TYPE
     if (len(tokens) == 3 and tokens[0].kind in {"word", "identifier"}
             and tokens[1].value == "."
             and tokens[2].kind in {"word", "identifier"}):
@@ -3145,7 +3191,7 @@ def _cte_projection_column_type(expression: str, aliases) -> tuple[bool, str | N
             column = next((item for item in record["columns"]
                            if item["name"].casefold() == tokens[2].value.casefold()), None)
             if column is not None:
-                return True, column["type"] or "VARCHAR"
+                return True, column["type"] or _CONSERVATIVE_CTE_TYPE
     return False, None
 
 
@@ -3157,39 +3203,80 @@ def _infer_projection_types(session: DorisSession, statement: str,
     tokens = _tokens(statement)
     if not tokens:
         return [None] * len(column_names)
-    if (tokens[0].kind == "word" and tokens[0].value.upper() == "WITH"):
+    if tokens[0].kind == "word" and tokens[0].value.upper() == "WITH":
         position = 1
-        name = tokens[position].value.casefold()
-        position += 1
-        output_names = None
-        if tokens[position].value == "(":
-            close = next(index for index in range(position, len(tokens))
-                         if tokens[index].value == ")")
-            output_names = [token.value for token in tokens[position + 1:close]
-                            if token.kind in {"word", "identifier"}]
-            position = close + 1
-        position += 1  # AS
-        opening = position
-        depth = 0
+        definitions = []
         while position < len(tokens):
-            if tokens[position].value == "(":
-                depth += 1
-            elif tokens[position].value == ")":
-                depth -= 1
-                if depth == 0:
-                    break
+            definition_start = position
+            name = tokens[position].value.casefold()
+            name_sql = statement[tokens[position].start:tokens[position].end]
             position += 1
-        if position + 1 < len(tokens) and tokens[position + 1].value == ",":
-            return [None] * len(column_names)
-        body = statement[tokens[opening].end:tokens[position].start]
-        body_parameter_count = sum(
-            token.kind == "symbol" and token.value == "?"
-            for token in _tokens(body))
-        body_result = describe_select(session, body, body_parameter_count)
+            output_names = None
+            if tokens[position].value == "(":
+                names_open = position
+                while position < len(tokens) and tokens[position].value != ")":
+                    position += 1
+                output_names = [token.value for token in tokens[names_open + 1:position]
+                                if token.kind in {"word", "identifier"}]
+                position += 1
+            position += 1  # AS
+            opening = position
+            depth = 0
+            while position < len(tokens):
+                if tokens[position].value == "(":
+                    depth += 1
+                elif tokens[position].value == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                position += 1
+            closing = position
+            body = statement[tokens[opening].end:tokens[closing].start]
+            definition_sql = statement[
+                tokens[definition_start].start:tokens[closing].end]
+            definitions.append((name, name_sql, output_names, body,
+                                definition_sql))
+            position = closing + 1
+            if position < len(tokens) and tokens[position].value == ",":
+                position += 1
+                continue
+            break
+
+        all_definitions = ", ".join(item[4] for item in definitions)
         outputs = dict(cte_outputs or {})
-        outputs[name] = list(zip(
-            output_names or body_result.columns, body_result.column_types))
-        outer = statement[tokens[position + 1].start:]
+        columns_by_name = {}
+        for name, name_sql, output_names, _, _ in definitions:
+            schema_statement = (
+                f"WITH {all_definitions} SELECT * FROM {name_sql} LIMIT 0")
+            schema_bindings = sum(
+                token.kind == "symbol" and token.value == "?"
+                for token in _tokens(schema_statement))
+            rewritten = _rewrite_sqlite_statement(
+                session, schema_statement, bound_parameters=True)
+            try:
+                cursor = session.conn.execute(
+                    rewritten, (0,) * schema_bindings)
+                body_columns = [str(column[0]) for column in cursor.description or ()]
+                cursor.close()
+            except sqlite3.Error as exc:
+                raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+            columns = output_names or body_columns
+            columns_by_name[name] = body_columns
+            outputs[name] = [(column, None) for column in columns]
+
+        for _ in definitions:
+            changed = False
+            for name, _, output_names, body, _ in definitions:
+                body_types = _infer_projection_types(
+                    session, body, columns_by_name[name], cte_outputs=outputs)
+                output = list(zip(output_names or columns_by_name[name], body_types))
+                if outputs[name] != output:
+                    outputs[name] = output
+                    changed = True
+            if not changed:
+                break
+
+        outer = statement[tokens[position].start:]
         return _infer_projection_types(
             session, outer, column_names, cte_outputs=outputs,
             cte_source_statement=cte_source_statement or statement)
@@ -3209,8 +3296,12 @@ def _infer_projection_types(session: DorisSession, statement: str,
     projection = statement[tokens[0].end:projection_end].strip()
     projection = re.sub(r"(?is)^DISTINCT\s+", "", projection)
     expressions = _split_top_level(projection)
-    tables, aliases = _referenced_tables(
-        session, cte_source_statement or statement)
+    if cte_outputs and cte_source_statement is None:
+        tables, aliases = _referenced_tables(
+            session, statement, cte_outputs=cte_outputs)
+    else:
+        tables, aliases = _referenced_tables(
+            session, cte_source_statement or statement)
     if cte_outputs:
         depth = 0
         outer_cte_records = []
@@ -3438,9 +3529,18 @@ def _rewrite_complex_access(session: DorisSession, statement: str) -> str:
     return _apply_replacements(statement, replacements)
 
 
-def _referenced_tables(session: DorisSession, statement: str):
+def _referenced_tables(session: DorisSession, statement: str, *,
+                       cte_outputs: dict[str, list[tuple[str, str | None]]] | None = None):
     tokens = _tokens(statement)
     cte_references = _cte_relation_indexes(statement, tokens)
+    if cte_outputs:
+        cte_names = {name.casefold() for name in cte_outputs}
+        cte_references.update(
+            index + 1 for index, token in enumerate(tokens[:-1])
+            if (token.kind == "word" and token.value.upper() in {"FROM", "JOIN"}
+                and tokens[index + 1].kind in {"word", "identifier"}
+                and tokens[index + 1].value.casefold() in cte_names
+                and (index + 2 >= len(tokens) or tokens[index + 2].value != ".")))
     tables = []
     aliases = {}
     reserved = {"AS", "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER",

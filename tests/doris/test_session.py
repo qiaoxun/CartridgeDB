@@ -753,12 +753,82 @@ class DorisSessionTest(unittest.TestCase):
                 self.session.execute(statement)
             self.assertEqual(raised.exception.code, 1235)
 
-    def test_set_operations_remain_rejected_in_ctes(self) -> None:
-        statement = ("WITH values_cte AS (SELECT 1 UNION SELECT 2) "
-                     "SELECT * FROM values_cte")
-        with self.assertRaises(DorisError) as raised:
-            self.session.execute(statement)
-        self.assertEqual(raised.exception.code, 1235)
+    def test_set_operations_match_sqlite_duplicate_order_and_nested_cte_behavior(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE source (id BIGINT, label VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute(
+            "CREATE TABLE other (id BIGINT, label VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO source VALUES (1, 'a'), (1, 'a'), (2, 'b'), (3, 'c')")
+        self.session.execute(
+            "INSERT INTO other VALUES (1, 'a'), (2, 'x'), (4, 'd')")
+
+        union = self.session.execute(
+            "SELECT id, label FROM analytics.source UNION "
+            "SELECT id, label FROM analytics.other ORDER BY id, label")
+        union_all = self.session.execute(
+            "SELECT id, label FROM source UNION ALL SELECT id, label FROM other "
+            "ORDER BY id, label LIMIT 4")
+        union_distinct = self.session.execute(
+            "SELECT id FROM source UNION DISTINCT SELECT id FROM other ORDER BY id")
+        intersect = self.session.execute(
+            "SELECT id FROM source INTERSECT SELECT id FROM other ORDER BY id")
+        except_rows = self.session.execute(
+            "SELECT id FROM source EXCEPT SELECT id FROM other ORDER BY id")
+        nested_query = self.session.execute(
+            "SELECT id FROM (SELECT id FROM analytics.source WHERE id < 3 "
+            "UNION SELECT id FROM analytics.other WHERE id > 3) AS nested "
+            "ORDER BY id")
+        nested_cte = self.session.execute(
+            "WITH combined AS (SELECT id FROM analytics.source WHERE id <= 2 "
+            "UNION SELECT id FROM analytics.other WHERE id >= 2) "
+            "SELECT id FROM combined ORDER BY id DESC LIMIT 2")
+        independent_nested = self.session.execute(
+            "SELECT (SELECT COUNT(*) FROM (SELECT id FROM source "
+            "INTERSECT SELECT id FROM other)) AS common, "
+            "(SELECT COUNT(*) FROM (SELECT id FROM source "
+            "UNION SELECT id FROM other)) AS combined")
+
+        self.assertEqual(union.columns, ["id", "label"])
+        self.assertEqual(union.rows, [
+            (1, "a"), (2, "b"), (2, "x"), (3, "c"), (4, "d")])
+        self.assertEqual(union_all.rows, [
+            (1, "a"), (1, "a"), (1, "a"), (2, "b")])
+        self.assertEqual(union_distinct.rows, [(1,), (2,), (3,), (4,)])
+        self.assertEqual(intersect.rows, [(1,), (2,)])
+        self.assertEqual(except_rows.rows, [(3,)])
+        self.assertEqual(nested_query.rows, [(1,), (2,), (4,)])
+        self.assertEqual(nested_cte.rows, [(4,), (2,)])
+        self.assertEqual(independent_nested.rows, [(2, 4)])
+
+    def test_set_operations_reject_unsupported_and_invalid_forms(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+        self.session.execute("CREATE TABLE other (id INT) DUPLICATE KEY(id)")
+
+        mismatched_columns = "SELECT id FROM source UNION SELECT id, id FROM other"
+        with self.assertRaises(DorisError) as mismatch:
+            self.session.execute(mismatched_columns)
+        self.assertEqual(mismatch.exception.code, 1064)
+        self.assertIn("result columns", mismatch.exception.message.lower())
+
+        for statement in (
+                "SELECT id FROM source INTERSECT ALL SELECT id FROM other",
+                "SELECT id FROM source EXCEPT ALL SELECT id FROM other",
+                ("SELECT id FROM source INTERSECT SELECT id FROM other "
+                 "UNION SELECT id FROM source")):
+            with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
+                self.session.execute(statement)
+            self.assertEqual(raised.exception.code, 1235)
+
+        with self.assertRaises(DorisError) as grouping_sets:
+            self.session.execute(
+                "SELECT id FROM source GROUP BY GROUPING SETS ((id), ())")
+        self.assertEqual(grouping_sets.exception.code, 1235)
+        self.assertIn("GROUPING SETS", grouping_sets.exception.message)
 
     def test_unqualified_table_requires_selected_database(self) -> None:
         with self.assertRaises(DorisError) as raised:

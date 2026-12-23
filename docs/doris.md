@@ -91,7 +91,8 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 
 ### 查询与类型
 
-- `SELECT` 支持 `WHERE`、常见 JOIN、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`，以及 `database.table.column` 限定列名。支持 SQLite 可执行的非递归 `WITH cte AS (SELECT ...) SELECT ...` 和逗号分隔 CTE、派生表、标量子查询、`EXISTS` / `NOT EXISTS`、`IN (SELECT ...)` 与相关引用；同一 `WITH` 列表中的 CTE 名称按 SQLite 可见性解析，包含前向引用，嵌套 CTE 可局部遮蔽外层名称，CTE 名称优先于同名逻辑表。CTE 与嵌套 SQL 中的逻辑基础表名按词法 token 重写，prepared 参数仍按 SQL 文本顺序绑定。
+- `SELECT` 支持 `WHERE`、常见 JOIN、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`，以及 `database.table.column` 限定列名。支持 SQLite 可执行的非递归 `WITH cte AS (SELECT ...) SELECT ...` 和逗号分隔 CTE、派生表、标量子查询、`EXISTS` / `NOT EXISTS`、`IN (SELECT ...)` 与相关引用；同一 `WITH` 列表中的 CTE 名称按 SQLite 可见性解析，包含前向引用，嵌套 CTE 可局部遮蔽外层名称，CTE 名称优先于同名逻辑表。CTE 与嵌套 SQL 中的逻辑基础表名按词法 token 重写，prepared 参数仍按 SQL 文本顺序绑定。prepared metadata 会沿依赖/前向 CTE 传播可知列类型；无法推断的计算输出按 `VARCHAR` 传输，保证 PREPARE 与 EXECUTE 类型一致。
+- 集合查询支持 `UNION`（去重）、`UNION ALL`（保留重复）、`INTERSECT` 和 `EXCEPT`，以及三种操作符的显式 `DISTINCT` 修饰符，按 SQLite 规则执行；结果列名与 prepared 列类型取第一分支，最终 `ORDER BY` / `LIMIT` 作用于整个集合。集合分支可出现在 CTE 或派生表中，所有分支的逻辑表名都会重写，prepared 占位符按 SQL 文本顺序绑定。仅接受 SQLite 与 Doris 顺序一致的查询；暂不支持 `INTERSECT ALL`、`EXCEPT ALL`、同一未嵌套集合链中混合 `INTERSECT` 与 `UNION` / `EXCEPT`，以及 `GROUPING SETS`。分支列数不一致时返回 SQLite 语法错误。集合查询继续受 SQL token、嵌套、行数、响应字节和执行时间限制。
 - 窗口函数仅支持 `ROW_NUMBER() OVER (ORDER BY ...)` 与可选 `PARTITION BY ... ORDER BY ...`。窗口和行号按 SQLite 执行，因此 `CASE` 排序表达式、`NULLS FIRST/LAST` 及 SQLite 默认 NULL 排序均保留；prepared 结果列类型报告为 `BIGINT`。其他窗口函数、缺少 `ORDER BY` 的窗口、命名窗口和显式 frame 子句会明确返回不支持错误。
 - 字符串字面量按常见 MySQL 反斜杠转义解码；
 - 常用聚合：`COUNT`、`COUNT(DISTINCT ...)`、`SUM`、`AVG`、`MIN`、`MAX`。
@@ -115,7 +116,7 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 - Aggregate Key、BITMAP、HLL；Unique Key 不支持 partial updates、sequence columns、delete signs 或完整 Merge-on-Write 行为。
 - AUTO_INCREMENT 不支持多列、非整数/复合类型、列 DEFAULT、建表后 ADD/DROP AUTO_INCREMENT 列，或直接修改 AUTO_INCREMENT 列；其他列重建时保留其序列元数据。`MODIFY COLUMN` 拒绝键列和命名 UNIQUE 约束列、缩窄/跨 SQLite 存储类型的变更及无法证明等价的类型转换；不支持通过 MODIFY 删除列或移除 DEFAULT。暂不支持通过重命名以外的表 swap/recovery 工作流。自动分配值单调递增；显式重复 ID 仍遵循表的键模型，DUPLICATE KEY 允许重复，UNIQUE KEY 按声明的键约束处理。AUTO_INCREMENT INSERT 不允许显式指定 SQLite 隐藏 `rowid` / `_rowid_` / `oid` 列名；若表声明了全部三个名称，则无法分配并会返回 Doris 错误。序列使用 SQLite 有符号 64 位范围，不模拟较窄 Doris 整数类型的溢出边界；零值始终表示生成 ID，不支持 `NO_AUTO_VALUE_ON_ZERO`。
 - Stream Load、分区管理、分桶/副本实际分布、Doris Bitmap/倒排/Bloom 索引与 Rollup；ADD CONSTRAINT 的唯一索引仅为 SQLite 本地行为。
-- `DELETE` 仅支持单表 `DELETE FROM [database.]table [alias] WHERE ...`；拒绝谓词子查询、多表 / USING / JOIN、分区和 `RETURNING` 形式。SELECT 支持上述非递归 CTE 子集、受限 `ROW_NUMBER` 窗口和 SQLite 等价嵌套查询；递归 CTE、UNION / INTERSECT / EXCEPT、其他窗口函数与 frame 子句、游标与多结果集、TLS、压缩、完整系统变量与完整 catalog 不支持。
+- `DELETE` 仅支持单表 `DELETE FROM [database.]table [alias] WHERE ...`；拒绝谓词子查询、多表 / USING / JOIN、分区和 `RETURNING` 形式。SELECT 支持上述非递归 CTE、受限 `ROW_NUMBER` 窗口、SQLite 等价嵌套查询和有限集合查询；递归 CTE、不兼容的集合操作、`GROUPING SETS`、其他窗口函数与 frame 子句、游标与多结果集、TLS、压缩、完整系统变量与完整 catalog 不支持。
 - 事务是单个 SQLite 文件内的本地事务，不模拟 Doris FE/BE 的分布式事务、两阶段提交或副本协调。
 - 不提供 USL `storage-api` 或高级 `memory_block` HTTP API；Unique Key 仅移除了使用该类元数据表时最早的建表/插入阻塞。
 - DECIMAL 聚合比较只支持数值/字符串字面量；`50 + 1` 等运算式及函数包裹的聚合会明确报错。HAVING / ORDER BY 中暂不支持比较 `COALESCE` 等标量函数包裹的聚合别名。

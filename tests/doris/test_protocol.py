@@ -786,6 +786,164 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_set_operations_preserve_metadata_ordering_and_parameters(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE source (id BIGINT, label VARCHAR(20)) "
+                    "DUPLICATE KEY(id)")
+                client.query(
+                    "CREATE TABLE other (id BIGINT, label VARCHAR(20)) "
+                    "DUPLICATE KEY(id)")
+                client.query(
+                    "INSERT INTO source VALUES (1, 'a'), (1, 'a'), (2, 'b'), (3, 'c')")
+                client.query(
+                    "INSERT INTO other VALUES (1, 'a'), (2, 'x'), (4, 'd')")
+
+                statement_id, count = client.prepare(
+                    "SELECT id AS chosen, label FROM analytics.source WHERE id >= ? "
+                    "UNION ALL SELECT id AS ignored, label FROM analytics.other "
+                    "WHERE id <= ? ORDER BY chosen DESC LIMIT ?")
+
+                self.assertEqual(count, 3)
+                self.assertEqual(client.prepared_result_metadata, [
+                    ("chosen", wire.MYSQL_TYPE_LONGLONG),
+                    ("label", wire.MYSQL_TYPE_VAR_STRING)])
+                result = client.execute(statement_id, [2, 2, 3])
+                self.assertEqual(result.columns, ["chosen", "label"])
+                self.assertEqual(result.column_types, [
+                    wire.MYSQL_TYPE_LONGLONG, wire.MYSQL_TYPE_VAR_STRING])
+                self.assertEqual(result.rows, [[3, "c"], [2, "b"], [2, "x"]])
+
+                cte_id, cte_count = client.prepare(
+                    "WITH picked AS (SELECT id FROM analytics.source WHERE id >= ? "
+                    "UNION SELECT id FROM analytics.other WHERE id <= ?) "
+                    "SELECT id FROM picked WHERE id < ? ORDER BY id DESC LIMIT ?")
+                self.assertEqual(cte_count, 4)
+                self.assertEqual(client.prepared_result_metadata,
+                                 [("id", wire.MYSQL_TYPE_LONGLONG)])
+                self.assertEqual(client.execute(cte_id, [2, 2, 4, 2]).rows,
+                                 [[3], [2]])
+
+                intersect_id, intersect_count = client.prepare(
+                    "SELECT id FROM analytics.source WHERE id >= ? "
+                    "INTERSECT SELECT id FROM analytics.other WHERE id <= ? "
+                    "ORDER BY id")
+                self.assertEqual(intersect_count, 2)
+                self.assertEqual(client.prepared_result_metadata,
+                                 [("id", wire.MYSQL_TYPE_LONGLONG)])
+                self.assertEqual(client.execute(intersect_id, [2, 2]).rows, [[2]])
+
+                except_id, except_count = client.prepare(
+                    "SELECT id FROM analytics.source WHERE id >= ? "
+                    "EXCEPT SELECT id FROM analytics.other WHERE id <= ? "
+                    "ORDER BY id")
+                self.assertEqual(except_count, 2)
+                self.assertEqual(client.prepared_result_metadata,
+                                 [("id", wire.MYSQL_TYPE_LONGLONG)])
+                self.assertEqual(client.execute(except_id, [2, 2]).rows, [[3]])
+            finally:
+                client.close()
+
+    def test_prepared_set_operations_reject_invalid_forms(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+                client.query("CREATE TABLE other (id INT) DUPLICATE KEY(id)")
+
+                with self.assertRaises(QueryError) as mismatch:
+                    client.prepare(
+                        "SELECT id FROM source UNION SELECT id, id FROM other")
+                self.assertEqual(mismatch.exception.code, 1064)
+                with self.assertRaises(QueryError) as grouping_sets:
+                    client.prepare(
+                        "SELECT id FROM source GROUP BY GROUPING SETS ((id), ())")
+                self.assertEqual(grouping_sets.exception.code, 1235)
+                with self.assertRaises(QueryError) as unsupported_all:
+                    client.prepare(
+                        "SELECT id FROM source INTERSECT ALL SELECT id FROM other")
+                self.assertEqual(unsupported_all.exception.code, 1235)
+                self.assertEqual(client.query("SELECT 1").rows, [["1"]])
+            finally:
+                client.close()
+
+    def test_prepared_cte_metadata_is_scoped_and_consistent(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE source (id BIGINT) DUPLICATE KEY(id)")
+                client.query("INSERT INTO source VALUES (1), (2)")
+                client.query(
+                    "CREATE TABLE source_text (id VARCHAR(20)) DUPLICATE KEY(id)")
+                client.query("INSERT INTO source_text VALUES ('x')")
+
+                computed_id, _ = client.prepare(
+                    "WITH computed AS (SELECT id + 1 AS id FROM source) "
+                    "SELECT id FROM computed ORDER BY id")
+                computed = client.execute(computed_id, [])
+                self.assertEqual(client.prepared_result_metadata,
+                                 [("id", wire.MYSQL_TYPE_VAR_STRING)])
+                self.assertEqual(computed.column_types,
+                                 [wire.MYSQL_TYPE_VAR_STRING])
+                self.assertEqual(computed.rows, [["2"], ["3"]])
+
+                dependent_id, _ = client.prepare(
+                    "WITH first_cte AS (SELECT id FROM source), "
+                    "unrelated AS (SELECT id FROM source_text), "
+                    "second_cte AS (SELECT id FROM first_cte) "
+                    "SELECT id FROM second_cte ORDER BY id")
+                dependent = client.execute(dependent_id, [])
+                self.assertEqual(client.prepared_result_metadata,
+                                 [("id", wire.MYSQL_TYPE_LONGLONG)])
+                self.assertEqual(dependent.column_types,
+                                 [wire.MYSQL_TYPE_LONGLONG])
+                self.assertEqual(dependent.rows, [[1], [2]])
+
+                named_id, _ = client.prepare(
+                    "WITH named (renamed) AS (SELECT id FROM source) "
+                    "SELECT renamed FROM named WHERE 0")
+                named = client.execute(named_id, [])
+                self.assertEqual(client.prepared_result_metadata,
+                                 [("renamed", wire.MYSQL_TYPE_LONGLONG)])
+                self.assertEqual(named.column_types,
+                                 [wire.MYSQL_TYPE_LONGLONG])
+                self.assertEqual(named.rows, [])
+            finally:
+                client.close()
+
+    def test_prepared_forward_cte_metadata_and_execution(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE source (id BIGINT) DUPLICATE KEY(id)")
+                client.query("INSERT INTO source VALUES (1), (2), (3)")
+
+                statement_id, count = client.prepare(
+                    "WITH first_rows AS (SELECT id FROM later_rows), "
+                    "later_rows AS (SELECT id FROM source) "
+                    "SELECT id FROM first_rows WHERE id > ?")
+
+                self.assertEqual(count, 1)
+                self.assertEqual(client.prepared_result_metadata,
+                                 [("id", wire.MYSQL_TYPE_LONGLONG)])
+                result = client.execute(statement_id, [1])
+                self.assertEqual(result.column_types, [wire.MYSQL_TYPE_LONGLONG])
+                self.assertEqual(result.rows, [[2], [3]])
+            finally:
+                client.close()
+
     def test_prepared_ctes_preserve_parameter_order_and_rewrite_base_tables(self) -> None:
         with DorisServer() as server:
             client = server.connect()
