@@ -135,6 +135,156 @@ def first_keyword(statement: str) -> str:
     return tokens[0].value.upper() if tokens[0].kind == "word" else ""
 
 
+_FROM_CLAUSE_STOPS = frozenset({
+    "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "CROSS", "NATURAL",
+    "GROUP", "ORDER", "HAVING", "LIMIT", "UNION", "INTERSECT", "EXCEPT",
+    "ON", "USING", "SET", "VALUES", "DUPLICATE", "DISTRIBUTED", "PARTITION",
+    "PROPERTIES", "WINDOW", "QUALIFY", "OFFSET", "FETCH",
+})
+
+
+def _skip_relation_item(tokens: list[_Token], start: int, end: int) -> int:
+    """Return index of the next token after a FROM/JOIN table item and optional alias."""
+    if start >= end:
+        return end
+    position = start
+    if tokens[position].value == "(":
+        depth = 0
+        while position < end:
+            if tokens[position].value == "(":
+                depth += 1
+            elif tokens[position].value == ")":
+                depth -= 1
+                if depth == 0:
+                    position += 1
+                    break
+            position += 1
+    elif tokens[position].kind in {"word", "identifier"}:
+        position += 1
+        while (position + 1 < end and tokens[position].value == "."
+               and tokens[position + 1].kind in {"word", "identifier"}):
+            position += 2
+        if (position < end and tokens[position].value == "("
+                and tokens[position - 1].value.casefold() in {
+                    "memory_block", "_doris_memory_block"}):
+            depth = 0
+            while position < end:
+                if tokens[position].value == "(":
+                    depth += 1
+                elif tokens[position].value == ")":
+                    depth -= 1
+                    if depth == 0:
+                        position += 1
+                        break
+                position += 1
+    else:
+        return position
+    if position < end and tokens[position].kind == "word":
+        if tokens[position].value.upper() == "AS":
+            position += 1
+            if position < end and tokens[position].kind in {"word", "identifier"}:
+                position += 1
+        elif (tokens[position].value.upper() not in _FROM_CLAUSE_STOPS
+              and tokens[position].kind in {"word", "identifier"}):
+            position += 1
+    elif position < end and tokens[position].kind == "identifier":
+        position += 1
+    return position
+
+
+def _skip_join_condition(tokens: list[_Token], start: int, end: int) -> int:
+    """Skip an optional ON <expr> or USING (...) clause after a JOIN item."""
+    if start >= end or tokens[start].kind != "word":
+        return start
+    keyword = tokens[start].value.upper()
+    if keyword == "USING":
+        position = start + 1
+        if position < end and tokens[position].value == "(":
+            depth = 0
+            while position < end:
+                if tokens[position].value == "(":
+                    depth += 1
+                elif tokens[position].value == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return position + 1
+                position += 1
+        return position
+    if keyword != "ON":
+        return start
+    position = start + 1
+    depth = 0
+    while position < end:
+        token = tokens[position]
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            if depth == 0:
+                return position
+            depth -= 1
+        elif depth == 0:
+            if token.value == ",":
+                return position
+            if token.kind == "word":
+                upper = token.value.upper()
+                if upper in {"LEFT", "RIGHT", "FULL"}:
+                    next_tok = tokens[position + 1] if position + 1 < end else None
+                    if (next_tok and next_tok.kind == "word"
+                            and next_tok.value.upper() in {"JOIN", "OUTER"}):
+                        return position
+                elif upper in _FROM_CLAUSE_STOPS:
+                    return position
+        position += 1
+    return position
+
+
+def _relation_positions(tokens: list[_Token],
+                        keywords: set[str], *,
+                        top_level_only: bool = False) -> list[tuple[str, int]]:
+    """Return (keyword, token_index) for FROM/JOIN/INTO and comma-separated FROM items."""
+    positions: list[tuple[str, int]] = []
+    include_from = "FROM" in keywords
+    # Track whether each open paren started a SELECT/WITH query (vs. TRIM/SUBSTRING/etc.).
+    query_stack: list[bool] = [True]
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.value == "(":
+            next_tok = tokens[index + 1] if index + 1 < len(tokens) else None
+            is_query = bool(
+                next_tok and next_tok.kind == "word"
+                and next_tok.value.upper() in {"SELECT", "WITH"})
+            query_stack.append(is_query)
+            index += 1
+            continue
+        if token.value == ")":
+            if len(query_stack) > 1:
+                query_stack.pop()
+            index += 1
+            continue
+        if token.kind == "word":
+            upper = token.value.upper()
+            if upper in keywords and (not top_level_only or len(query_stack) == 1):
+                if upper == "FROM" and not query_stack[-1]:
+                    index += 1
+                    continue
+                first_index = index + 1
+                if first_index < len(tokens):
+                    positions.append((upper, first_index))
+                if upper in {"FROM", "JOIN"} and include_from and query_stack[-1]:
+                    cursor = _skip_relation_item(tokens, first_index, len(tokens))
+                    if upper == "JOIN":
+                        cursor = _skip_join_condition(tokens, cursor, len(tokens))
+                    while (cursor + 1 < len(tokens)
+                           and tokens[cursor].value == ","):
+                        next_item = cursor + 1
+                        if tokens[next_item].kind in {"word", "identifier"}:
+                            positions.append(("FROM", next_item))
+                        cursor = _skip_relation_item(tokens, next_item, len(tokens))
+        index += 1
+    return positions
+
+
 def _cte_relation_indexes(statement: str,
                           tokens: list[_Token] | None = None) -> set[int]:
     """Return table-reference token indexes resolved to an in-scope CTE."""
@@ -247,13 +397,21 @@ def _cte_relation_indexes(statement: str,
             if (token.kind == "word"
                     and token.value.upper() in {"FROM", "JOIN"}
                     and index + 1 < end):
-                relation_index = index + 1
-                relation = tokens[relation_index]
-                if (relation.kind in {"word", "identifier"}
-                        and relation.value.casefold() in visible
-                        and not (relation_index + 1 < end
-                                 and tokens[relation_index + 1].value == ".")):
-                    cte_references.add(relation_index)
+                item = index + 1
+                while item < end:
+                    relation = tokens[item]
+                    if (relation.kind in {"word", "identifier"}
+                            and relation.value.casefold() in visible
+                            and not (item + 1 < end
+                                     and tokens[item + 1].value == ".")):
+                        cte_references.add(item)
+                    after = _skip_relation_item(tokens, item, end)
+                    if token.value.upper() == "JOIN" and item == index + 1:
+                        after = _skip_join_condition(tokens, after, end)
+                    if after + 1 < end and tokens[after].value == ",":
+                        item = after + 1
+                        continue
+                    break
             if token.value == "(":
                 close = matching_close(index, end)
                 nested_start = index + 1
@@ -4183,7 +4341,8 @@ def _cte_projection_column_type(expression: str, aliases) -> tuple[bool, str | N
 def _infer_projection_types(session: DorisSession, statement: str,
                             column_names: list[str], *,
                             cte_outputs: dict[str, list[tuple[str, str | None]]] | None = None,
-                            cte_source_statement: str | None = None
+                            cte_source_statement: str | None = None,
+                            cte_scope: tuple[str, ...] = ()
                             ) -> list[str | None]:
     tokens = _tokens(statement)
     if not tokens:
@@ -4233,6 +4392,9 @@ def _infer_projection_types(session: DorisSession, statement: str,
         for name, name_sql, output_names, _, _ in definitions:
             schema_statement = (
                 f"WITH {all_definitions} SELECT * FROM {name_sql} LIMIT 0")
+            for outer_definitions in reversed(cte_scope):
+                schema_statement = (
+                    f"WITH {outer_definitions} SELECT * FROM ({schema_statement}) LIMIT 0")
             schema_bindings = sum(
                 token.kind == "symbol" and token.value == "?"
                 for token in _tokens(schema_statement))
@@ -4249,11 +4411,13 @@ def _infer_projection_types(session: DorisSession, statement: str,
             columns_by_name[name] = body_columns
             outputs[name] = [(column, None) for column in columns]
 
+        inner_scope = (*cte_scope, all_definitions)
         for _ in definitions:
             changed = False
             for name, _, output_names, body, _ in definitions:
                 body_types = _infer_projection_types(
-                    session, body, columns_by_name[name], cte_outputs=outputs)
+                    session, body, columns_by_name[name], cte_outputs=outputs,
+                    cte_scope=inner_scope)
                 output = list(zip(output_names or columns_by_name[name], body_types))
                 if outputs[name] != output:
                     outputs[name] = output
@@ -4264,7 +4428,8 @@ def _infer_projection_types(session: DorisSession, statement: str,
         outer = statement[tokens[position].start:]
         return _infer_projection_types(
             session, outer, column_names, cte_outputs=outputs,
-            cte_source_statement=cte_source_statement or statement)
+            cte_source_statement=cte_source_statement or statement,
+            cte_scope=inner_scope)
     if tokens[0].kind != "word" or tokens[0].value.upper() != "SELECT":
         return [None] * len(column_names)
     depth = 0
@@ -4286,44 +4451,38 @@ def _infer_projection_types(session: DorisSession, statement: str,
             session, statement, cte_outputs=cte_outputs)
     else:
         tables, aliases = _referenced_tables(
-            session, cte_source_statement or statement)
+            session, cte_source_statement or statement,
+            cte_outputs=cte_outputs)
     if cte_outputs:
-        depth = 0
         outer_cte_records = []
         outer_relation_count = 0
-        for index, token in enumerate(tokens):
-            if token.value == "(":
-                depth += 1
-            elif token.value == ")":
-                depth -= 1
-            elif (depth == 0 and token.kind == "word"
-                  and token.value.upper() in {"FROM", "JOIN"}
-                  and index + 1 < len(tokens)):
-                relation = tokens[index + 1]
-                if relation.kind not in {"word", "identifier"}:
-                    continue
-                outer_relation_count += 1
-                output = cte_outputs.get(relation.value.casefold())
-                if output is None:
-                    continue
-                record = {"columns": [
-                    {"name": name, "type": type_name}
-                    for name, type_name in output],
-                    "_cte": True}
-                tables.append(record)
-                outer_cte_records.append(record)
-                alias_index = index + 2
-                if (alias_index < len(tokens) and tokens[alias_index].kind == "word"
-                        and tokens[alias_index].value.upper() == "AS"):
-                    alias_index += 1
-                alias = relation.value
-                if (alias_index < len(tokens)
-                        and tokens[alias_index].kind in {"word", "identifier"}
-                        and tokens[alias_index].value.upper() not in {
-                            "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL",
-                            "INNER", "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT"}):
-                    alias = tokens[alias_index].value
-                aliases[alias.casefold()] = record
+        for _keyword, relation_index in _relation_positions(
+                tokens, {"FROM", "JOIN"}, top_level_only=True):
+            relation = tokens[relation_index]
+            if relation.kind not in {"word", "identifier"}:
+                continue
+            outer_relation_count += 1
+            output = cte_outputs.get(relation.value.casefold())
+            if output is None:
+                continue
+            record = {"columns": [
+                {"name": name, "type": type_name}
+                for name, type_name in output],
+                "_cte": True}
+            tables.append(record)
+            outer_cte_records.append(record)
+            alias_index = relation_index + 1
+            if (alias_index < len(tokens) and tokens[alias_index].kind == "word"
+                    and tokens[alias_index].value.upper() == "AS"):
+                alias_index += 1
+            alias = relation.value
+            if (alias_index < len(tokens)
+                    and tokens[alias_index].kind in {"word", "identifier"}
+                    and tokens[alias_index].value.upper() not in {
+                        "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL",
+                        "INNER", "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT"}):
+                alias = tokens[alias_index].value
+            aliases[alias.casefold()] = record
     inferred = []
     for expression in expressions:
         is_cte_column, cte_type = _cte_projection_column_type(expression, aliases)
@@ -4532,23 +4691,21 @@ def _referenced_tables(session: DorisSession, statement: str, *,
                        cte_outputs: dict[str, list[tuple[str, str | None]]] | None = None):
     tokens = _tokens(statement)
     cte_references = _cte_relation_indexes(statement, tokens)
+    relation_list = _relation_positions(tokens, {"FROM", "JOIN", "INTO"})
     if cte_outputs:
         cte_names = {name.casefold() for name in cte_outputs}
         cte_references.update(
-            index + 1 for index, token in enumerate(tokens[:-1])
-            if (token.kind == "word" and token.value.upper() in {"FROM", "JOIN"}
-                and tokens[index + 1].kind in {"word", "identifier"}
-                and tokens[index + 1].value.casefold() in cte_names
-                and (index + 2 >= len(tokens) or tokens[index + 2].value != ".")))
+            first_index for keyword, first_index in relation_list
+            if (keyword in {"FROM", "JOIN"}
+                and tokens[first_index].kind in {"word", "identifier"}
+                and tokens[first_index].value.casefold() in cte_names
+                and (first_index + 1 >= len(tokens) or tokens[first_index + 1].value != ".")))
     tables = []
     aliases = {}
     reserved = {"AS", "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER",
                 "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT", "UNION", "SET",
                 "VALUES", "DUPLICATE", "DISTRIBUTED", "PARTITION", "PROPERTIES"}
-    for index, token in enumerate(tokens):
-        if token.kind != "word" or token.value.upper() not in {"FROM", "JOIN", "INTO"}:
-            continue
-        first_index = index + 1
+    for _keyword, first_index in relation_list:
         if first_index >= len(tokens) or tokens[first_index].value == "(":
             continue
         if first_index in cte_references:
@@ -4746,10 +4903,7 @@ def _rewrite_table_references(session: DorisSession, statement: str,
     tokens = _tokens(statement)
     cte_references = _cte_relation_indexes(statement, tokens)
     replacements: list[tuple[int, int, str]] = []
-    for index, token in enumerate(tokens):
-        if token.kind != "word" or token.value.upper() not in keywords:
-            continue
-        first_index = index + 1
+    for keyword, first_index in _relation_positions(tokens, keywords):
         if first_index >= len(tokens) or tokens[first_index].value == "(":
             continue
         if first_index in cte_references:
@@ -4785,15 +4939,15 @@ def _rewrite_table_references(session: DorisSession, statement: str,
                 table_index = first_index + 2
                 end = tokens[table_index].end
             database = _selected_database(session, database)
-            if database.casefold() == INFORMATION_SCHEMA and token.value.upper() == "INTO":
+            if database.casefold() == INFORMATION_SCHEMA and keyword == "INTO":
                 raise DorisError("information_schema 是只读系统数据库", code=1044, sqlstate="42000")
             record = session.table_record(database, table_name)
             if record is None:
                 raise DorisError(f"表不存在：{database}.{table_name}", code=1146, sqlstate="42S02")
-        if external and token.value.upper() not in {"FROM", "JOIN"}:
+        if external and keyword not in {"FROM", "JOIN"}:
             raise DorisError("只读快照外部表不支持写入或 DDL", code=1044, sqlstate="HY000")
         physical = _quote(record["physical"])
-        if token.value.upper() in {"FROM", "JOIN"}:
+        if keyword in {"FROM", "JOIN"}:
             alias_index = table_index + 1
             alias_present = False
             if alias_index < len(tokens):
@@ -4801,14 +4955,11 @@ def _rewrite_table_references(session: DorisSession, statement: str,
                 alias_present = (
                     alias.kind == "word" and alias.value.upper() == "AS"
                     or alias.kind in {"word", "identifier"}
-                    and alias.value.upper() not in {
-                        "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL",
-                        "INNER", "CROSS", "GROUP", "ORDER", "HAVING",
-                        "LIMIT", "UNION", "INTERSECT", "EXCEPT", "USING"})
+                    and alias.value.upper() not in _FROM_CLAUSE_STOPS)
             if not alias_present:
                 physical += " AS " + _quote(table_name)
             elif (first_keyword(statement) == "DELETE"
-                  and index == 1
+                  and first_index == 2
                   and not (alias.kind == "word" and alias.value.upper() == "AS")):
                 replacements.append((alias.start, alias.start, "AS "))
         replacements.append((first.start, end, physical))
@@ -4818,11 +4969,12 @@ def _rewrite_table_references(session: DorisSession, statement: str,
 def _rewrite_database_qualified_columns(session: DorisSession,
                                         statement: str) -> str:
     tokens = _tokens(statement)
+    relation_list = _relation_positions(tokens, {"FROM", "JOIN"})
+    relation_indexes = {first_index for _, first_index in relation_list}
     qualified = [index for index, token in enumerate(tokens)
                  if token.kind in {"word", "identifier"}
                  and index + 4 < len(tokens)
-                 and not (index > 0 and tokens[index - 1].kind == "word"
-                          and tokens[index - 1].value.upper() in {"FROM", "JOIN"})
+                 and index not in relation_indexes
                  and tokens[index + 1].value == "."
                  and tokens[index + 2].kind in {"word", "identifier"}
                  and tokens[index + 3].value == "."
@@ -4836,10 +4988,7 @@ def _rewrite_database_qualified_columns(session: DorisSession,
                 "DISTRIBUTED", "PARTITION", "PROPERTIES", "USING"}
     cte_references = _cte_relation_indexes(statement, tokens)
     relations: dict[tuple[str, str], str | None] = {}
-    for index, token in enumerate(tokens):
-        if token.kind != "word" or token.value.upper() not in {"FROM", "JOIN"}:
-            continue
-        first_index = index + 1
+    for _keyword, first_index in relation_list:
         if first_index >= len(tokens) or tokens[first_index].value == "(":
             continue
         if first_index in cte_references:

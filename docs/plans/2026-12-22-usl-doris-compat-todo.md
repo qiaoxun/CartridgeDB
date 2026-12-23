@@ -168,7 +168,7 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 - [x] Remove blanket multi-`SELECT` rejection while retaining CTE and window validation; set operations follow §4.4.
 - [x] Keep existing token-aware logical table, decimal, complex-type, and qualified-name rewrites working within SQLite-supported nested query shapes.
 - [x] Support SQLite-equivalent derived tables, scalar subqueries, `EXISTS`, `NOT EXISTS`, `IN (SELECT ...)`, and correlated references; preserve positional prepared bindings.
-- [ ] Add unchanged-USL ABAC, relation traversal, migration seed, and count-query fixtures.
+- [x] Add unchanged-USL ABAC, relation traversal, migration seed, and count-query fixtures (`tests/doris/test_usl_fixtures.py`); fixed comma-join relation scanning (including after `JOIN ... ON/USING` and `LEFT`/`RIGHT` calls) and nested `WITH` `cte_scope` metadata inference uncovered by the fixtures.
 
 **Limits:** Nested SQL uses SQLite execution and its query planner. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. CTE and set-operation behavior is specified in §§4.2 and 4.4; unsupported window forms remain explicitly rejected.
 
