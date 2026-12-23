@@ -374,6 +374,8 @@ def execute(session: DorisSession, statement: str, *,
     if head == "USE":
         return _use_database(session, text)
     if head == "SHOW":
+        if re.fullmatch(r"(?is)SHOW\s+BACKENDS", text):
+            return _show_backends(session)
         if re.match(r"(?is)^SHOW\s+DATABASES\b", text):
             match = re.match(r"(?is)^SHOW\s+DATABASES\b", text)
             assert match is not None
@@ -426,6 +428,8 @@ def execute(session: DorisSession, statement: str, *,
     if head == "TRUNCATE":
         session.begin_if_needed()
         return _truncate_table(session, text)
+    if head == "ALTER" and second == "SYSTEM":
+        return _alter_system(session, text)
     if head == "ALTER" and second == "TABLE":
         session.begin_if_needed()
         return _alter_table(session, text)
@@ -593,6 +597,45 @@ def _named_result(name: str, values, max_rows: int | None,
         rows.append((value,))
         size += row_size
     return Result([name], rows)
+
+
+def _show_backends(session: DorisSession) -> Result:
+    """Return the one virtual local backend; no BE process is actually launched."""
+    host, be_port = session.local_backend
+    columns = [
+        "BackendId", "Cluster", "IP", "HeartbeatPort", "BePort", "HttpPort",
+        "BrpcPort", "ArrowFlightSqlPort", "LastStartTime", "LastHeartbeat", "Alive",
+        "SystemDecommissioned", "ClusterDecommissioned", "TabletNum", "DataUsedCapacity",
+        "AvailCapacity", "TotalCapacity", "UsedPct", "MaxDiskUsedPct", "RemoteUsedCapacity",
+        "Tag", "ErrMsg", "Version", "Status", "HeartbeatFailureCounter", "NodeRole",
+    ]
+    row = (1, "default_cluster", host, be_port, be_port, 8040, -1, -1, None, None,
+           "true", "false", "false", 0, "0.000", "0.000", "0.000", "0.00 %", "0.00 %",
+           "0.000", '{"location":"default"}', "", "DorisCompat-v1", "{\"local\":true}",
+           0, "MIX")
+    return Result(columns, [row], column_types=["VARCHAR"] * len(columns))
+
+
+def _alter_system(session: DorisSession, statement: str) -> Result:
+    """Accept only the configured loopback backend registration as a no-op."""
+    match = re.fullmatch(r"(?is)ALTER\s+SYSTEM\s+ADD\s+BACKEND\s+(['\"])([^'\"]+)\1", statement)
+    if match is None:
+        raise DorisError(
+            "DorisCompat v1 仅支持 ALTER SYSTEM ADD BACKEND '<local-host>:<port>'",
+            code=1235, sqlstate="42000")
+    address = match.group(2)
+    host, separator, raw_port = address.rpartition(":")
+    if not separator or not host or not raw_port.isascii() or not raw_port.isdigit():
+        raise DorisError("BACKEND 地址必须是 host:port", code=1235, sqlstate="42000")
+    if raw_port.startswith("0") or not 1 <= int(raw_port) <= 65535:
+        raise DorisError("BACKEND 端口必须是 1 到 65535", code=1235, sqlstate="42000")
+    configured_host, configured_port = session.local_backend
+    local_hosts = {"localhost", "127.0.0.1", "::1", "[::1]", configured_host.casefold()}
+    if host.casefold() not in local_hosts or int(raw_port) != configured_port:
+        raise DorisError(
+            "DorisCompat v1 只允许配置的本地虚拟 BACKEND；不会注册远程 BE",
+            code=1235, sqlstate="42000")
+    return Result([], [])
 
 
 def _show_like_pattern(rest: str) -> str | None:

@@ -10,6 +10,21 @@ The memory-block HTTP listener is disabled unless both `memory_block_port` and a
 
 Remote or container USL memory-block integration is not supported directly. If it is explicitly required, put a trusted local TLS tunnel or proxy in front of the loopback listener and keep the token secret. Session IDs share this token-protected local trust domain; they are not per-principal identities.
 
+## FE bootstrap and local backend compatibility
+
+Set `fe_http_port` to enable the separate, loopback-only FE health listener. It defaults to port 8030 when configured in `config.jsonc`; use `0` for an ephemeral test port. The listener exposes exactly `GET /api/bootstrap` and returns `{"status":"OK","msg":"Success"}`. It is deliberately unauthenticated because it returns only this static health body; no token is required. It does not expose console assets, a general FE REST API, or management endpoints. Because there is no native TLS, startup rejects `fe_http_port` whenever the Doris protocol bind is not loopback.
+
+```jsonc
+"doris": {
+  "enabled": true,
+  "port": 9030,
+  "fe_http_port": 8030,
+  "backend_port": 9050
+}
+```
+
+`SHOW BACKENDS` always reports one deterministic virtual local backend (`BackendId=1`, `127.0.0.1`, `Alive=true`, `NodeRole=MIX`). No real BE process is launched, even when the FE listener is enabled. `ALTER SYSTEM ADD BACKEND '127.0.0.1:9050'` is accepted as an idempotent local no-op; `localhost` and IPv6 loopback spellings are also accepted for the configured `backend_port`. Remote hosts, different ports, backend lists, DROP/DECOMMISSION, and every other `ALTER SYSTEM` form return error 1235. No remote backend address or cluster state is persisted.
+
 Blocks accept JSON with exactly `columns`, `types`, and `data`; session IDs and block names are ASCII-safe and at most 128 UTF-8 bytes each. Types are `BIGINT`, `DOUBLE`, `STRING`, or `BOOLEAN`, and input is bounded. Quotas include serialized block contents, identifier bytes, and a conservative 128-byte record overhead. Blocks are project-isolated in `doris.db`, are cleared whenever the Doris service starts (including restart), and are not durable across restarts. SQL supports only the fixed read relation `memory_block("session_id" = "...", "name" = "...")`, such as `SELECT BITMAP_AGG(entity_id) FROM memory_block("session_id" = "s1", "name" = "candidates")`. It does not implement a general BE HTTP API, TTL, or arbitrary table-valued functions.
 
 ## 1. 启动与连接

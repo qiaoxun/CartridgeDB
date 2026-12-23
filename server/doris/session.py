@@ -375,9 +375,11 @@ class DorisSession:
     """One MySQL-protocol connection backed by a SQLite connection."""
 
     def __init__(self, conn: sqlite3.Connection, *,
-                 timezone_offset: str = DEFAULT_TIMEZONE_OFFSET) -> None:
+                 timezone_offset: str = DEFAULT_TIMEZONE_OFFSET,
+                 local_backend: tuple[str, int] = ("127.0.0.1", 9050)) -> None:
         self.conn = conn
         self.timezone_offset = timezone_offset
+        self.local_backend = local_backend
         self._timezone = _parse_timezone_offset(timezone_offset)
         self._statement_now: dt.datetime | None = None
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES)

@@ -60,7 +60,7 @@ SECTIONS = {
     "mysql57": ("auth", "version", "database", "auth_plugin"),
     "mysql80": ("auth", "version", "database", "auth_plugin"),
     "doris": ("auth", "timezone_offset", "snapshot_import_root", "snapshot_manifest",
-              "memory_block_port", "memory_block_auth_token"),
+              "memory_block_port", "memory_block_auth_token", "fe_http_port", "backend_port"),
     "vector": (),
     "s3": ("access_key", "secret_key", "region", "anonymous"),
     "kafka": ("auto_create_topics", "default_partitions", "retention_ms"),
@@ -109,7 +109,7 @@ SERVICE_DEFAULTS = {
                 "auth_plugin": None},
     "doris": {"auth": None, "timezone_offset": "+08:00", "snapshot_import_root": None,
               "snapshot_manifest": None, "memory_block_port": None,
-              "memory_block_auth_token": None},
+              "memory_block_auth_token": None, "fe_http_port": None, "backend_port": 9050},
     "vector": {},
     "s3": {"access_key": "sqliteany", "secret_key": "sqliteany-secret",
            "region": "us-east-1", "anonymous": False},
@@ -123,7 +123,7 @@ SERVICE_DEFAULTS = {
 #: 需要按布尔/整数/浮点解析的键
 _BOOL_KEYS = {"anonymous", "auto_create_topics"}
 _INT_KEYS = {"dbs", "default_partitions", "retention_ms", "memory_block_port",
-             "heartbeat_interval", "heartbeat_timeout", "ip_delete_timeout"}
+             "fe_http_port", "backend_port", "heartbeat_interval", "heartbeat_timeout", "ip_delete_timeout"}
 _FLOAT_KEYS = {"listener_min_timeout"}
 
 _HEADER = (
@@ -244,7 +244,7 @@ def _as_text(value) -> str | None:
 
 def _coerce_option(name: str, key: str, value):
     """按默认值的类型把 JSONC/INI 里的值转成中间件认识的形式。"""
-    if name == "doris" and key == "memory_block_port":
+    if name == "doris" and key in {"memory_block_port", "fe_http_port"}:
         return None if value is None or not str(value).strip() else _as_int(value, 0)
     if key in _BOOL_KEYS or isinstance(SERVICE_DEFAULTS[name].get(key), bool):
         return _as_bool(value, bool(SERVICE_DEFAULTS[name].get(key)))

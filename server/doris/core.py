@@ -16,6 +16,7 @@ from ..mysql import auth, wire
 from ..version import __version__
 from .catalog import Catalog
 from .external import ExternalCatalogError, SnapshotCatalogImporter
+from .fe_http import FeHttpMiddleware
 from .memory_block import MemoryBlockStore
 from .memory_http import MemoryBlockHttpMiddleware
 from .prepared import PreparedStatement, count_parameters
@@ -89,6 +90,20 @@ class DorisMiddleware(Middleware):
         self.memory_block_bind = None
         self._memory_http = None
         self._memory_server = None
+        raw_fe_port = config.get("fe_http_port")
+        self.fe_http_port = None
+        self._fe_http = None
+        self._fe_server = None
+        self.local_backend = ("127.0.0.1", int(config.get("backend_port", 9050)))
+        if not 1 <= self.local_backend[1] <= 65535:
+            raise ValueError("backend_port must be between 1 and 65535")
+        if raw_fe_port is not None:
+            if not _is_loopback_bind(self.bind):
+                raise ValueError("fe_http_port requires a loopback Doris bind until native TLS exists")
+            self.fe_http_port = int(raw_fe_port)
+            self._fe_http = FeHttpMiddleware(config)
+            self._fe_server = Server(self._fe_http, bind="127.0.0.1",
+                                     port=self.fe_http_port)
         if raw_memory_port is not None:
             if not self.memory_block_auth_token:
                 raise ValueError(
@@ -140,10 +155,14 @@ class DorisMiddleware(Middleware):
             self.connections = max(0, self.connections - 1)
 
     def start(self) -> None:
+        if self._fe_server is not None:
+            self.fe_http_port = self._fe_server.start()
         if self._memory_server is not None:
             self.memory_block_port = self._memory_server.start()
 
     def close(self) -> None:
+        if self._fe_server is not None:
+            self._fe_server.shutdown()
         if self._memory_server is not None:
             self._memory_server.shutdown()
 
@@ -265,7 +284,8 @@ class DorisHandler(Handler):
         conn = sqlite3.connect(self.mw.path, isolation_level=None,
                                timeout=30.0, check_same_thread=False)
         conn.execute("PRAGMA busy_timeout=5000")
-        return DorisSession(conn, timezone_offset=self.mw.timezone_offset)
+        return DorisSession(conn, timezone_offset=self.mw.timezone_offset,
+                            local_backend=self.mw.local_backend)
 
     def _authenticate(self, user: str, token: bytes) -> bool:
         expected = self.mw.auth

@@ -279,14 +279,14 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 ### 7.1 FE health/bootstrap HTTP
 
-- [ ] Add the `/api/bootstrap` response required by USL health checks.
-- [ ] Bind it to a separate configurable FE HTTP port without exposing the management console.
-- [ ] Share authentication, lifecycle, health, and version state with Doris middleware.
+- [x] Add the `/api/bootstrap` response required by USL health checks.
+- [x] Bind it to a separate configurable FE HTTP port without exposing the management console.
+- [x] Share authentication, lifecycle, health, and version state with Doris middleware.
 
 ### 7.2 Single-node backend administration
 
-- [ ] Implement `SHOW BACKENDS` with one deterministic local backend row.
-- [ ] Implement idempotent `ALTER SYSTEM ADD BACKEND` behavior sufficient for unchanged USL bootstrap.
+- [x] Implement `SHOW BACKENDS` with one deterministic local backend row.
+- [x] Implement idempotent `ALTER SYSTEM ADD BACKEND` behavior sufficient for unchanged USL bootstrap.
 - [ ] Keep true replica placement, heartbeat, and distributed scheduling explicitly local-only.
 
 ### 7.3 Catalog administration
