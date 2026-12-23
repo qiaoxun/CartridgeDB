@@ -1127,6 +1127,149 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(matched.affected_rows, 1)
         self.assertEqual(unmatched.affected_rows, 0)
 
+    def test_insert_overwrite_is_atomic_self_safe_and_parameterized(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE settings (id INT NOT NULL, email VARCHAR(40), "
+            "value VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute(
+            "ALTER TABLE settings ADD CONSTRAINT uq_email UNIQUE(email)")
+        self.session.execute(
+            "INSERT INTO settings VALUES (1, 'a@example.test', 'old'), "
+            "(2, 'b@example.test', 'keep')")
+
+        self.session.execute(
+            "INSERT OVERWRITE TABLE settings "
+            "SELECT id, email, value FROM settings WHERE id > ?", parameters=(1,))
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM settings").rows, [(2, "keep")])
+        self.assertEqual(len(self.session.catalog.constraints("analytics", "settings")), 1)
+
+        self.session.execute("INSERT OVERWRITE settings SELECT id, email, value FROM settings WHERE 0")
+        self.assertEqual(self.session.execute("SELECT COUNT(*) FROM settings").rows, [(0,)])
+        self.assertEqual(len(self.session.catalog.constraints("analytics", "settings")), 1)
+
+    def test_insert_overwrite_failure_and_transaction_rollback_restore_rows(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE settings (id INT NOT NULL, email VARCHAR(40)) UNIQUE KEY(id)")
+        self.session.execute("ALTER TABLE settings ADD CONSTRAINT uq_email UNIQUE(email)")
+        self.session.execute(
+            "INSERT INTO settings VALUES (1, 'old@example.test'), (2, 'keep@example.test')")
+
+        with self.assertRaises(DorisError) as failed:
+            self.session.execute(
+                "INSERT OVERWRITE settings SELECT id, email FROM settings "
+                "UNION ALL SELECT 3, 'keep@example.test'")
+        self.assertEqual(failed.exception.code, 1062)
+        self.assertEqual(self.session.execute(
+            "SELECT id, email FROM settings ORDER BY id").rows,
+            [(1, "old@example.test"), (2, "keep@example.test")])
+
+        self.session.execute("SET AUTOCOMMIT=0")
+        self.session.execute(
+            "INSERT OVERWRITE TABLE settings SELECT id, email FROM settings WHERE id=1")
+        self.assertEqual(self.session.execute("SELECT id FROM settings").rows, [(1,)])
+        self.session.execute("ROLLBACK")
+        self.assertEqual(self.session.execute(
+            "SELECT id, email FROM settings ORDER BY id").rows,
+            [(1, "old@example.test"), (2, "keep@example.test")])
+        self.assertEqual(len(self.session.catalog.constraints("analytics", "settings")), 1)
+
+    def test_insert_overwrite_preserves_auto_increment_sequence_and_constraints(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, "
+            "code VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("ALTER TABLE generated ADD CONSTRAINT uq_code UNIQUE(code)")
+        self.session.execute("INSERT INTO generated (id, code) VALUES (10, 'old')")
+        record = self.session.catalog.table("analytics", "generated")
+        assert record is not None
+        physical = record["physical"]
+
+        overwritten = self.session.execute(
+            "INSERT OVERWRITE generated SELECT 0, 'replacement'")
+
+        self.assertEqual(overwritten.last_insert_id, 11)
+        self.assertEqual(self.session.execute("SELECT LAST_INSERT_ID()").rows, [(11,)])
+        self.assertEqual(self.session.catalog.auto_increment_high_watermark(physical), 11)
+        self.assertTrue(self.session.catalog.table(
+            "analytics", "generated")["columns"][0]["auto_increment"])
+        self.assertEqual(self.session.catalog.constraints(
+            "analytics", "generated")[0]["name"], "uq_code")
+        self.assertEqual(self.session.execute(
+            "SELECT id, code FROM generated").rows, [(11, "replacement")])
+        self.assertEqual(self.session.execute(
+            "INSERT INTO generated (code) VALUES ('next')").last_insert_id, 12)
+
+    def test_insert_overwrite_reserves_explicit_ids_before_generating_ids(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE generated (id BIGINT NOT NULL AUTO_INCREMENT, "
+            "value VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO generated (id, value) VALUES (10, 'prior')")
+
+        self.session.execute(
+            "INSERT OVERWRITE generated "
+            "SELECT 0 AS id, 'generated' AS value UNION ALL "
+            "SELECT 11 AS id, 'explicit' AS value")
+
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM generated ORDER BY id").rows,
+            [(11, "explicit"), (12, "generated")])
+        self.assertEqual(self.session.catalog.auto_increment_high_watermark(
+            self.session.catalog.table("analytics", "generated")["physical"]), 12)
+
+        explicit = self.session.execute(
+            "INSERT OVERWRITE generated SELECT 20 AS id, 'only explicit' AS value")
+        self.assertEqual(explicit.last_insert_id, 20)
+        self.assertEqual(self.session.execute("SELECT LAST_INSERT_ID()").rows, [(20,)])
+
+    def test_insert_overwrite_does_not_require_hidden_rowid_aliases_without_auto_increment(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE events (rowid INT, _rowid_ INT, oid INT) "
+            "DUPLICATE KEY(rowid)")
+        self.session.execute("INSERT INTO events VALUES (1, 2, 3)")
+
+        self.session.execute("INSERT OVERWRITE events SELECT 4, 5, 6")
+
+        self.assertEqual(self.session.execute(
+            "SELECT rowid, _rowid_, oid FROM events").rows, [(4, 5, 6)])
+
+    def test_insert_overwrite_rejects_unsupported_source_without_changing_target(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE events (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO events VALUES (1, 'kept')")
+
+        for statement in (
+                "INSERT OVERWRITE events VALUES (2, 'unsupported')",
+                "INSERT OVERWRITE events SELECT NO_SUCH_SQL_FUNCTION(id), value FROM events"):
+            with self.subTest(statement=statement), self.assertRaises(DorisError):
+                self.session.execute(statement)
+            self.assertEqual(self.session.execute(
+                "SELECT id, value FROM events").rows, [(1, "kept")])
+
+    def test_insert_overwrite_rejects_partial_and_physical_partition_forms(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE events (id INT, value INT) DUPLICATE KEY(id)")
+        for statement in (
+                "INSERT OVERWRITE events (id) SELECT 1",
+                "INSERT OVERWRITE events PARTITION(p0) SELECT 1, 2",
+                "INSERT OVERWRITE TABLE events TABLET(1) SELECT 1, 2"):
+            with self.subTest(statement=statement), self.assertRaises(DorisError):
+                self.session.execute(statement)
+        self.assertEqual(self.session.execute("SELECT COUNT(*) FROM events").rows, [(0,)])
+
     def test_update_participates_in_commit_and_rollback(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
         self.session.execute("USE analytics")

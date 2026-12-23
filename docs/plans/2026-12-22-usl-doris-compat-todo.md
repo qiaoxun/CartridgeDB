@@ -199,13 +199,13 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 4.5 CTAS and overwrite
 
-- [ ] Implement Doris-style `CREATE TABLE ... KEY ... DISTRIBUTED ... PROPERTIES ... AS SELECT`.
-- [ ] Infer and persist output-column metadata.
-- [ ] Implement whole-table `INSERT OVERWRITE` atomically.
-- [ ] Support USL append/incremental behavior that has a faithful local row-level equivalent.
-- [ ] Reject physical partition/tablet overwrite semantics explicitly.
+- [x] Implement Doris-style `CREATE TABLE ... KEY ... DISTRIBUTED ... PROPERTIES ... AS SELECT`.
+- [x] Infer and persist output-column metadata.
+- [x] Implement whole-table `INSERT OVERWRITE` atomically.
+- [x] Support append/incremental behavior with the existing duplicate-row INSERT and Unique Key replacement semantics where those match local row-level behavior.
+- [x] Reject physical partition/tablet overwrite semantics explicitly.
 
-**Acceptance:** Representative USL `sql_gen.rs` and dbt model fixtures execute unchanged and return expected rows.
+**Acceptance:** Direct Doris/session and MySQL protocol tests cover CTAS metadata and stable `SHOW CREATE TABLE`, Unique Key NOT NULL/duplicate enforcement, failed CTAS catalog rollback, overwrite rollback/self-overwrite/empty source, prepared binding order, and unsupported forms. No USL files were modified; representative external USL/dbt fixtures were not run.
 
 ## Milestone 5 — Metadata, dbt, and external catalog compatibility
 

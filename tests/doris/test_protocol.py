@@ -1625,6 +1625,40 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_ctas_and_insert_overwrite_work_over_mysql_protocol(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE source (id INT NOT NULL, label VARCHAR(20)) "
+                    "DUPLICATE KEY(id)")
+                client.query("INSERT INTO source VALUES (1, 'one'), (2, 'two')")
+                client.query(
+                    "CREATE TABLE copied UNIQUE KEY(id) AS "
+                    "SELECT id, label FROM source WHERE id >= 1")
+                self.assertEqual(client.query(
+                    "SELECT id, label FROM copied ORDER BY id").rows,
+                    [["1", "one"], ["2", "two"]])
+
+                client.query(
+                    "CREATE TABLE target (id INT NOT NULL, label VARCHAR(20)) "
+                    "UNIQUE KEY(id)")
+                client.query("INSERT INTO target VALUES (9, 'old')")
+                statement_id, count = client.prepare(
+                    "INSERT OVERWRITE TABLE target SELECT id, label FROM source "
+                    "WHERE label = ? AND id = ? ORDER BY id")
+                self.assertEqual(count, 2)
+                client.execute(statement_id, ["two", 2])
+                self.assertEqual(client.query("SELECT id, label FROM target").rows,
+                                 [["2", "two"]])
+                client.query("INSERT OVERWRITE target SELECT id, label FROM source WHERE 0")
+                self.assertEqual(client.query("SELECT COUNT(*) FROM target").rows, [["0"]])
+                self.assertEqual(client.query("SELECT 1").rows, [["1"]])
+            finally:
+                client.close()
+
     def test_named_unique_constraint_over_mysql_protocol(self) -> None:
         with DorisServer() as server:
             client = server.connect()

@@ -399,7 +399,7 @@ def execute(session: DorisSession, statement: str, *,
                          sqlstate="42000")
     if head == "CREATE" and second == "TABLE":
         session.begin_if_needed()
-        return _create_table(session, text)
+        return _create_table(session, text, parameters=parameters)
     if head == "DROP" and second == "TABLE":
         session.begin_if_needed()
         return _drop_table(session, text)
@@ -449,6 +449,10 @@ def execute(session: DorisSession, statement: str, *,
         session.begin_if_needed()
         return _execute_sqlite(session, text, parameters=parameters)
     if head == "INSERT":
+        overwrite = _parse_insert_overwrite(text)
+        if overwrite is not None:
+            session.begin_if_needed(immediate=True)
+            return _insert_overwrite(session, overwrite, parameters=parameters)
         if any(token.kind == "word" and token.value.upper() == "RETURNING"
                for token in tokens):
             raise DorisError("DorisCompat v1 不支持 INSERT RETURNING",
@@ -634,7 +638,241 @@ def _show_create_table(session: DorisSession, statement: str) -> Result:
     return Result(["Table", "Create Table"], [(record["name"], create_sql)])
 
 
-def _create_table(session: DorisSession, statement: str) -> Result:
+def _parse_ctas(statement: str):
+    match = re.match(r"(?is)^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?", statement)
+    if match is None:
+        return None
+    database, table_name, position = _read_qualified_identifier(statement, match.end())
+    position = _skip_sql_trivia(statement, position)
+    if position < len(statement) and statement[position] == "(":
+        return None
+    tokens = _tokens(statement)
+    depth = 0
+    as_token = None
+    for index, token in enumerate(tokens):
+        if token.start < position:
+            continue
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "AS"
+              and index + 1 < len(tokens)
+              and tokens[index + 1].kind == "word"
+              and tokens[index + 1].value.upper() in {"SELECT", "WITH"}):
+            as_token = token
+            break
+    if as_token is None:
+        return None
+    select = statement[as_token.end:].strip()
+    if first_keyword(select) != "SELECT":
+        raise DorisError("CTAS 仅支持 AS SELECT", code=1235, sqlstate="42000")
+    _validate_select_subset("SELECT", _tokens(select), select)
+
+    options = statement[position:as_token.start]
+    option_position = 0
+    before_key = ""
+    after_key = []
+
+    def skip() -> None:
+        nonlocal option_position
+        option_position = _skip_sql_trivia(options, option_position)
+
+    def consume(pattern: str):
+        nonlocal option_position
+        skip()
+        found = re.match(pattern, options[option_position:], re.IGNORECASE | re.DOTALL)
+        if found is None:
+            return None
+        start = option_position
+        option_position += found.end()
+        return start, option_position, found
+
+    engine = consume(r"ENGINE\s*=\s*OLAP\b")
+    if engine is not None:
+        before_key = options[engine[0]:engine[1]].strip()
+
+    skip()
+    key_model = "DUPLICATE"
+    key_columns = []
+    key_match = re.match(
+        r"(?is)(DUPLICATE|UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*", options[option_position:])
+    if key_match is not None:
+        model = key_match.group(1).upper()
+        if model not in {"DUPLICATE", "UNIQUE"}:
+            raise DorisError(f"CTAS 不支持 {model} KEY 表", code=1235,
+                             sqlstate="42000")
+        option_position += key_match.end()
+        opening = _skip_sql_trivia(options, option_position)
+        if opening >= len(options) or options[opening] != "(":
+            raise DorisError("CTAS KEY 缺少列列表", code=1064, sqlstate="42000")
+        key_text, option_position = _parenthesized(options, opening)
+        key_items = _split_top_level(key_text)
+        if not key_items or any(not item.strip() for item in key_items):
+            raise DorisError("CTAS KEY 列不能为空", code=1064, sqlstate="42000")
+        for item in key_items:
+            name, end = _read_identifier(item, 0)
+            if item[end:].strip():
+                raise DorisError("CTAS KEY 列定义语法错误", code=1064,
+                                 sqlstate="42000")
+            key_columns.append(name)
+        if len({name.casefold() for name in key_columns}) != len(key_columns):
+            raise DorisError("CTAS KEY 列不能重复", code=1064, sqlstate="42000")
+        key_model = model
+    elif re.match(r"(?is)(?:AGGREGATE|PRIMARY)\s+KEY\b", options[option_position:]):
+        model = re.match(r"(?is)(AGGREGATE|PRIMARY)", options[option_position:])
+        assert model is not None
+        raise DorisError(f"CTAS 不支持 {model.group(1).upper()} KEY 表",
+                         code=1235, sqlstate="42000")
+
+    distributed = consume(r"DISTRIBUTED\s+BY\s+")
+    if distributed is not None:
+        distributed_start = distributed[0]
+        remainder = options[option_position:]
+        mode = re.match(r"(?is)(HASH\s*|RANDOM\b)", remainder)
+        if mode is None:
+            raise DorisError("DISTRIBUTED 仅支持 HASH 或 RANDOM", code=1235,
+                             sqlstate="42000")
+        option_position += mode.end()
+        if mode.group(1).strip().upper() == "HASH":
+            opening = _skip_sql_trivia(options, option_position)
+            if opening >= len(options) or options[opening] != "(":
+                raise DorisError("DISTRIBUTED HASH 缺少列列表", code=1064,
+                                 sqlstate="42000")
+            _, option_position = _parenthesized(options, opening)
+        buckets = consume(r"BUCKETS\s+\d+\b")
+        if buckets is None:
+            raise DorisError("DISTRIBUTED 缺少 BUCKETS 数量", code=1064,
+                             sqlstate="42000")
+        after_key.append(options[distributed_start:option_position].strip())
+
+    skip()
+    if re.match(r"(?is)PARTITION\b|TABLET\b", options[option_position:]):
+        raise DorisError("CTAS 不支持 Doris 物理分区或 tablet 定义",
+                         code=1235, sqlstate="42000")
+    properties = consume(r"PROPERTIES\s*")
+    if properties is not None:
+        opening = _skip_sql_trivia(options, option_position)
+        if opening >= len(options) or options[opening] != "(":
+            raise DorisError("PROPERTIES 缺少属性列表", code=1064,
+                             sqlstate="42000")
+        _, option_position = _parenthesized(options, opening)
+        after_key.append(options[properties[0]:option_position].strip())
+    skip()
+    if option_position != len(options):
+        tail = options[option_position:].strip()
+        if re.match(r"(?is)(?:PARTITION|TABLET)\b", tail):
+            raise DorisError("CTAS 不支持 Doris 物理分区或 tablet 定义",
+                             code=1235, sqlstate="42000")
+        raise DorisError(f"CTAS 选项暂不支持：{tail}", code=1235,
+                         sqlstate="42000")
+
+    return (bool(match.group(1)), database, table_name, key_model,
+            key_columns, (before_key, " ".join(after_key)), select)
+
+
+def _create_table_as_select(session: DorisSession, ctas, *,
+                            parameters: Sequence | None = None) -> Result:
+    (if_not_exists, database, table_name, key_model, key_columns,
+     create_options, select) = ctas
+    database = _selected_database(session, database)
+    if database.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    if not session.catalog.has_database(database):
+        raise DorisError(f"未知数据库：{database}", code=1049, sqlstate="42000")
+    existing = session.catalog.table(database, table_name)
+    if existing is not None:
+        if if_not_exists:
+            return Result([], [])
+        raise DorisError(f"表已存在：{database}.{table_name}", code=1050,
+                         sqlstate="42S01")
+
+    described = describe_select(
+        session, select, sum(token.kind == "symbol" and token.value == "?"
+                             for token in _tokens(select)))
+    if not described.columns:
+        raise DorisError("CTAS 查询必须返回至少一列", code=1064, sqlstate="42000")
+    if len({name.casefold() for name in described.columns}) != len(described.columns):
+        raise DorisError("CTAS 输出列名不能重复", code=1060, sqlstate="42S21")
+    columns: list[ColumnMetadata] = []
+    for index, name in enumerate(described.columns):
+        type_name = (described.column_types[index]
+                     if index < len(described.column_types) else None) or "VARCHAR"
+        columns.append({"name": name, "type": type_name,
+                        "nullable": True, "default": None})
+    declared = {column["name"].casefold(): column for column in columns}
+    if not key_columns:
+        key_columns = [columns[0]["name"]]
+    if any(name.casefold() not in declared for name in key_columns):
+        raise DorisError("CTAS KEY 必须引用输出列", code=1072, sqlstate="42000")
+    key_columns = [declared[name.casefold()]["name"] for name in key_columns]
+    if key_model == "UNIQUE":
+        for name in key_columns:
+            declared[name.casefold()]["nullable"] = False
+    if any(_type_root(declared[name.casefold()]["type"])
+           in {"ARRAY", "MAP", "STRUCT", "JSON"} for name in key_columns):
+        raise DorisError("复杂类型不能用作 CTAS KEY 列", code=1235,
+                         sqlstate="42000")
+
+    create_sql = _render_create_sql(
+        table_name, columns, key_columns, key_model,
+        create_options=create_options)
+    definitions = []
+    for column in columns:
+        definition = f"{_quote(column['name'])} {_sqlite_type(column['type'])}"
+        if not column["nullable"]:
+            definition += " NOT NULL"
+        if _type_root(column["type"]) == "LARGEINT":
+            definition += f" CHECK (DORIS_LARGEINT_VALID({_quote(column['name'])}) = 1)"
+        definitions.append(definition)
+    if key_model == "UNIQUE":
+        definitions.append("UNIQUE (" + ", ".join(
+            _quote(name) for name in key_columns) + ")")
+
+    savepoint = "doris_ctas"
+    session.conn.execute(f"SAVEPOINT {savepoint}")
+    try:
+        physical = session.catalog.register_table(
+            database, table_name, columns, key_columns, create_sql,
+            key_model=key_model, if_not_exists=if_not_exists)
+        if physical is None:
+            session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            return Result([], [])
+        session.conn.execute(
+            f"CREATE TABLE {_quote(physical)} ({', '.join(definitions)})")
+        rewritten = _rewrite_sqlite_statement(
+            session, select, bound_parameters=parameters is not None)
+        session.conn.execute(
+            f"INSERT INTO {_quote(physical)} {rewritten}", tuple(parameters or ()))
+        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+    except DorisError:
+        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        raise
+    except CatalogError as exc:
+        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        raise DorisError(str(exc), code=1050, sqlstate="42S01") from None
+    except sqlite3.IntegrityError as exc:
+        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        raise DorisError(str(exc), code=1062, sqlstate="23000") from None
+    except sqlite3.Error as exc:
+        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        if "interrupted" in str(exc).lower():
+            raise DorisError("查询超过时间限制", code=3024) from None
+        raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+    return Result([], [])
+
+
+def _create_table(session: DorisSession, statement: str, *,
+                  parameters: Sequence | None = None) -> Result:
+    ctas = _parse_ctas(statement)
+    if ctas is not None:
+        return _create_table_as_select(session, ctas, parameters=parameters)
     match = re.match(r"(?is)^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?", statement)
     if not match:
         raise DorisError("CREATE TABLE 语法错误", code=1064, sqlstate="42000")
@@ -698,6 +936,137 @@ def _create_table(session: DorisSession, statement: str) -> Result:
         session.conn.execute("RELEASE SAVEPOINT doris_create_table")
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
     return Result([], [])
+
+
+def _parse_insert_overwrite(statement: str):
+    match = re.match(r"(?is)^INSERT\s+OVERWRITE\s+(?:TABLE\s+)?", statement)
+    if match is None:
+        return None
+    database, table_name, position = _read_qualified_identifier(statement, match.end())
+    position = _skip_sql_trivia(statement, position)
+    if position < len(statement) and statement[position] == "(":
+        raise DorisError("INSERT OVERWRITE 不支持部分列列表", code=1235,
+                         sqlstate="42000")
+    if re.match(r"(?is)(?:PARTITION|TABLET)\b", statement[position:]):
+        raise DorisError("INSERT OVERWRITE 不支持 Doris 物理分区或 tablet 语义",
+                         code=1235, sqlstate="42000")
+    select = statement[position:].strip()
+    if first_keyword(select) != "SELECT":
+        raise DorisError("INSERT OVERWRITE 仅支持完整 SELECT 源", code=1235,
+                         sqlstate="42000")
+    _validate_select_subset("SELECT", _tokens(select), select)
+    return database, table_name, select
+
+
+def _insert_overwrite(session: DorisSession, target, *,
+                      parameters: Sequence | None = None) -> Result:
+    database, table_name, select = target
+    database = _selected_database(session, database)
+    if database.casefold() == INFORMATION_SCHEMA:
+        raise DorisError("information_schema 是只读系统数据库", code=1044,
+                         sqlstate="42000")
+    record = session.table_record(database, table_name)
+    if record is None:
+        raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                         sqlstate="42S02")
+    physical = record["physical"]
+    auto_column = next((column for column in record["columns"]
+                        if column.get("auto_increment")), None)
+    stage = "_doris_overwrite_" + uuid.uuid4().hex
+    stage_rowid = (_rowid_alias(record["columns"])
+                   if auto_column is not None else "")
+    rewritten = _rewrite_sqlite_statement(
+        session, select, bound_parameters=parameters is not None)
+    try:
+        with _savepoint(session.conn, "doris_insert_overwrite"):
+            session.conn.execute(
+                f"CREATE TEMP TABLE {_quote(stage)} AS {rewritten}",
+                tuple(parameters or ()))
+            source = session.conn.execute(
+                f"SELECT * FROM {_quote(stage)} LIMIT 0")
+            source_count = len(source.description or ())
+            source.close()
+            if source_count != len(record["columns"]):
+                raise DorisError("INSERT OVERWRITE 查询列数与目标表不匹配",
+                                 code=1136, sqlstate="21S01")
+            stage_columns = [str(row[1]) for row in session.conn.execute(
+                f"PRAGMA table_info({_sql_string(stage)})")]
+            temporary_columns = [f"_doris_overwrite_col_{uuid.uuid4().hex}_{index}"
+                                 for index in range(source_count)]
+            for old_name, temporary_name in zip(stage_columns, temporary_columns):
+                session.conn.execute(
+                    f"ALTER TABLE {_quote(stage)} RENAME COLUMN "
+                    f"{_quote(old_name)} TO {_quote(temporary_name)}")
+            for temporary_name, column in zip(temporary_columns, record["columns"]):
+                session.conn.execute(
+                    f"ALTER TABLE {_quote(stage)} RENAME COLUMN "
+                    f"{_quote(temporary_name)} TO {_quote(column['name'])}")
+
+            if auto_column is not None:
+                auto_name = auto_column["name"]
+                high_watermark = session.catalog.auto_increment_high_watermark(physical)
+                prior_max = session.conn.execute(
+                    f"SELECT MAX({_quote(auto_name)}) FROM {_quote(physical)}").fetchone()[0]
+                if prior_max is not None:
+                    if not isinstance(prior_max, int):
+                        raise DorisError("AUTO_INCREMENT 存量值必须为整数",
+                                         code=1235, sqlstate="42000")
+                    high_watermark = max(high_watermark, prior_max)
+                values = session.conn.execute(
+                    f"SELECT {_quote(stage_rowid)}, {_quote(auto_name)} "
+                    f"FROM {_quote(stage)} ORDER BY {_quote(stage_rowid)}").fetchall()
+                for _rowid_value, value in values:
+                    if value is not None and value != 0:
+                        if not isinstance(value, int):
+                            raise DorisError("AUTO_INCREMENT 值必须为整数",
+                                             code=1235, sqlstate="42000")
+                        high_watermark = max(high_watermark, value)
+                generated_ids = []
+                inserted_ids = []
+                for rowid_value, value in values:
+                    if value is None or value == 0:
+                        if high_watermark >= (1 << 63) - 1:
+                            raise DorisError("AUTO_INCREMENT 已达到 SQLite 整数上限",
+                                             code=1467, sqlstate="HY000")
+                        high_watermark += 1
+                        session.conn.execute(
+                            f"UPDATE {_quote(stage)} SET {_quote(auto_name)} = ? "
+                            f"WHERE {_quote(stage_rowid)} = ?",
+                            (high_watermark, rowid_value))
+                        generated_ids.append(high_watermark)
+                        inserted_ids.append(high_watermark)
+                    else:
+                        inserted_ids.append(int(value))
+
+            session.conn.execute(f"DELETE FROM {_quote(physical)}")
+            insert = (f"INSERT INTO {_quote(physical)} SELECT * FROM {_quote(stage)}")
+            if record["key_model"] == "UNIQUE":
+                keys = ", ".join(_quote(name) for name in record["key_columns"])
+                updates = ", ".join(
+                    f"{_quote(column['name'])} = excluded.{_quote(column['name'])}"
+                    for column in record["columns"])
+                insert += f" WHERE 1 ON CONFLICT ({keys}) DO UPDATE SET {updates}"
+            affected = max(0, int(session.conn.execute(insert).rowcount))
+            insert_id = 0
+            if auto_column is not None:
+                if high_watermark is not None:
+                    session.catalog.set_auto_increment_high_watermark(
+                        physical, high_watermark)
+                if inserted_ids:
+                    insert_id = generated_ids[0] if generated_ids else inserted_ids[0]
+                    session.last_insert_id = insert_id
+            session.conn.execute(f"DROP TABLE {_quote(stage)}")
+    except DorisError:
+        raise
+    except CatalogError as exc:
+        raise DorisError(str(exc), code=1105) from None
+    except sqlite3.IntegrityError as exc:
+        raise DorisError(str(exc), code=1062, sqlstate="23000") from None
+    except sqlite3.Error as exc:
+        if "interrupted" in str(exc).lower():
+            raise DorisError("查询超过时间限制", code=3024) from None
+        raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+    return Result([], [], affected_rows=affected, last_insert_id=insert_id)
 
 
 def _drop_table(session: DorisSession, statement: str) -> Result:
@@ -1167,7 +1536,8 @@ def _render_create_sql(table_name: str, columns: list[ColumnMetadata],
     parts = [f"CREATE TABLE `{table}` ({', '.join(declarations)})"]
     if before_key:
         parts.append(before_key)
-    parts.append(f"{key_model} KEY ({keys})")
+    if key_columns:
+        parts.append(f"{key_model} KEY ({keys})")
     if after_key:
         parts.append(after_key)
     return " ".join(parts)
@@ -2127,6 +2497,24 @@ def validate_prepared_insert(session: DorisSession, statement: str,
         raise DorisError("DorisCompat v1 不支持 INSERT RETURNING",
                          code=1235, sqlstate="42000")
     _reject_sqlite_insert_conflict_syntax(tokens)
+    overwrite = _parse_insert_overwrite(text)
+    if overwrite is not None:
+        database = _selected_database(session, overwrite[0])
+        if database.casefold() == INFORMATION_SCHEMA:
+            raise DorisError("information_schema 是只读系统数据库",
+                             code=1044, sqlstate="42000")
+        if session.table_record(database, overwrite[1]) is None:
+            raise DorisError(f"表不存在：{database}.{overwrite[1]}",
+                             code=1146, sqlstate="42S02")
+        rewritten = _rewrite_sqlite_statement(
+            session, overwrite[2], bound_parameters=True)
+        try:
+            cursor = session.conn.execute(
+                f"EXPLAIN {rewritten}", (0,) * parameter_count)
+            cursor.close()
+        except sqlite3.Error as exc:
+            raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+        return
     rewritten = _rewrite_sqlite_statement(session, text)
     try:
         cursor = session.conn.execute(

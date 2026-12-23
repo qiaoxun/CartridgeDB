@@ -18,6 +18,75 @@ class DorisDdlTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.conn.close()
 
+    def test_ctas_persists_inferred_schema_and_stable_create_sql(self) -> None:
+        self.session.execute(
+            "CREATE TABLE source (id BIGINT NOT NULL, label VARCHAR(20)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO source VALUES (1, 'one'), (2, 'two')")
+
+        self.session.execute(
+            "CREATE TABLE copied ENGINE=OLAP DUPLICATE KEY(id) "
+            "DISTRIBUTED BY HASH(id) BUCKETS 2 "
+            "PROPERTIES ('replication_num'='1') AS "
+            "SELECT id, label FROM source WHERE id > ?", parameters=(0,))
+
+        record = self.session.catalog.table("analytics", "copied")
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual([(column["name"], column["type"], column["nullable"])
+                          for column in record["columns"]], [
+                              ("id", "BIGINT", True), ("label", "VARCHAR(20)", True)])
+        self.assertEqual(self.session.execute(
+            "SELECT id, label FROM copied ORDER BY id").rows,
+            [(1, "one"), (2, "two")])
+        create_sql = self.session.execute("SHOW CREATE TABLE copied").rows[0][1]
+        self.assertIn("DUPLICATE KEY (`id`)", create_sql)
+        self.assertIn("DISTRIBUTED BY HASH(id) BUCKETS 2", create_sql)
+        self.assertNotIn("AS SELECT", create_sql.upper())
+
+    def test_ctas_without_key_uses_a_stable_duplicate_key_definition(self) -> None:
+        self.session.execute("CREATE TABLE copied AS SELECT 1 AS id, 'x' AS label")
+        record = self.session.catalog.table("analytics", "copied")
+        self.assertIsNotNone(record)
+        assert record is not None
+        self.assertEqual(record["key_model"], "DUPLICATE")
+        self.assertEqual(record["key_columns"], ["id"])
+        self.assertIn("DUPLICATE KEY (`id`)",
+                      self.session.execute("SHOW CREATE TABLE copied").rows[0][1])
+
+    def test_unique_ctas_only_marks_key_columns_not_null(self) -> None:
+        self.session.execute(
+            "CREATE TABLE copied UNIQUE KEY(id) AS "
+            "SELECT 1 AS id, NULL AS optional_value")
+        record = self.session.catalog.table("analytics", "copied")
+        assert record is not None
+        self.assertEqual([column["nullable"] for column in record["columns"]],
+                         [False, True])
+        self.assertEqual(self.session.execute(
+            "SELECT id, optional_value FROM copied").rows, [(1, None)])
+
+    def test_unique_ctas_rejects_null_or_duplicate_keys_without_catalog_state(self) -> None:
+        for table_name, source in (("null_key", "SELECT NULL AS id"),
+                                   ("duplicate_key", "SELECT 1 AS id UNION ALL SELECT 1")):
+            with self.subTest(table_name=table_name), self.assertRaises(DorisError):
+                self.session.execute(
+                    f"CREATE TABLE {table_name} UNIQUE KEY(id) AS {source}")
+            self.assertIsNone(self.session.catalog.table("analytics", table_name))
+            self.assertEqual(self.conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type='table' AND name LIKE '_doris_t_%'").fetchone()[0],
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM _doris_catalog_tables "
+                    "WHERE database_name='analytics'").fetchone()[0])
+
+    def test_ctas_rejects_partition_and_unsupported_key_syntax(self) -> None:
+        for statement in (
+                ("CREATE TABLE partitioned PARTITION BY RANGE(id) "
+                 "(PARTITION p0 VALUES LESS THAN (10)) AS SELECT 1 AS id"),
+                "CREATE TABLE aggregated AGGREGATE KEY(id) AS SELECT 1 AS id"):
+            with self.subTest(statement=statement), self.assertRaises(DorisError):
+                self.session.execute(statement)
+
     def test_drop_table_removes_logical_and_physical_table(self) -> None:
         self.session.execute(
             "CREATE TABLE events (id INT) DUPLICATE KEY(id)")
