@@ -57,7 +57,7 @@
 - [x] Preserve bound parameters through supported SQL rewrites; never interpolate values.
 - [x] Release prepared statements on reset and disconnect.
 - [x] Add an unchanged `mysql_async` startup compatibility layer for `@@socket`, `@@max_allowed_packet`, and `@@wait_timeout`; only these variables and `@@session.`/`@@global.` forms are accepted, with direct/session/protocol/prepared-metadata coverage. The unchanged read-only `apply_init` container command now completes mysql_async startup and reaches `init.sql`; its next concrete blocker is DorisCompat `CREATE TABLE` syntax (1064).
-- [ ] Extend prepared execution to UPDATE/DELETE after Milestones 2.2 and 2.3.
+- [x] Extend prepared execution to UPDATE/DELETE after Milestones 2.2 and 2.3.
 - [x] Add bound `LIKE ?` and related predicates under Task 1.3.
 
 **Files:** `server/doris/core.py`, `server/mysql/wire.py`, new `server/doris/prepared.py`, `server/doris/session.py`, `server/doris/sql.py`, `tests/doris/test_protocol.py`, `tests/mysql/helper.py`.
@@ -217,14 +217,14 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 - [ ] Add remaining dbt-doris/mysql_async metadata tables and columns (catalogs and broader metadata discovery remain open).
 - [x] Add the bounded local `information_schema.schemata`, `statistics`, `table_constraints`, and `key_column_usage` subset from logical databases/tables/columns, UNIQUE KEY models, named local UNIQUE constraints, and representable SQLite indexes.
 - [x] Expose `TABLE_COMMENT` from stored CREATE TABLE comments and `TABLE_OWNER` as NULL; cover a USL-shaped joined CTE query.
-- [-] Add synthetic empty `information_schema.views` and `information_schema.routines` populated only from functions registered by the current DorisSession.
+- [x] Add synthetic empty `information_schema.views` and `information_schema.routines` populated only from functions registered by the current DorisSession.
 - [x] Add `SHOW INDEX/INDEXES/KEYS FROM [database.]table` with deterministic local index ordering; omit SQLite expression/partial indexes and private catalog objects.
-- [-] Add bounded `SHOW DATABASES LIKE`, `SHOW TABLES [FROM|IN db] LIKE`, `SHOW FULL TABLES`, and `SHOW TABLE STATUS`; LIKE uses `%`, `_`, and MySQL backslash escaping.
-- [-] Keep the expanded metadata snapshot within existing 100,000-row / 64-MiB limits, report uncounted `TABLE_ROWS` as NULL, and refresh after schema/table create, rename, constraint change, and drop.
+- [x] Add bounded `SHOW DATABASES LIKE`, `SHOW TABLES [FROM|IN db] LIKE`, `SHOW FULL TABLES`, and `SHOW TABLE STATUS`; LIKE uses `%`, `_`, and MySQL backslash escaping.
+- [x] Keep the expanded metadata snapshot within existing 100,000-row / 64-MiB limits, report uncounted `TABLE_ROWS` as NULL, and refresh after schema/table create, rename, constraint change, and drop.
 - [ ] Add other remaining `SHOW` variants and filters outside this bounded slice.
-- [-] Verify expanded local metadata remains synchronized after ALTER, CTAS, rename, and drop; CREATE VIEW remains unsupported and `information_schema.views` stays empty.
+- [x] Verify expanded local metadata remains synchronized after ALTER, CTAS, rename, and drop; CREATE VIEW remains unsupported and `information_schema.views` stays empty.
 
-**First-slice boundary:** `DUPLICATE KEY` is not presented as a unique index. Doris `UNIQUE KEY` is represented as a local `PRIMARY` metadata key, not as a claim about Doris physical indexes or distributed behavior. `information_schema.views` is a synthetic empty view. `information_schema.routines` lists functions registered by the current DorisSession without claiming routine bodies or signature metadata. Snapshot tests cover local catalog changes only; broader dbt metadata discovery remains open. The new slice is implemented and tested in the working tree; review/commit remain pending because this task explicitly forbids committing.
+**First-slice boundary:** `DUPLICATE KEY` is not presented as a unique index. Doris `UNIQUE KEY` is represented as a local `PRIMARY` metadata key, not as a claim about Doris physical indexes or distributed behavior. `information_schema.views` is a synthetic empty view. `information_schema.routines` lists functions registered by the current DorisSession without claiming routine bodies or signature metadata. Snapshot tests cover local catalog changes only; broader dbt metadata discovery remains open. These metadata slices landed in commits `83ab4a7`, `511e9ee`, and `c97c344`.
 
 ### 5.2 dbt-doris adapter compatibility
 
@@ -300,7 +300,7 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 ### 8.1 Limits and generated SQL
 
 - [ ] Measure real USL query sizes, token counts, nesting, column counts, result sizes, and durations.
-- [ ] Replace arbitrary blockers such as the four-column complex-query cap with bounded streaming where safe.
+- [x] Replace the four-column complex-query cap with `MAX_RESULT_COLUMNS = 256` and per-value `_fetch_rows` short-circuiting (commit `c20e9e6`). Because SQLite's 8 MiB limit applies per value rather than per row, a single wide row with many large computed columns can theoretically allocate up to `256 * 8 MiB` before truncation; enforcing `MAX_RESULT_COLUMNS` in `describe_select` remains a follow-up.
 - [ ] Make limits configurable and return stable Doris-compatible errors.
 - [ ] Add adversarial tests preventing memory, CPU, and disk exhaustion.
 
@@ -328,6 +328,7 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 ### 9.2 Unchanged `storage-api`
 
 - [x] Treat an unchanged migration's duplicate `ALTER TABLE ... ADD COLUMN` as a no-op only when the case-insensitive name and normalized declared type, NULL state, DEFAULT, AUTO_INCREMENT flag, and COMMENT exactly match the stored DorisCompat column. Mismatches retain 1060; direct, protocol, transaction-rollback, and unsupported prepared-DDL behavior are covered without changing USL.
+  - [x] Emit English `Column '<name>' already exists` (code `1060`, SQLState `42S21`) on duplicate non-equivalent `ADD COLUMN` (commit `25266b0`), matching unchanged USL `db.rs:228`.
 - [ ] Build and run unchanged Rust `storage-api` against DorisCompat.
 - [ ] Pass database bootstrap, `init.sql`, all migrations, metadata loading, basic CRUD, authz, PAT, schema lifecycle, and recovery suites.
 
@@ -335,8 +336,8 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 - [ ] Run pinned dbt-doris against representative unchanged USL projects.
 - [ ] Pass PostgreSQL-catalog source reads, table models, Unique Key models, append, overwrite, windows, CTEs, and swaps.
-- [-] Accept `SET NAMES` and `SET CHARACTER SET` with lexically validated quoted/unquoted charset and optional COLLATE names as a compatibility no-op.
-- [!] Retry the unchanged USL `dbt debug --target doris` against a temporary local service; the host lacks the `dbt` CLI. Git is installed, and the read-only USL checkout already contains unrelated modifications, so it was left untouched.
+- [x] Accept `SET NAMES` and `SET CHARACTER SET` with lexically validated quoted/unquoted charset and optional COLLATE names as a compatibility no-op.
+- [x] Run unchanged USL `dbt debug --target doris` with the Dockerized DW image and a temporary local Doris service. Profile, project, and connection checks passed; the image's missing Git executable is an environment warning, not a Doris compatibility failure. The read-only USL checkout contained unrelated pre-existing modifications and was left untouched.
 
 ### 9.4 Advanced ontology workflows
 
