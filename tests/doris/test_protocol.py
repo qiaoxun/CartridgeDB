@@ -75,6 +75,27 @@ class _PartialSocket:
 
 
 class DorisProtocolTest(unittest.TestCase):
+    def test_set_charset_statements_over_mysql_protocol(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                for statement in (
+                        "SET NAMES 'utf8' COLLATE 'utf8_general_ci'",
+                        "SET NAMES utf8 COLLATE utf8_general_ci",
+                        "SET CHARACTER SET 'utf8' COLLATE utf8_general_ci"):
+                    with self.subTest(statement=statement):
+                        result = client.query(statement)
+                        self.assertTrue(result.ok)
+                        self.assertEqual(result.rows, [])
+                for statement in (
+                        "SET NAMES 'utf8' COLLATE 'utf8_general_ci' trailing",
+                        "SET NAMES utf8 COLLATE utf8_general_ci = 'x'",
+                        "SET NAMES utf8' OR 1=1 --"):
+                    with self.subTest(statement=statement), self.assertRaises(QueryError):
+                        client.query(statement)
+            finally:
+                client.close()
+
     def test_handshake_ping_and_query_without_database(self) -> None:
         with DorisServer() as server:
             client = server.connect()

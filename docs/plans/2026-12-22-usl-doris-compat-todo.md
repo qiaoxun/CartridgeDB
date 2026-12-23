@@ -325,6 +325,8 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 - [ ] Run pinned dbt-doris against representative unchanged USL projects.
 - [ ] Pass PostgreSQL-catalog source reads, table models, Unique Key models, append, overwrite, windows, CTEs, and swaps.
+- [-] Accept `SET NAMES` and `SET CHARACTER SET` with lexically validated quoted/unquoted charset and optional COLLATE names as a compatibility no-op.
+- [!] Retry the unchanged USL `dbt debug --target doris` against a temporary local service; the host lacks the `dbt` CLI. Git is installed, and the read-only USL checkout already contains unrelated modifications, so it was left untouched.
 
 ### 9.4 Advanced ontology workflows
 

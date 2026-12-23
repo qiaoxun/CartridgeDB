@@ -308,14 +308,14 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、日期时间与字符串函数、MurmurHash3、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义。",
-      "tests": 259,
+      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、SET NAMES/CHARACTER SET 安全词法兼容、日期时间与字符串函数、MurmurHash3、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义。",
+      "tests": 261,
       "parity": 1,
       "capabilities": [
         {
           "name": "协议连接与鉴权",
           "status": "partial",
-          "note": "PyMySQL 文本协议和 MySQL COM_STMT SELECT/INSERT/UPDATE/DELETE 子集已验证；9030 默认端口；本机默认无鉴权，非 loopback 必须配置非空密码的 mysql_native_password"
+          "note": "PyMySQL 文本协议和 MySQL COM_STMT SELECT/INSERT/UPDATE/DELETE 子集已验证；SET NAMES / SET CHARACTER SET 接受严格词法校验的引号或未引号字符集与 COLLATE 名称，但仅作兼容 no-op；9030 默认端口；本机默认无鉴权，非 loopback 必须配置非空密码的 mysql_native_password"
         },
         {
           "name": "事务与 autocommit",

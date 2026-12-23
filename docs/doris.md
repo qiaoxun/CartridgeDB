@@ -46,7 +46,7 @@ finally:
     conn.close()
 ```
 
-示例使用 `autocommit=True`。服务也支持 MySQL 会话的 `AUTOCOMMIT=0`、`BEGIN` / `START TRANSACTION`、`COMMIT` 和 `ROLLBACK`。关闭 autocommit 后，DML、DDL 和 SELECT 使用当前 SQLite 事务；断开连接或 `COM_RESET_CONNECTION` 会回滚未提交更改。事务只覆盖本地单个 `doris.db`，不提供 Doris FE/BE 分布式事务语义。
+示例使用 `autocommit=True`。服务也支持 MySQL 会话的 `AUTOCOMMIT=0`、`BEGIN` / `START TRANSACTION`、`COMMIT` 和 `ROLLBACK`。`SET NAMES` 与 `SET CHARACTER SET` 接受 ASCII 字母、数字、下划线组成的引号或未引号字符集名，以及同样校验的可选 `COLLATE` 名称；名称仅作词法校验，不检查是否实际存在。这些语句是兼容 no-op，DorisCompat 不改变内部编码或排序语义。其他字符、未闭合引号和多余语法尾部会被拒绝，名称不会拼入 SQL。关闭 autocommit 后，DML、DDL 和 SELECT 使用当前 SQLite 事务；断开连接或 `COM_RESET_CONNECTION` 会回滚未提交更改。事务只覆盖本地单个 `doris.db`，不提供 Doris FE/BE 分布式事务语义。
 
 安装了 MySQL 命令行客户端时，可以连接并执行文本 SQL：
 

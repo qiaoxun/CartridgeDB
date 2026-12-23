@@ -842,10 +842,42 @@ class DorisSessionTest(unittest.TestCase):
             self.session.execute("USE missing")
         self.assertEqual(raised.exception.code, 1049)
 
-    def test_set_names_is_accepted_for_mysql_clients(self) -> None:
-        result = self.session.execute("SET NAMES utf8mb4")
-        self.assertEqual(result.columns, [])
-        self.assertEqual(result.rows, [])
+    def test_set_charset_statements_accept_safe_quoted_and_unquoted_names(self) -> None:
+        statements = (
+            "SET NAMES utf8mb4",
+            "SET NAMES 'utf8'",
+            'SET NAMES "utf8"',
+            "SET NAMES utf8 COLLATE utf8_general_ci",
+            "SET NAMES 'utf8' COLLATE 'utf8_general_ci'",
+            'SET NAMES "utf8" COLLATE "utf8_general_ci"',
+            "SET CHARACTER SET utf8",
+            "SET CHARACTER SET 'utf8' COLLATE utf8_general_ci",
+            "SET CHARACTER SET utf8 COLLATE 'utf8_general_ci'",
+        )
+        for statement in statements:
+            with self.subTest(statement=statement):
+                result = self.session.execute(statement)
+                self.assertEqual(result.columns, [])
+                self.assertEqual(result.rows, [])
+
+    def test_set_charset_statements_reject_malformed_or_unsafe_names(self) -> None:
+        statements = (
+            ("SET NAMES", 1235),
+            ("SET NAMES 'utf8", 1064),
+            ("SET NAMES utf8 COLLATE", 1235),
+            ("SET NAMES utf8 COLLATE 'utf8_general_ci' trailing", 1235),
+            ("SET NAMES utf8; SELECT 1", 1064),
+            ("SET NAMES utf8' OR 1=1 --", 1064),
+            ("SET NAMES utf8 OR 1=1", 1235),
+            ("SET NAMES utf8 COLLATE utf8_general_ci; DROP TABLE t", 1064),
+            ("SET NAMES Ktf8", 1235),
+            ("SET CHARACTER SET `utf8`; SELECT 1", 1064),
+            ("SET CHARACTER SET utf8 COLLATE utf8_general_ci = 'x'", 1235),
+        )
+        for statement, code in statements:
+            with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
+                self.session.execute(statement)
+            self.assertEqual(raised.exception.code, code)
 
     def test_autocommit_state_and_explicit_transaction_commands(self) -> None:
         self.assertTrue(self.session.autocommit)

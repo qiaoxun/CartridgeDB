@@ -401,9 +401,10 @@ def execute(session: DorisSession, statement: str, *,
     if head in {"DESC", "DESCRIBE"}:
         return _show_columns(session, text)
     if head == "SET":
+        charset_name = r"(?:[A-Za-z0-9_]+|'[A-Za-z0-9_]+'|\"[A-Za-z0-9_]+\")"
         if re.fullmatch(
-                r"(?is)SET\s+(?:NAMES|CHARACTER\s+SET)\s+[\w$-]+"
-                r"(?:\s+COLLATE\s+[\w$-]+)?", text):
+                rf"(?ais)SET\s+(?:NAMES|CHARACTER\s+SET)\s+{charset_name}"
+                rf"(?:\s+COLLATE\s+{charset_name})?", text):
             return Result([], [])
         autocommit = re.fullmatch(
             r"(?is)SET\s+(?:SESSION\s+)?AUTOCOMMIT\s*=\s*([01])", text)
