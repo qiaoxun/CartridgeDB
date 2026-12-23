@@ -765,6 +765,165 @@ class DorisDdlTest(unittest.TestCase):
             finally:
                 reopened.close()
 
+    def test_replace_with_table_moves_source_data_metadata_and_indexes(self) -> None:
+        self.session.execute(
+            "CREATE TABLE target (id INT NOT NULL, old_value VARCHAR(20)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute("ALTER TABLE target ADD CONSTRAINT uq_old UNIQUE (old_value)")
+        self.session.execute("INSERT INTO target VALUES (90, 'discarded')")
+        self.session.execute(
+            "CREATE TABLE staging (id BIGINT NOT NULL AUTO_INCREMENT, "
+            "code VARCHAR(20) NOT NULL, value VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("ALTER TABLE staging ADD CONSTRAINT uq_code UNIQUE (code)")
+        self.session.execute(
+            "INSERT INTO staging (id, code, value) VALUES (40, 'kept', 'source')")
+        source = self.session.catalog.table("analytics", "staging")
+        assert source is not None
+        source_physical = source["physical"]
+        source_constraint = self.session.catalog.constraints("analytics", "staging")[0]
+
+        self.session.execute(
+            "ALTER TABLE analytics.target REPLACE WITH TABLE analytics.staging "
+            "PROPERTIES('swap'='False')")
+
+        target = self.session.catalog.table("analytics", "target")
+        self.assertIsNotNone(target)
+        assert target is not None
+        self.assertEqual(target["key_model"], "UNIQUE")
+        self.assertEqual(target["columns"], source["columns"])
+        self.assertEqual(self.session.execute(
+            "SELECT id, code, value FROM target").rows, [(40, "kept", "source")])
+        self.assertIsNone(self.session.catalog.table("analytics", "staging"))
+        self.assertEqual(self.session.execute(
+            "DROP TABLE IF EXISTS staging").affected_rows, 0)
+        self.assertEqual(self.session.catalog.constraints("analytics", "target"), [
+            {**source_constraint, "name": "uq_code"}])
+        self.assertEqual(self.session.catalog.constraints("analytics", "staging"), [])
+        self.assertEqual(self.session.catalog.constraints("analytics", "target")[0]["index_name"],
+                         source_constraint["index_name"])
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (source_physical,)).fetchone())
+        indexes = self.conn.execute(
+            f"PRAGMA index_list('{target['physical']}')").fetchall()
+        self.assertTrue(any(row[1] == source_constraint["index_name"] and row[2]
+                            for row in indexes))
+        self.assertTrue(target["columns"][0]["auto_increment"])
+        self.assertIn("UNIQUE KEY (`id`)", self.session.execute(
+            "SHOW CREATE TABLE target").rows[0][1])
+        self.assertIn("CONSTRAINT `uq_code` UNIQUE (`code`)",
+                      self.session.execute("SHOW CREATE TABLE target").rows[0][1])
+        self.assertNotIn("uq_old", self.session.execute(
+            "SHOW CREATE TABLE target").rows[0][1])
+        self.assertEqual(self.session.execute(
+            "INSERT INTO target (code, value) VALUES ('next', 'after')").last_insert_id,
+            41)
+
+    def test_replace_with_duplicate_source_replaces_unique_target(self) -> None:
+        self.session.execute(
+            "CREATE TABLE target (id INT NOT NULL, value VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO target VALUES (1, 'old')")
+        self.session.execute(
+            "CREATE TABLE staging (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO staging VALUES (2, 'first'), (2, 'second')")
+
+        self.session.execute(
+            "ALTER TABLE target REPLACE WITH TABLE staging PROPERTIES ('swap' = 'false')")
+
+        target = self.session.catalog.table("analytics", "target")
+        assert target is not None
+        self.assertEqual(target["key_model"], "DUPLICATE")
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM target ORDER BY value").rows,
+            [(2, "first"), (2, "second")])
+        self.assertIsNone(self.session.catalog.table("analytics", "staging"))
+
+    def test_replace_with_table_is_transactional_and_rolls_back_both_names(self) -> None:
+        self.session.execute(
+            "CREATE TABLE target (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO target VALUES (1, 'target')")
+        self.session.execute(
+            "CREATE TABLE staging (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO staging VALUES (2, 'staging')")
+        self.session.execute("SET AUTOCOMMIT=0")
+
+        self.session.execute(
+            "ALTER TABLE target REPLACE WITH TABLE staging PROPERTIES('swap'='False')")
+        self.assertIsNone(self.session.catalog.table("analytics", "staging"))
+        self.session.execute("ROLLBACK")
+
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM target").rows, [(1, "target")])
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM staging").rows, [(2, "staging")])
+        self.assertEqual(self.session.catalog.table(
+            "analytics", "target")["columns"][1]["name"], "value")
+
+    def test_replace_with_table_rejects_unsupported_options_and_invalid_relations(self) -> None:
+        self.session.execute(
+            "CREATE TABLE target (id INT) DUPLICATE KEY(id)")
+        self.session.execute(
+            "CREATE TABLE staging (id INT) DUPLICATE KEY(id)")
+        rejected = (
+            ("ALTER TABLE target REPLACE WITH TABLE staging PROPERTIES('swap'='True')",
+             "swap"),
+            ("ALTER TABLE target REPLACE WITH TABLE staging PROPERTIES('other'='False')",
+             "属性"),
+            (("ALTER TABLE target REPLACE WITH TABLE staging PARTITION(p0) "
+              "PROPERTIES('swap'='False')"), "partition"),
+            (("ALTER TABLE target REPLACE WITH TABLE staging TABLET(1) "
+              "PROPERTIES('swap'='False')"), "tablet"),
+            ("ALTER TABLE target REPLACE WITH TABLE missing PROPERTIES('swap'='False')",
+             "missing"),
+            (("ALTER TABLE analytics.target REPLACE WITH TABLE other.staging "
+              "PROPERTIES('swap'='False')"), "同一逻辑数据库"),
+            ("ALTER TABLE target REPLACE WITH TABLE target PROPERTIES('swap'='False')",
+             "不同表"),
+        )
+        for statement, message in rejected:
+            with self.subTest(statement=statement):
+                with self.assertRaises(DorisError) as raised:
+                    self.session.execute(statement)
+                self.assertIn(message, raised.exception.message.lower())
+                self.assertEqual(self.session.execute(
+                    "SELECT COUNT(*) FROM target").rows, [(0,)])
+                self.assertIsNotNone(self.session.catalog.table("analytics", "staging"))
+
+    def test_replace_with_table_rejects_missing_target(self) -> None:
+        self.session.execute(
+            "CREATE TABLE staging (id INT) DUPLICATE KEY(id)")
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                "ALTER TABLE missing REPLACE WITH TABLE staging "
+                "PROPERTIES('swap'='False')")
+        self.assertEqual(raised.exception.code, 1146)
+        self.assertIsNotNone(self.session.catalog.table("analytics", "staging"))
+
+    def test_replace_with_table_catalog_failure_restores_old_target_and_source(self) -> None:
+        self.session.execute(
+            "CREATE TABLE target (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO target VALUES (1, 'old target')")
+        self.session.execute(
+            "CREATE TABLE staging (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO staging VALUES (2, 'source')")
+        target_before = self.session.catalog.table("analytics", "target")
+        source_before = self.session.catalog.table("analytics", "staging")
+        self.conn.execute(
+            "CREATE TRIGGER reject_replace_metadata BEFORE UPDATE ON _doris_catalog_tables "
+            "WHEN OLD.database_name='analytics' AND OLD.name='target' BEGIN "
+            "SELECT RAISE(ABORT, 'blocked for test'); END")
+
+        with self.assertRaises(DorisError):
+            self.session.execute(
+                "ALTER TABLE target REPLACE WITH TABLE staging PROPERTIES('swap'='False')")
+
+        self.assertEqual(self.session.catalog.table("analytics", "target"), target_before)
+        self.assertEqual(self.session.catalog.table("analytics", "staging"), source_before)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM target").rows, [(1, "old target")])
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM staging").rows, [(2, "source")])
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

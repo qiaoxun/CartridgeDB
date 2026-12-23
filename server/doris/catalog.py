@@ -336,6 +336,52 @@ class Catalog:
                 "UPDATE _doris_catalog_autoincrement SET physical = ? WHERE physical = ?",
                 (new_physical, table["physical"]))
 
+    def replace_table(self, database: str, target_name: str, source_name: str,
+                      create_sql: str, *,
+                      replace_physical: Callable[[str, str, str], None]) -> None:
+        """Atomically move a source table into a target's logical identity."""
+        with self._savepoint("doris_replace_table"):
+            target = self.table(database, target_name)
+            if target is None:
+                raise CatalogError(f"表不存在：{database}.{target_name}")
+            source = self.table(database, source_name)
+            if source is None:
+                raise CatalogError(f"表不存在：{database}.{source_name}")
+            if target_name.casefold() == source_name.casefold():
+                raise CatalogError("source 与 target 必须是不同表")
+
+            target_physical = self._physical_name(database, target_name)
+            replace_physical(target["physical"], source["physical"], target_physical)
+            columns_json = json.dumps(
+                source["columns"], ensure_ascii=False, separators=(",", ":"))
+            key_columns_json = json.dumps(
+                source["key_columns"], ensure_ascii=False, separators=(",", ":"))
+            cursor = self.conn.execute(
+                "UPDATE _doris_catalog_tables SET physical = ?, columns_json = ?, "
+                "key_columns_json = ?, create_sql = ?, key_model = ? "
+                "WHERE database_name = ? AND name = ?",
+                (target_physical, columns_json, key_columns_json, create_sql,
+                 source["key_model"], database, target_name))
+            if cursor.rowcount != 1:
+                raise CatalogError(f"表不存在：{database}.{target_name}")
+            self.conn.execute(
+                "DELETE FROM _doris_catalog_constraints "
+                "WHERE database_name = ? AND table_name = ?",
+                (database, target_name))
+            self.conn.execute(
+                "UPDATE _doris_catalog_constraints SET table_name = ? "
+                "WHERE database_name = ? AND table_name = ?",
+                (target_name, database, source_name))
+            self.conn.execute(
+                "DELETE FROM _doris_catalog_autoincrement WHERE physical = ?",
+                (target["physical"],))
+            self.conn.execute(
+                "UPDATE _doris_catalog_autoincrement SET physical = ? WHERE physical = ?",
+                (target_physical, source["physical"]))
+            self.conn.execute(
+                "DELETE FROM _doris_catalog_tables WHERE database_name = ? AND name = ?",
+                (database, source_name))
+
     def drop_table(self, database: str, name: str, *,
                    if_exists: bool = False) -> str | None:
         with self._savepoint("doris_drop_table"):

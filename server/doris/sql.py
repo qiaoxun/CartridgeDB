@@ -226,8 +226,8 @@ def _validate_select_subset(head: str, tokens: list[_Token],
                             statement: str) -> None:
     if head == "SELECT":
         _validate_window_subset(tokens)
-    if any(token.kind == "word" and token.value.upper() == "WITH"
-           for token in tokens):
+    if head == "SELECT" and any(token.kind == "word" and token.value.upper() == "WITH"
+                                 for token in tokens):
         _cte_relation_indexes(statement, tokens)
     if head == "SELECT":
         _validate_set_operations(tokens)
@@ -1307,6 +1307,9 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
             if record is None:
                 raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
                                  sqlstate="42S02")
+            if re.match(r"(?is)^REPLACE\s+WITH\s+TABLE\b", action):
+                _replace_table(session, database, table_name, action)
+                return Result([], [])
             if re.match(r"(?is)^ADD\s+CONSTRAINT\b", action):
                 _add_table_unique_constraint(
                     session, database, table_name, action, record)
@@ -1468,6 +1471,96 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
     except sqlite3.Error as exc:
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
     return Result([], [])
+
+
+def _replace_table(session: DorisSession, database: str, table_name: str,
+                   action: str) -> None:
+    match = re.match(r"(?is)^REPLACE\s+WITH\s+TABLE\b", action)
+    assert match is not None
+    source_database, source_name, position = _read_qualified_identifier(
+        action, match.end())
+    selected_source = _selected_database(session, source_database)
+    if selected_source.casefold() != database.casefold():
+        raise DorisError("REPLACE WITH TABLE 要求 source 与 target 位于同一逻辑数据库",
+                         code=1235, sqlstate="42000")
+    if source_name.casefold() == table_name.casefold():
+        raise DorisError("REPLACE WITH TABLE 要求 source 与 target 是不同表",
+                         code=1235, sqlstate="42000")
+
+    position = _skip_sql_trivia(action, position)
+    if re.match(r"(?is)(?:PARTITION|TABLET)\b", action[position:]):
+        clause = re.match(r"(?is)(PARTITION|TABLET)", action[position:])
+        assert clause is not None
+        raise DorisError(
+            f"REPLACE WITH TABLE 不支持 Doris {clause.group(1).upper()} 子句",
+            code=1235, sqlstate="42000")
+    properties_match = re.match(r"(?is)^PROPERTIES\b", action[position:])
+    if properties_match is None:
+        raise DorisError("REPLACE WITH TABLE 必须指定 PROPERTIES('swap'='False')",
+                         code=1064, sqlstate="42000")
+    position += properties_match.end()
+    opening = _skip_sql_trivia(action, position)
+    if opening >= len(action) or action[opening] != "(":
+        raise DorisError("REPLACE WITH TABLE PROPERTIES 缺少属性列表",
+                         code=1064, sqlstate="42000")
+    property_text, end = _parenthesized(action, opening)
+    trailing = _skip_sql_trivia(action, end)
+    if trailing < len(action):
+        clause = re.match(r"(?is)(PARTITION|TABLET)\b", action[trailing:])
+        if clause is not None:
+            raise DorisError(
+                f"REPLACE WITH TABLE 不支持 Doris {clause.group(1).upper()} 子句",
+                code=1235, sqlstate="42000")
+        raise DorisError("REPLACE WITH TABLE PROPERTIES 后有不支持的内容",
+                         code=1235, sqlstate="42000")
+
+    properties: dict[str, str] = {}
+    for item in _split_top_level(property_text):
+        property_tokens = _tokens(item)
+        if (len(property_tokens) != 3
+                or property_tokens[0].kind != "string"
+                or property_tokens[1].value != "="
+                or property_tokens[2].kind != "string"):
+            raise DorisError("REPLACE WITH TABLE 属性必须为字符串键值对",
+                             code=1064, sqlstate="42000")
+        key = property_tokens[0].value.casefold()
+        if key in properties:
+            raise DorisError(f"REPLACE WITH TABLE 属性重复：{key}",
+                             code=1064, sqlstate="42000")
+        properties[key] = property_tokens[2].value
+    unknown = set(properties) - {"swap"}
+    if unknown:
+        raise DorisError(
+            f"REPLACE WITH TABLE 不支持属性：{', '.join(sorted(unknown))}",
+            code=1235, sqlstate="42000")
+    if "swap" not in properties:
+        raise DorisError("REPLACE WITH TABLE 必须指定 swap='False'",
+                         code=1064, sqlstate="42000")
+    if properties["swap"].casefold() != "false":
+        raise DorisError("REPLACE WITH TABLE 仅支持 swap='False'",
+                         code=1235, sqlstate="42000")
+
+    source = session.table_record(database, source_name)
+    if source is None:
+        raise DorisError(f"表不存在：{database}.{source_name}", code=1146,
+                         sqlstate="42S02")
+    create_options = _create_table_option_segments(source["create_sql"])
+    create_sql = _render_create_sql(
+        table_name, source["columns"], source["key_columns"],
+        source["key_model"], create_options=create_options)
+
+    def replace_physical(old_physical: str, source_physical: str,
+                         target_physical: str) -> None:
+        session.conn.execute(f"DROP TABLE {_quote(old_physical)}")
+        session.conn.execute(
+            f"ALTER TABLE {_quote(source_physical)} RENAME TO {_quote(target_physical)}")
+
+    try:
+        session.catalog.replace_table(
+            database, table_name, source_name, create_sql,
+            replace_physical=replace_physical)
+    except CatalogError as exc:
+        raise DorisError(str(exc), code=1146, sqlstate="42S02") from None
 
 
 def _add_table_unique_constraint(session: DorisSession, database: str,

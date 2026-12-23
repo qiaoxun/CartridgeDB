@@ -19,13 +19,16 @@
 
 ### 0.1 USL compatibility fixtures
 
-- [ ] Add `realenv/usl/README.md` describing the unchanged-USL contract and test commands.
-- [ ] Add `realenv/usl/docker-compose.yml` that starts SQLiteAnything plus a read-only USL client image built from `${USL_ROOT}/dw` or `${USL_ROOT}/ontology-storage/ontology-api`.
-- [ ] Add an isolated DorisCompat config and named test volume; publish no database ports to the host.
-- [ ] Add `tests/usl/` fixtures copied from USL SQL behavior, with source comments and paths but no dependency on modifying USL.
-- [ ] Add a smoke command that proves the external USL Git worktree remains clean before and after tests.
+- [x] Add `tests/usl/README.md` describing the unchanged-USL contract and local dbt smoke command.
+- [ ] Add `realenv/usl/docker-compose.yml` for broader client/database flows using a read-only USL mount; the current runner is a one-off `docker run` harness.
+- [x] Add an isolated DorisCompat test config under a temporary directory; the smoke runner publishes no database port and uses a throwaway data directory.
+- [ ] Add representative USL SQL fixtures for every compatibility milestone.
+- [ ] Add automatic before/after verification that the external USL Git worktree is clean.
+- [x] Add `tests/usl/run_dbt_debug.py`; it starts a temporary server, runs the unchanged dbt-Doris `debug` connection test, and ensures the temporary Docker container and local server are stopped.
 
-**Acceptance:** Compose validates, only SQLiteAnything-owned files change, and a baseline run records each current failure without hiding unsupported behavior.
+**Current smoke result:** dbt 1.10.18 / dbt-doris 1.0.0 on the unchanged DW image passed profile, project, and Doris connection checks. The image lacks Git, so the runner reports that dependency check as a warning only after the database connection marker succeeds. This tests adapter connectivity, not dbt compile/materialization or USL storage-api behavior.
+
+**Acceptance:** A full Compose/integration harness must validate, touch only SQLiteAnything files and temporary artifacts, and record failures without hiding unsupported behavior.
 
 ## Milestone 1 — MySQL session and wire blockers
 
@@ -225,8 +228,10 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 5.2 dbt-doris adapter compatibility
 
-- [ ] Capture every startup/introspection/session SQL statement emitted by the pinned dbt-doris version.
-- [ ] Implement supported session variables and relation-management statements.
+- [x] Accept the pinned adapter's quoted `SET NAMES 'utf8' COLLATE 'utf8_general_ci'` setup as a validated no-op; verified via the unchanged USL dbt debug connection check.
+- [ ] Capture every other startup/introspection/session SQL statement emitted by the pinned dbt-doris version.
+- [x] Support the observed same-database `ALTER TABLE [db.]target REPLACE WITH TABLE [db.]staging PROPERTIES('swap'='False')` form, with atomic source data/index/catalog/AUTO_INCREMENT transfer; reject swap, partition/tablet, and unknown-property variants.
+- [ ] Implement remaining session variables and other relation-management statements.
 - [ ] Add unchanged dbt compile/run tests for representative USL models.
 - [ ] Cover table, append incremental, Unique Key, and insert-overwrite paths.
 
