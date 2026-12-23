@@ -182,7 +182,35 @@ class DorisDdlTest(unittest.TestCase):
             with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
                 self.session.execute(statement)
             self.assertEqual(raised.exception.code, 1060)
+            self.assertEqual(raised.exception.sqlstate, "42S21")
+            self.assertIn("already exists", raised.exception.message)
+            self.assertIn("domain_id", raised.exception.message)
             self.assertEqual(self.session.catalog.table("analytics", "events")["columns"], original)
+
+    def test_duplicate_add_column_usl_default_mismatch_reports_already_exists(self) -> None:
+        self.session.execute(
+            "CREATE TABLE events (id INT, domain_id VARCHAR(255) NOT NULL) "
+            "DUPLICATE KEY(id)")
+        before = self.session.catalog.table("analytics", "events")
+        assert before is not None
+        before_columns = [dict(column) for column in before["columns"]]
+        before_create_sql = before["create_sql"]
+        self.session.execute("INSERT INTO events (id, domain_id) VALUES (1, 'core')")
+
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                "ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT ''")
+
+        self.assertEqual(raised.exception.code, 1060)
+        self.assertEqual(raised.exception.sqlstate, "42S21")
+        self.assertIn("already exists", raised.exception.message)
+        self.assertIn("domain_id", raised.exception.message)
+        after = self.session.catalog.table("analytics", "events")
+        assert after is not None
+        self.assertEqual(after["columns"], before_columns)
+        self.assertEqual(after["create_sql"], before_create_sql)
+        self.assertEqual(self.session.execute("SELECT id, domain_id FROM events").rows,
+                         [(1, "core")])
 
     def test_identical_duplicate_add_matches_column_name_case_insensitively(self) -> None:
         self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")

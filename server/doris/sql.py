@@ -1519,8 +1519,9 @@ def _alter_table(session: DorisSession, statement: str) -> Result:
                 if existing is not None:
                     if _equivalent_add_column(existing, new_column):
                         return Result([], [], affected_rows=0)
-                    raise DorisError(f"列已存在：{new_column['name']}", code=1060,
-                                     sqlstate="42S21")
+                    raise DorisError(
+                        f"Column '{new_column['name']}' already exists",
+                        code=1060, sqlstate="42S21")
                 if new_column.get("auto_increment"):
                     raise DorisError("ALTER TABLE ADD AUTO_INCREMENT 列暂不支持",
                                      code=1235, sqlstate="42000")

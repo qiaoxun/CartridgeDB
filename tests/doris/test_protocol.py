@@ -131,6 +131,30 @@ class DorisProtocolTest(unittest.TestCase):
                 with self.assertRaises(QueryError) as raised:
                     client.query("ALTER TABLE events ADD COLUMN domain_id VARCHAR(128) NOT NULL DEFAULT ''")
                 self.assertEqual(raised.exception.code, 1060)
+                self.assertEqual(raised.exception.sqlstate, "42S21")
+                self.assertIn("already exists", raised.exception.message)
+                self.assertIn("domain_id", raised.exception.message)
+            finally:
+                client.close()
+
+    def test_usl_duplicate_add_column_error_contains_already_exists_over_protocol(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE events (id INT, domain_id VARCHAR(255) NOT NULL) "
+                    "DUPLICATE KEY(id)")
+                before_desc = client.query("DESC events").rows
+                with self.assertRaises(QueryError) as raised:
+                    client.query(
+                        "ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT ''")
+                self.assertEqual(raised.exception.code, 1060)
+                self.assertEqual(raised.exception.sqlstate, "42S21")
+                self.assertIn("already exists", raised.exception.message)
+                self.assertIn("domain_id", raised.exception.message)
+                self.assertEqual(client.query("DESC events").rows, before_desc)
             finally:
                 client.close()
 
