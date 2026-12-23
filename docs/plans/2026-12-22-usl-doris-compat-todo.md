@@ -287,13 +287,13 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 - [x] Implement `SHOW BACKENDS` with one deterministic local backend row.
 - [x] Implement idempotent `ALTER SYSTEM ADD BACKEND` behavior sufficient for unchanged USL bootstrap.
-- [ ] Keep true replica placement, heartbeat, and distributed scheduling explicitly local-only.
+- [x] Keep true replica placement, heartbeat, and distributed scheduling explicitly local-only (`LastHeartbeat=NULL`, `Status={"local":true}`, single-node `ADMIN SET FRONTEND CONFIG ('force_olap_table_replication_num' = '1')` no-op, reject other `ADMIN`/replica commands with 1235).
 
 ### 7.3 Catalog administration
 
-- [ ] Implement the catalog statements emitted by `doris-fe-entrypoint.sh` and dbt.
-- [ ] Connect them to the PostgreSQL external-catalog adapter.
-- [ ] Preserve secrets securely and redact them from logs, metadata, and errors.
+- [x] Implement the catalog statements emitted by `doris-fe-entrypoint.sh` and dbt (`CREATE CATALOG`, `DROP CATALOG`, `SHOW CATALOGS [LIKE]`, `SHOW CREATE CATALOG`, `REFRESH CATALOG`; reject `SWITCH` with 1235; snapshot catalogs take precedence on conflict; `driver_url` never fetched).
+- [x] Connect them to the PostgreSQL external-catalog adapter via a stdlib-only PostgreSQL v3 wire client (`server/doris/pg_client.py`: trust/cleartext/MD5/SCRAM-SHA-256, plain TCP, `allowed_pg_hosts` loopback-only default, lazy connect, bounded `100,000`-row / `64 MiB` / `30s` read-only temp-table materialization).
+- [x] Preserve secrets securely and redact them from logs, metadata, and errors (never written to `doris.db`; live passwords held in `DorisMiddleware` memory only and redacted as `***`; `jdbc_url` rejects embedded credentials/query params).
 
 ## Milestone 8 — Operational compatibility and safeguards
 

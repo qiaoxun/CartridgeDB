@@ -60,7 +60,8 @@ SECTIONS = {
     "mysql57": ("auth", "version", "database", "auth_plugin"),
     "mysql80": ("auth", "version", "database", "auth_plugin"),
     "doris": ("auth", "timezone_offset", "snapshot_import_root", "snapshot_manifest",
-              "memory_block_port", "memory_block_auth_token", "fe_http_port", "backend_port"),
+              "memory_block_port", "memory_block_auth_token", "fe_http_port", "backend_port",
+              "allowed_pg_hosts"),
     "vector": (),
     "s3": ("access_key", "secret_key", "region", "anonymous"),
     "kafka": ("auto_create_topics", "default_partitions", "retention_ms"),
@@ -109,7 +110,8 @@ SERVICE_DEFAULTS = {
                 "auth_plugin": None},
     "doris": {"auth": None, "timezone_offset": "+08:00", "snapshot_import_root": None,
               "snapshot_manifest": None, "memory_block_port": None,
-              "memory_block_auth_token": None, "fe_http_port": None, "backend_port": 9050},
+              "memory_block_auth_token": None, "fe_http_port": None, "backend_port": 9050,
+              "allowed_pg_hosts": None},
     "vector": {},
     "s3": {"access_key": "sqliteany", "secret_key": "sqliteany-secret",
            "region": "us-east-1", "anonymous": False},
@@ -246,6 +248,13 @@ def _coerce_option(name: str, key: str, value):
     """按默认值的类型把 JSONC/INI 里的值转成中间件认识的形式。"""
     if name == "doris" and key in {"memory_block_port", "fe_http_port"}:
         return None if value is None or not str(value).strip() else _as_int(value, 0)
+    if name == "doris" and key == "allowed_pg_hosts":
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        text = str(value).strip()
+        return [item.strip() for item in text.split(",") if item.strip()] if text else None
     if key in _BOOL_KEYS or isinstance(SERVICE_DEFAULTS[name].get(key), bool):
         return _as_bool(value, bool(SERVICE_DEFAULTS[name].get(key)))
     if key in _INT_KEYS or isinstance(SERVICE_DEFAULTS[name].get(key), int):

@@ -23,7 +23,23 @@ Set `fe_http_port` to enable the separate, loopback-only FE health listener. It 
 }
 ```
 
-`SHOW BACKENDS` always reports one deterministic virtual local backend (`BackendId=1`, `127.0.0.1`, `Alive=true`, `NodeRole=MIX`). No real BE process is launched, even when the FE listener is enabled. `ALTER SYSTEM ADD BACKEND '127.0.0.1:9050'` is accepted as an idempotent local no-op; `localhost` and IPv6 loopback spellings are also accepted for the configured `backend_port`. Remote hosts, different ports, backend lists, DROP/DECOMMISSION, and every other `ALTER SYSTEM` form return error 1235. No remote backend address or cluster state is persisted.
+`SHOW BACKENDS` always reports one deterministic virtual local backend (`BackendId=1`, `127.0.0.1`, `Alive=true`, `NodeRole=MIX`, `LastHeartbeat=NULL`, `Status={"local":true}`). No real BE process is launched, even when the FE listener is enabled. `ALTER SYSTEM ADD BACKEND '127.0.0.1:9050'` is accepted as an idempotent local no-op; `localhost` and IPv6 loopback spellings are also accepted for the configured `backend_port`. `ADMIN SET FRONTEND CONFIG ('force_olap_table_replication_num' = '1')` is accepted as a single-node no-op; any value other than `'1'`, other `ADMIN` keys/commands, remote backend hosts, different ports, backend lists, DROP/DECOMMISSION, and every other `ALTER SYSTEM` form return error 1235. Replica placement, heartbeats, and distributed scheduling are strictly local-only and no cluster state is persisted.
+
+## Catalog administration and live PostgreSQL catalogs (Task 7.3)
+
+DorisCompat supports the catalog statements emitted by `doris-fe-entrypoint.sh`:
+
+- `CREATE CATALOG [IF NOT EXISTS] <name> PROPERTIES ('type'='jdbc', 'user'=..., 'password'=..., 'jdbc_url'='jdbc:postgresql://host[:port]/db', ['driver_class'='org.postgresql.Driver'], ['driver_url'=...])`
+- `DROP CATALOG [IF EXISTS] <name>`
+- `SHOW CATALOGS [LIKE '<pattern>']`
+- `SHOW CREATE CATALOG <name>`
+- `REFRESH CATALOG <name>`
+
+`SWITCH <catalog>`, non-`jdbc` catalog types, non-PostgreSQL `driver_class`, and unknown properties return error 1235. `driver_url` is **never fetched** (SSRF protection); only its scheme/host/path are retained for display. Startup JSONL snapshot catalogs take precedence on name conflict (`CREATE CATALOG IF NOT EXISTS` is a no-op; `DROP CATALOG` and `REFRESH CATALOG` refuse to mutate snapshot catalogs).
+
+Live PostgreSQL reads use a minimal stdlib-only PostgreSQL v3 wire client (trust, cleartext, MD5, and SCRAM-SHA-256; plain TCP only — no TLS, zero third-party dependencies). Outbound connections are restricted by `services.doris.allowed_pg_hosts` (defaults to loopback-only: `127.0.0.1`, `localhost`, `::1`). Connectivity is lazy (first query or `REFRESH CATALOG`). Referenced `catalog.schema.table` relations are fetched read-only into connection-local SQLite temp tables under `100,000`-row, `64 MiB`, and `30s` limits, then executed locally in SQLite; cached temp tables are cleared on `REFRESH CATALOG`, `DROP CATALOG`, and session reset. Writes and DDL against external catalog tables return error `1044 HY000`.
+
+Catalog passwords are **never written** to `doris.db`, `SHOW CREATE CATALOG`, `information_schema`, logs, or error messages (replaced with `***`). Live passwords reside only in `DorisMiddleware` process memory; after a restart, metadata remains redacted and queries return error `1045` until `CREATE CATALOG IF NOT EXISTS` is re-run with matching host/port/database/user. `jdbc_url` rejects embedded userinfo and query parameters.
 
 Blocks accept JSON with exactly `columns`, `types`, and `data`; session IDs and block names are ASCII-safe and at most 128 UTF-8 bytes each. Types are `BIGINT`, `DOUBLE`, `STRING`, or `BOOLEAN`, and input is bounded. Quotas include serialized block contents, identifier bytes, and a conservative 128-byte record overhead. Blocks are project-isolated in `doris.db`, are cleared whenever the Doris service starts (including restart), and are not durable across restarts. SQL supports only the fixed read relation `memory_block("session_id" = "...", "name" = "...")`, such as `SELECT BITMAP_AGG(entity_id) FROM memory_block("session_id" = "s1", "name" = "candidates")`. It does not implement a general BE HTTP API, TTL, or arbitrary table-valued functions.
 

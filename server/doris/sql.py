@@ -11,6 +11,25 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from .catalog import CatalogError, ColumnMetadata, TableMetadata
+from .external import (
+    ExternalCatalogError,
+    delete_live_catalog,
+    format_redacted_create_catalog,
+    get_live_catalog,
+    has_snapshot_catalog,
+    is_pg_host_allowed,
+    list_live_catalogs,
+    list_snapshot_catalog_names,
+    parse_jdbc_pg_url,
+    redact_properties,
+    save_live_catalog,
+)
+from .pg_client import (
+    DEFAULT_TIMEOUT as PG_TIMEOUT,
+    PgClient,
+    PgClientError,
+    redact_secrets,
+)
 
 if TYPE_CHECKING:
     from .session import DorisSession
@@ -700,6 +719,10 @@ def execute(session: DorisSession, statement: str, *,
     _validate_select_subset(head, tokens, text)
     if head in {"INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE"}:
         _reject_external_write(session, text)
+    if head == "CREATE" and second == "CATALOG":
+        return _run_ddl(session, lambda: _create_catalog(session, text, tokens))
+    if head == "DROP" and second == "CATALOG":
+        return _run_ddl(session, lambda: _drop_catalog(session, tokens))
     if head == "CREATE" and second == "DATABASE":
         return _run_ddl(session, lambda: _create_database(session, text))
     if head == "DROP" and second == "DATABASE":
@@ -709,6 +732,16 @@ def execute(session: DorisSession, statement: str, *,
     if head == "SHOW":
         if re.fullmatch(r"(?is)SHOW\s+BACKENDS", text):
             return _show_backends(session)
+        if re.match(r"(?is)^SHOW\s+CATALOGS\b", text):
+            match = re.match(r"(?is)^SHOW\s+CATALOGS\b", text)
+            assert match is not None
+            pattern = _show_like_pattern(text[match.end():])
+            if pattern is None and _skip_sql_trivia(text, match.end()) < len(text):
+                raise DorisError("SHOW CATALOGS 仅支持 LIKE 字符串模式", code=1235,
+                                 sqlstate="42000")
+            return _show_catalogs(session, pattern)
+        if re.match(r"(?is)^SHOW\s+CREATE\s+CATALOG\b", text):
+            return _show_create_catalog(session, tokens)
         if re.match(r"(?is)^SHOW\s+DATABASES\b", text):
             match = re.match(r"(?is)^SHOW\s+DATABASES\b", text)
             assert match is not None
@@ -764,6 +797,13 @@ def execute(session: DorisSession, statement: str, *,
         return _run_ddl(session, lambda: _truncate_table(session, text))
     if head == "ALTER" and second == "SYSTEM":
         return _alter_system(session, text)
+    if head == "ADMIN":
+        return _admin_command(tokens)
+    if head == "REFRESH" and second == "CATALOG":
+        return _refresh_catalog(session, tokens)
+    if head == "SWITCH":
+        raise DorisError("DorisCompat v1 暂不支持 SWITCH catalog", code=1235,
+                         sqlstate="42000")
     if head == "ALTER" and second == "TABLE":
         return _run_ddl(session, lambda: _alter_table(session, text))
     if head == "BEGIN" and re.fullmatch(r"(?is)BEGIN(?:\s+WORK)?", text):
@@ -868,10 +908,9 @@ def _reject_external_write(session: DorisSession, statement: str) -> None:
                 and scan_tokens[index + 2].kind in {"word", "identifier"}
                 and scan_tokens[index + 3].value == "."
                 and scan_tokens[index + 4].kind in {"word", "identifier"}
-                and session.external_table_record(scan_tokens[index].value,
-                                                  scan_tokens[index + 2].value,
-                                                  scan_tokens[index + 4].value) is not None):
-            raise DorisError("只读快照外部表不支持写入或 DDL", code=1044, sqlstate="HY000")
+                and session.is_external_catalog(scan_tokens[index].value)):
+            label = "只读快照外部表" if has_snapshot_catalog(session.conn, scan_tokens[index].value) else "只读外部表"
+            raise DorisError(f"{label}不支持写入或 DDL", code=1044, sqlstate="HY000")
 
 
 def _reject_sqlite_insert_conflict_syntax(tokens: list[_Token]) -> None:
@@ -1020,6 +1059,300 @@ def _alter_system(session: DorisSession, statement: str) -> Result:
             "DorisCompat v1 只允许配置的本地虚拟 BACKEND；不会注册远程 BE",
             code=1235, sqlstate="42000")
     return Result([], [])
+
+
+_ALLOWED_CATALOG_PROPERTIES = frozenset({
+    "type", "user", "password", "jdbc_url", "driver_url", "driver_class",
+})
+
+
+def _parse_catalog_properties(tokens: list[_Token], start: int) -> dict[str, str]:
+    """Parse PROPERTIES ('k' = 'v', ...) from tokens without echoing values on error."""
+    if (start >= len(tokens) or tokens[start].kind != "word"
+            or tokens[start].value.upper() != "PROPERTIES"):
+        raise DorisError("CREATE CATALOG 缺少 PROPERTIES (...) 子句",
+                         code=1064, sqlstate="42000")
+    pos = start + 1
+    if pos >= len(tokens) or tokens[pos].kind != "symbol" or tokens[pos].value != "(":
+        raise DorisError("CREATE CATALOG PROPERTIES 缺少左括号",
+                         code=1064, sqlstate="42000")
+    pos += 1
+    properties: dict[str, str] = {}
+    while pos < len(tokens):
+        if tokens[pos].kind == "symbol" and tokens[pos].value == ")":
+            if pos != len(tokens) - 1:
+                raise DorisError("CREATE CATALOG PROPERTIES 后有不支持的内容",
+                                 code=1235, sqlstate="42000")
+            if not properties:
+                raise DorisError("CREATE CATALOG PROPERTIES 不能为空",
+                                 code=1064, sqlstate="42000")
+            return properties
+        if (pos + 2 >= len(tokens)
+                or tokens[pos].kind != "string"
+                or tokens[pos + 1].kind != "symbol" or tokens[pos + 1].value != "="
+                or tokens[pos + 2].kind != "string"):
+            raise DorisError("CREATE CATALOG 属性必须是字符串键值对",
+                             code=1064, sqlstate="42000")
+        key = tokens[pos].value.casefold()
+        value = tokens[pos + 2].value
+        if key in properties:
+            raise DorisError(f"CREATE CATALOG 属性重复：{key}",
+                             code=1064, sqlstate="42000")
+        properties[key] = value
+        pos += 3
+        if pos < len(tokens) and tokens[pos].kind == "symbol" and tokens[pos].value == ",":
+            pos += 1
+            if pos < len(tokens) and tokens[pos].kind == "symbol" and tokens[pos].value == ")":
+                raise DorisError("CREATE CATALOG PROPERTIES 不能有尾逗号",
+                                 code=1064, sqlstate="42000")
+        elif pos >= len(tokens) or tokens[pos].kind != "symbol" or tokens[pos].value != ")":
+            raise DorisError("CREATE CATALOG PROPERTIES 语法错误",
+                             code=1064, sqlstate="42000")
+    raise DorisError("CREATE CATALOG PROPERTIES 缺少右括号",
+                     code=1064, sqlstate="42000")
+
+
+def _sanitize_driver_url(value: str) -> str:
+    """Keep only scheme://host[:port]/path for display; never fetch or store secrets."""
+    try:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(value)
+        if not parsed.scheme or not parsed.netloc:
+            return "***"
+        host = parsed.hostname or ""
+        if parsed.port is not None:
+            host = f"[{host}]:{parsed.port}" if ":" in host else f"{host}:{parsed.port}"
+        elif ":" in host:
+            host = f"[{host}]"
+        return f"{parsed.scheme}://{host}{parsed.path}"
+    except ValueError:
+        return "***"
+
+
+def _create_catalog(session: DorisSession, text: str, tokens: list[_Token]) -> Result:
+    pos = 2
+    if_not_exists = False
+    if (pos + 2 < len(tokens)
+            and tokens[pos].kind == "word" and tokens[pos].value.upper() == "IF"
+            and tokens[pos + 1].kind == "word" and tokens[pos + 1].value.upper() == "NOT"
+            and tokens[pos + 2].kind == "word" and tokens[pos + 2].value.upper() == "EXISTS"):
+        if_not_exists = True
+        pos += 3
+    if pos >= len(tokens) or tokens[pos].kind not in {"word", "identifier"}:
+        raise DorisError("CREATE CATALOG 缺少目录名", code=1064, sqlstate="42000")
+    name = tokens[pos].value
+    if len(name.encode("utf-8")) > MAX_IDENTIFIER_BYTES:
+        raise DorisError("标识符超过 DorisCompat v1 的 256 字节限制",
+                         code=1059, sqlstate="42000")
+    pos += 1
+    properties = _parse_catalog_properties(tokens, pos)
+    unknown = sorted(set(properties) - _ALLOWED_CATALOG_PROPERTIES)
+    if unknown:
+        raise DorisError(
+            f"CREATE CATALOG 不支持属性：{', '.join(unknown)}",
+            code=1235, sqlstate="42000")
+    catalog_type = properties.get("type", "").casefold()
+    if catalog_type != "jdbc":
+        raise DorisError("DorisCompat v1 仅支持 type='jdbc' 的 PostgreSQL Catalog",
+                         code=1235, sqlstate="42000")
+    driver_class = properties.get("driver_class")
+    if driver_class is not None and driver_class != "org.postgresql.Driver":
+        raise DorisError("DorisCompat v1 仅支持 org.postgresql.Driver",
+                         code=1235, sqlstate="42000")
+    if "user" not in properties or not properties["user"]:
+        raise DorisError("CREATE CATALOG 缺少 user 属性", code=1064, sqlstate="42000")
+    if "password" not in properties:
+        raise DorisError("CREATE CATALOG 缺少 password 属性", code=1064, sqlstate="42000")
+    if "jdbc_url" not in properties:
+        raise DorisError("CREATE CATALOG 缺少 jdbc_url 属性", code=1064, sqlstate="42000")
+    password = properties["password"]
+    try:
+        host, port, database, clean_url = parse_jdbc_pg_url(properties["jdbc_url"])
+    except ExternalCatalogError as exc:
+        raise DorisError(redact_secrets(str(exc), (password,)),
+                         code=1235, sqlstate="42000") from None
+    if name.casefold() == "internal":
+        raise DorisError("不能创建保留目录 internal", code=1235, sqlstate="42000")
+    if has_snapshot_catalog(session.conn, name):
+        if if_not_exists:
+            return Result([], [])
+        raise DorisError(f"Catalog 已存在：{name}", code=1105, sqlstate="HY000")
+    existing = get_live_catalog(session.conn, name)
+    if existing is not None:
+        if if_not_exists:
+            if (session.catalog_secrets.get(existing["name"]) is None
+                    and existing["host"].casefold() == host.casefold()
+                    and existing["port"] == port
+                    and existing["database"] == database
+                    and existing["user"] == properties["user"]):
+                session.catalog_secrets.set(existing["name"], password)
+            return Result([], [])
+        raise DorisError(f"Catalog 已存在：{name}", code=1105, sqlstate="HY000")
+    if not is_pg_host_allowed(host, session.allowed_pg_hosts):
+        raise DorisError(
+            redact_secrets(f"不允许连接 PostgreSQL 主机：{host}", (password,)),
+            code=1235, sqlstate="42000")
+    safe_props = {
+        "type": "jdbc",
+        "user": properties["user"],
+        "password": "***",
+        "jdbc_url": clean_url,
+    }
+    if driver_class is not None:
+        safe_props["driver_class"] = driver_class
+    if "driver_url" in properties:
+        safe_props["driver_url"] = _sanitize_driver_url(properties["driver_url"])
+    create_sql = format_redacted_create_catalog(name, redact_properties(safe_props))
+    save_live_catalog(
+        session.conn,
+        name=name,
+        catalog_type="jdbc",
+        host=host,
+        port=port,
+        database=database,
+        user=properties["user"],
+        driver_class=driver_class,
+        redacted_properties=safe_props,
+        create_sql=create_sql,
+    )
+    session.catalog_secrets.set(name, password)
+    session.invalidate_live_catalog(name)
+    return Result([], [])
+
+
+def _drop_catalog(session: DorisSession, tokens: list[_Token]) -> Result:
+    pos = 2
+    if_exists = False
+    if (pos + 1 < len(tokens)
+            and tokens[pos].kind == "word" and tokens[pos].value.upper() == "IF"
+            and tokens[pos + 1].kind == "word" and tokens[pos + 1].value.upper() == "EXISTS"):
+        if_exists = True
+        pos += 2
+    if pos != len(tokens) - 1 or tokens[pos].kind not in {"word", "identifier"}:
+        raise DorisError("DROP CATALOG 语法错误", code=1064, sqlstate="42000")
+    name = tokens[pos].value
+    if name.casefold() == "internal":
+        raise DorisError("不能删除保留目录 internal", code=1235, sqlstate="42000")
+    if has_snapshot_catalog(session.conn, name):
+        raise DorisError("不能删除启动配置导入的本地快照 Catalog",
+                         code=1235, sqlstate="42000")
+    deleted = delete_live_catalog(session.conn, name)
+    if not deleted and not if_exists:
+        raise DorisError(f"Catalog 不存在：{name}", code=1105, sqlstate="HY000")
+    session.catalog_secrets.delete(name)
+    session.invalidate_live_catalog(name)
+    return Result([], [])
+
+
+def _show_catalogs(session: DorisSession, pattern: str | None) -> Result:
+    columns = [
+        "CatalogId", "CatalogName", "Type", "IsCurrent",
+        "CreateTime", "LastUpdateTime", "Comment",
+    ]
+    rows: list[tuple] = [
+        (0, "internal", "internal", "Yes", None, None, "DorisCompat local catalog"),
+    ]
+    next_id = 1
+    seen = {"internal"}
+    for snapshot_name in list_snapshot_catalog_names(session.conn):
+        rows.append((
+            next_id, snapshot_name, "local_snapshot", "No", None, None,
+            "local JSONL snapshot catalog (read-only)",
+        ))
+        seen.add(snapshot_name.casefold())
+        next_id += 1
+    for live in list_live_catalogs(session.conn):
+        if live["name"].casefold() in seen:
+            continue
+        comment = (
+            "PostgreSQL catalog (read-only; credentials loaded)"
+            if session.catalog_secrets.get(live["name"]) is not None
+            else "PostgreSQL catalog (read-only; credentials not loaded in memory)"
+        )
+        rows.append((next_id, live["name"], "jdbc", "No", None, None, comment))
+        next_id += 1
+    if pattern is not None:
+        matches = _like_matcher(pattern)
+        rows = [row for row in rows if matches(str(row[1]))]
+    return Result(columns, rows, column_types=["BIGINT", *(["VARCHAR"] * (len(columns) - 1))])
+
+
+def _show_create_catalog(session: DorisSession, tokens: list[_Token]) -> Result:
+    if len(tokens) != 4 or tokens[3].kind not in {"word", "identifier"}:
+        raise DorisError("SHOW CREATE CATALOG 语法错误", code=1064, sqlstate="42000")
+    name = tokens[3].value
+    if name.casefold() == "internal":
+        raise DorisError("DorisCompat v1 不支持 SHOW CREATE CATALOG internal",
+                         code=1235, sqlstate="42000")
+    if has_snapshot_catalog(session.conn, name):
+        return Result(
+            ["Catalog", "Create Catalog"],
+            [(name, f"-- local JSONL snapshot catalog `{name}` (read-only)")],
+            column_types=["VARCHAR", "VARCHAR"],
+        )
+    live = get_live_catalog(session.conn, name)
+    if live is None:
+        raise DorisError(f"Catalog 不存在：{name}", code=1105, sqlstate="HY000")
+    return Result(
+        ["Catalog", "Create Catalog"],
+        [(live["name"], live["create_sql"])],
+        column_types=["VARCHAR", "VARCHAR"],
+    )
+
+
+def _refresh_catalog(session: DorisSession, tokens: list[_Token]) -> Result:
+    if len(tokens) != 3 or tokens[2].kind not in {"word", "identifier"}:
+        raise DorisError("REFRESH CATALOG 语法错误", code=1064, sqlstate="42000")
+    name = tokens[2].value
+    if name.casefold() == "internal" or has_snapshot_catalog(session.conn, name):
+        raise DorisError("仅支持刷新已注册的实时 PostgreSQL Catalog",
+                         code=1235, sqlstate="42000")
+    live = get_live_catalog(session.conn, name)
+    if live is None:
+        raise DorisError(f"Catalog 不存在：{name}", code=1105, sqlstate="HY000")
+    if not is_pg_host_allowed(live["host"], session.allowed_pg_hosts):
+        raise DorisError(
+            f"不允许连接 PostgreSQL 主机：{live['host']}",
+            code=1235, sqlstate="42000")
+    password = session.catalog_secrets.get(live["name"])
+    if password is None:
+        raise DorisError(
+            f"外部目录凭证未加载到内存：{live['name']}，请重新执行 CREATE CATALOG",
+            code=1045, sqlstate="28000")
+    try:
+        with PgClient(
+            live["host"], live["port"], live["database"], live["user"], password,
+            timeout=PG_TIMEOUT,
+        ) as client:
+            client.ping()
+    except PgClientError as exc:
+        raise DorisError(redact_secrets(str(exc), (password,)),
+                         code=1105, sqlstate="HY000") from None
+    session.invalidate_live_catalog(live["name"])
+    return Result([], [])
+
+
+def _admin_command(tokens: list[_Token]) -> Result:
+    """Accept only force_olap_table_replication_num='1' as a local single-node no-op."""
+    if (len(tokens) == 9
+            and tokens[1].kind == "word" and tokens[1].value.upper() == "SET"
+            and tokens[2].kind == "word" and tokens[2].value.upper() == "FRONTEND"
+            and tokens[3].kind == "word" and tokens[3].value.upper() == "CONFIG"
+            and tokens[4].kind == "symbol" and tokens[4].value == "("
+            and tokens[5].kind in {"string", "identifier"}
+            and tokens[6].kind == "symbol" and tokens[6].value == "="
+            and tokens[7].kind in {"string", "identifier"}
+            and tokens[8].kind == "symbol" and tokens[8].value == ")"):
+        key = tokens[5].value.casefold()
+        value = tokens[7].value
+        if key == "force_olap_table_replication_num" and value == "1":
+            return Result([], [])
+        raise DorisError(
+            "DorisCompat v1 仅支持单节点 force_olap_table_replication_num = '1'",
+            code=1235, sqlstate="42000")
+    raise DorisError(
+        "DorisCompat v1 不支持分布式 ADMIN 调度或副本管理命令",
+        code=1235, sqlstate="42000")
 
 
 def _show_like_pattern(rest: str) -> str | None:

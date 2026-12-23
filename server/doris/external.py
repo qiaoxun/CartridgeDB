@@ -8,7 +8,9 @@ import os
 import re
 import sqlite3
 import stat
+import threading
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 _IDENTIFIER = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_-]{0,255}|[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})\Z")
 _TYPES = {"BOOLEAN", "TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "FLOAT", "DOUBLE", "VARCHAR", "STRING", "DATE", "DATETIME", "JSON"}
@@ -258,3 +260,212 @@ def external_table(conn: sqlite3.Connection, catalog: str, schema: str, name: st
     if row is None:
         return None
     return {"database": str(row[0]), "name": str(row[1]), "physical": str(row[2]), "columns": json.loads(row[3]), "key_columns": [], "key_model": "EXTERNAL", "create_sql": "LOCAL SNAPSHOT"}
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_REDACTED_VALUE = "***"
+_SECRET_PROP_KEYS = frozenset({
+    "password", "jdbc_password", "passwd", "pwd", "secret", "token", "access_key", "secret_key",
+})
+
+
+class ExternalCatalogSecrets:
+    """Thread-safe in-memory credential store; never written to SQLite."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._passwords: dict[str, str] = {}
+
+    def set(self, catalog_name: str, password: str) -> None:
+        with self._lock:
+            self._passwords[catalog_name.casefold()] = password
+
+    def get(self, catalog_name: str) -> str | None:
+        with self._lock:
+            return self._passwords.get(catalog_name.casefold())
+
+    def delete(self, catalog_name: str) -> None:
+        with self._lock:
+            self._passwords.pop(catalog_name.casefold(), None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._passwords.clear()
+
+
+def normalize_allowed_pg_hosts(raw) -> frozenset[str]:
+    """Normalize allowed_pg_hosts config; defaults to loopback-only."""
+    if raw is None:
+        return _LOOPBACK_HOSTS
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = [str(part).strip() for part in raw if str(part).strip()]
+    else:
+        raise ValueError("doris allowed_pg_hosts 必须是主机名列表")
+    if not items:
+        return _LOOPBACK_HOSTS
+    return frozenset(item.strip("[]").casefold() for item in items)
+
+
+def is_pg_host_allowed(host: str, allowed_hosts: frozenset[str]) -> bool:
+    normalized = host.strip().strip("[]").casefold()
+    return normalized in allowed_hosts
+
+
+def parse_jdbc_pg_url(jdbc_url: str) -> tuple[str, int, str, str]:
+    """Parse jdbc:postgresql://host[:port]/database into (host, port, db, clean_url)."""
+    if not isinstance(jdbc_url, str) or not jdbc_url.startswith("jdbc:postgresql://"):
+        raise ExternalCatalogError("jdbc_url 必须是 jdbc:postgresql://host[:port]/database 格式")
+    raw_url = jdbc_url[len("jdbc:"):]
+    parsed = urlsplit(raw_url)
+    if parsed.scheme != "postgresql":
+        raise ExternalCatalogError("仅支持 PostgreSQL JDBC URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ExternalCatalogError("jdbc_url 不能包含内嵌用户名或密码，请使用 user/password 属性")
+    if parsed.query or parsed.fragment:
+        raise ExternalCatalogError("jdbc_url 暂不支持查询参数或片段")
+    host = parsed.hostname
+    if not host:
+        raise ExternalCatalogError("jdbc_url 缺少主机名")
+    try:
+        port = 5432 if parsed.port is None else int(parsed.port)
+    except ValueError as exc:
+        raise ExternalCatalogError("jdbc_url 端口无效") from exc
+    if not 1 <= port <= 65535:
+        raise ExternalCatalogError("jdbc_url 端口必须在 1 到 65535 之间")
+    database = unquote(parsed.path.lstrip("/"))
+    if not database or "/" in database or "\x00" in database:
+        raise ExternalCatalogError("jdbc_url 缺少合法数据库名")
+    display_host = f"[{host}]" if ":" in host else host
+    clean_url = f"jdbc:postgresql://{display_host}:{port}/{database}"
+    return host, port, database, clean_url
+
+
+def is_secret_property(key: str) -> bool:
+    lowered = key.casefold()
+    return lowered in _SECRET_PROP_KEYS or any(
+        token in lowered for token in ("password", "secret", "token")
+    )
+
+
+def redact_properties(properties: dict[str, str]) -> dict[str, str]:
+    """Return a copy of properties with all secret values replaced by '***'."""
+    return {
+        key: (_REDACTED_VALUE if is_secret_property(key) else value)
+        for key, value in properties.items()
+    }
+
+
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def format_redacted_create_catalog(name: str, properties: dict[str, str]) -> str:
+    """Format SHOW CREATE CATALOG DDL with every secret property redacted."""
+    redacted = redact_properties(properties)
+    lines = ",\n".join(
+        f"  {_sql_literal(key)} = {_sql_literal(value)}"
+        for key, value in sorted(redacted.items())
+    )
+    quoted_name = "`" + name.replace("`", "``") + "`"
+    return f"CREATE CATALOG {quoted_name} PROPERTIES (\n{lines}\n)"
+
+
+def list_snapshot_catalog_names(conn: sqlite3.Connection) -> list[str]:
+    rows = conn.execute(
+        "SELECT DISTINCT catalog_name FROM _doris_external_tables ORDER BY catalog_name"
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def has_snapshot_catalog(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM _doris_external_tables WHERE catalog_name = ? COLLATE NOCASE LIMIT 1",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def get_live_catalog(conn: sqlite3.Connection, name: str) -> dict | None:
+    row = conn.execute(
+        "SELECT name, catalog_type, host, port, database_name, user_name, "
+        "driver_class, properties_json, create_sql "
+        "FROM _doris_catalog_external WHERE name = ? COLLATE NOCASE",
+        (name,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "name": str(row[0]),
+        "catalog_type": str(row[1]),
+        "host": str(row[2]),
+        "port": int(row[3]),
+        "database": str(row[4]),
+        "user": str(row[5]),
+        "driver_class": str(row[6]) if row[6] is not None else None,
+        "properties": json.loads(row[7]),
+        "create_sql": str(row[8]),
+    }
+
+
+def list_live_catalogs(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute(
+        "SELECT name, catalog_type, host, port, database_name, user_name, "
+        "driver_class, properties_json, create_sql "
+        "FROM _doris_catalog_external ORDER BY name"
+    ).fetchall()
+    return [
+        {
+            "name": str(row[0]),
+            "catalog_type": str(row[1]),
+            "host": str(row[2]),
+            "port": int(row[3]),
+            "database": str(row[4]),
+            "user": str(row[5]),
+            "driver_class": str(row[6]) if row[6] is not None else None,
+            "properties": json.loads(row[7]),
+            "create_sql": str(row[8]),
+        }
+        for row in rows
+    ]
+
+
+def save_live_catalog(
+    conn: sqlite3.Connection,
+    *,
+    name: str,
+    catalog_type: str,
+    host: str,
+    port: int,
+    database: str,
+    user: str,
+    driver_class: str | None,
+    redacted_properties: dict[str, str],
+    create_sql: str,
+) -> None:
+    """Persist only non-secret/redacted catalog metadata."""
+    safe_props = redact_properties(redacted_properties)
+    conn.execute(
+        "INSERT INTO _doris_catalog_external "
+        "(name, catalog_type, host, port, database_name, user_name, driver_class, properties_json, create_sql) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(name) DO UPDATE SET "
+        "catalog_type=excluded.catalog_type, host=excluded.host, port=excluded.port, "
+        "database_name=excluded.database_name, user_name=excluded.user_name, "
+        "driver_class=excluded.driver_class, properties_json=excluded.properties_json, "
+        "create_sql=excluded.create_sql",
+        (
+            name, catalog_type, host, port, database, user, driver_class,
+            json.dumps(safe_props, ensure_ascii=False, separators=(",", ":")),
+            create_sql,
+        ),
+    )
+
+
+def delete_live_catalog(conn: sqlite3.Connection, name: str) -> bool:
+    cursor = conn.execute(
+        "DELETE FROM _doris_catalog_external WHERE name = ? COLLATE NOCASE",
+        (name,),
+    )
+    return cursor.rowcount > 0

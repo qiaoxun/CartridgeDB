@@ -15,7 +15,12 @@ from ..log import log
 from ..mysql import auth, wire
 from ..version import __version__
 from .catalog import Catalog
-from .external import ExternalCatalogError, SnapshotCatalogImporter
+from .external import (
+    ExternalCatalogError,
+    ExternalCatalogSecrets,
+    SnapshotCatalogImporter,
+    normalize_allowed_pg_hosts,
+)
 from .fe_http import FeHttpMiddleware
 from .memory_block import MemoryBlockStore
 from .memory_http import MemoryBlockHttpMiddleware
@@ -98,6 +103,8 @@ class DorisMiddleware(Middleware):
         self.local_backend = ("127.0.0.1", int(config.get("backend_port", 9050)))
         if not 1 <= self.local_backend[1] <= 65535:
             raise ValueError("backend_port must be between 1 and 65535")
+        self.allowed_pg_hosts = normalize_allowed_pg_hosts(config.get("allowed_pg_hosts"))
+        self.catalog_secrets = ExternalCatalogSecrets()
         if raw_fe_port is not None:
             if not _is_loopback_bind(self.bind):
                 raise ValueError("fe_http_port requires a loopback Doris bind until native TLS exists")
@@ -288,7 +295,9 @@ class DorisHandler(Handler):
         return DorisSession(conn, timezone_offset=self.mw.timezone_offset,
                             local_backend=self.mw.local_backend,
                             mysql_max_allowed_packet=MAX_RESPONSE_BYTES,
-                            mysql_wait_timeout=IDLE_COMMAND_TIMEOUT_SECONDS)
+                            mysql_wait_timeout=IDLE_COMMAND_TIMEOUT_SECONDS,
+                            allowed_pg_hosts=self.mw.allowed_pg_hosts,
+                            catalog_secrets=self.mw.catalog_secrets)
 
     def _authenticate(self, user: str, token: bytes) -> bool:
         expected = self.mw.auth

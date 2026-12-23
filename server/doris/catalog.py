@@ -57,6 +57,11 @@ class Catalog:
             "name TEXT NOT NULL, physical TEXT NOT NULL UNIQUE, columns_json TEXT NOT NULL, "
             "source TEXT NOT NULL, PRIMARY KEY(catalog_name, schema_name, name))")
         self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS _doris_catalog_external ("
+            "name TEXT PRIMARY KEY, catalog_type TEXT NOT NULL, host TEXT NOT NULL, "
+            "port INTEGER NOT NULL, database_name TEXT NOT NULL, user_name TEXT NOT NULL, "
+            "driver_class TEXT, properties_json TEXT NOT NULL, create_sql TEXT NOT NULL)")
+        self.conn.execute(
             "CREATE TABLE IF NOT EXISTS _doris_catalog_constraints ("
             "database_name TEXT NOT NULL, table_name TEXT NOT NULL, name TEXT NOT NULL, "
             "constraint_type TEXT NOT NULL, columns_json TEXT NOT NULL, index_name TEXT, "

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import hashlib
 import json
 import math
 import re
@@ -11,7 +12,15 @@ import time
 from decimal import Decimal, InvalidOperation, localcontext
 
 from .catalog import Catalog, ColumnMetadata, TableMetadata
-from .external import external_table, iter_external_tables
+from .external import (
+    ExternalCatalogSecrets,
+    external_table,
+    get_live_catalog,
+    has_snapshot_catalog,
+    is_pg_host_allowed,
+    iter_external_tables,
+    normalize_allowed_pg_hosts,
+)
 from .functions import (
     BitmapAggregate,
     bitmap_contains,
@@ -22,6 +31,15 @@ from .functions import (
     right,
 )
 from .memory_block import MemoryBlockError, MemoryBlockStore
+from .pg_client import (
+    DEFAULT_MAX_BYTES as PG_MAX_BYTES,
+    DEFAULT_MAX_ROWS as PG_MAX_ROWS,
+    DEFAULT_TIMEOUT as PG_TIMEOUT,
+    PgClient,
+    PgClientError,
+    redact_secrets,
+    sqlite_type_for_doris,
+)
 from .sql import DorisError, Result, _table_comment, _value_size, execute
 
 INFORMATION_SCHEMA = "information_schema"
@@ -444,7 +462,9 @@ class DorisSession:
                  timezone_offset: str = DEFAULT_TIMEZONE_OFFSET,
                  local_backend: tuple[str, int] = ("127.0.0.1", 9050),
                  mysql_max_allowed_packet: int = 16 * 1024 * 1024 - 1024,
-                 mysql_wait_timeout: int = 8 * 60 * 60) -> None:
+                 mysql_wait_timeout: int = 8 * 60 * 60,
+                 allowed_pg_hosts: frozenset[str] | None = None,
+                 catalog_secrets: ExternalCatalogSecrets | None = None) -> None:
         if mysql_max_allowed_packet < 1 or mysql_wait_timeout < 1:
             raise ValueError("MySQL compatibility limits must be positive")
         self.conn = conn
@@ -452,6 +472,15 @@ class DorisSession:
         self.local_backend = local_backend
         self.mysql_max_allowed_packet = mysql_max_allowed_packet
         self.mysql_wait_timeout = mysql_wait_timeout
+        self.allowed_pg_hosts = (
+            normalize_allowed_pg_hosts(None)
+            if allowed_pg_hosts is None
+            else allowed_pg_hosts
+        )
+        self.catalog_secrets = (
+            ExternalCatalogSecrets() if catalog_secrets is None else catalog_secrets
+        )
+        self._live_pg_cache: dict[tuple[str, str, str], dict] = {}
         self._timezone = _parse_timezone_offset(timezone_offset)
         self._statement_now: dt.datetime | None = None
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES)
@@ -571,8 +600,82 @@ class DorisSession:
             return _SYSTEM_TABLES.get(name.casefold())
         return self.catalog.table(database, name)
 
+    def is_external_catalog(self, catalog: str) -> bool:
+        return (
+            has_snapshot_catalog(self.conn, catalog)
+            or get_live_catalog(self.conn, catalog) is not None
+        )
+
+    def invalidate_live_catalog(self, catalog: str | None = None) -> None:
+        if catalog is None:
+            keys = list(self._live_pg_cache)
+        else:
+            target = catalog.casefold()
+            keys = [key for key in self._live_pg_cache if key[0] == target]
+        for key in keys:
+            record = self._live_pg_cache.pop(key)
+            physical = record["physical"]
+            self.conn.execute(f'DROP TABLE IF EXISTS temp."{physical}"')
+
     def external_table_record(self, catalog: str, schema: str, name: str):
-        return external_table(self.conn, catalog, schema, name)
+        snapshot = external_table(self.conn, catalog, schema, name)
+        if snapshot is not None:
+            return snapshot
+        live = get_live_catalog(self.conn, catalog)
+        if live is None:
+            return None
+        cache_key = (catalog.casefold(), schema.casefold(), name.casefold())
+        cached = self._live_pg_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if not is_pg_host_allowed(live["host"], self.allowed_pg_hosts):
+            raise DorisError(
+                f"不允许连接 PostgreSQL 主机：{live['host']}",
+                code=1235, sqlstate="42000")
+        password = self.catalog_secrets.get(live["name"])
+        if password is None:
+            raise DorisError(
+                f"外部目录凭证未加载到内存：{live['name']}，请重新执行 CREATE CATALOG",
+                code=1045, sqlstate="28000")
+        try:
+            with PgClient(
+                live["host"], live["port"], live["database"], live["user"], password,
+                timeout=PG_TIMEOUT, max_rows=PG_MAX_ROWS, max_bytes=PG_MAX_BYTES,
+            ) as client:
+                columns, rows = client.fetch_table(schema, name)
+        except PgClientError as exc:
+            raise DorisError(
+                redact_secrets(str(exc), (password,)),
+                code=1105, sqlstate="HY000") from None
+        if not columns:
+            raise DorisError("外部 PostgreSQL 表未返回列元数据", code=1105, sqlstate="HY000")
+        digest = hashlib.sha256(
+            f"{cache_key[0]}\0{cache_key[1]}\0{cache_key[2]}".encode("utf-8")
+        ).hexdigest()[:24]
+        physical = f"_doris_pg_{digest}"
+        self.conn.execute(f'DROP TABLE IF EXISTS temp."{physical}"')
+        definitions = ", ".join(
+            '"' + column["name"].replace('"', '""') + '" '
+            + sqlite_type_for_doris(column["type"])
+            for column in columns
+        )
+        self.conn.execute(f'CREATE TEMP TABLE "{physical}" ({definitions})')
+        if rows:
+            placeholders = ", ".join("?" for _ in columns)
+            self.conn.executemany(
+                f'INSERT INTO temp."{physical}" VALUES ({placeholders})', rows
+            )
+        record = {
+            "database": live["database"],
+            "name": name,
+            "physical": physical,
+            "columns": columns,
+            "key_columns": [],
+            "key_model": "EXTERNAL",
+            "create_sql": "LIVE POSTGRESQL",
+        }
+        self._live_pg_cache[cache_key] = record
+        return record
 
     def materialize_memory_block(self, session_id: str, name: str) -> str:
         """Copy one validated block into this SQLite connection's temp schema."""
@@ -812,6 +915,7 @@ class DorisSession:
 
     def reset(self) -> None:
         self.rollback()
+        self.invalidate_live_catalog()
         self.autocommit = True
         self.database = None
         self.last_insert_id = 0

@@ -97,13 +97,38 @@ class DorisBackendAdminProtocolTest(unittest.TestCase):
                 row = result.rows[0]
                 self.assertEqual(row[result.columns.index("BackendId")], "1")
                 self.assertEqual(row[result.columns.index("IP")], "127.0.0.1")
+                self.assertIsNone(row[result.columns.index("LastHeartbeat")])
                 self.assertEqual(row[result.columns.index("Alive")], "true")
+                self.assertEqual(row[result.columns.index("Status")], '{"local":true}')
                 self.assertEqual(row[result.columns.index("NodeRole")], "MIX")
 
                 # USL's bootstrap statement: it must remain a local no-op on repeats.
                 client.query("ALTER SYSTEM ADD BACKEND '127.0.0.1:9050'")
                 client.query("ALTER SYSTEM ADD BACKEND '127.0.0.1:9050'")
                 self.assertEqual(client.query("SHOW BACKENDS").rows, [row])
+            finally:
+                client.close()
+
+    def test_admin_frontend_config_allows_single_replica_and_rejects_distributed_commands(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query(
+                    "ADMIN SET FRONTEND CONFIG ('force_olap_table_replication_num' = '1')"
+                )
+                client.query(
+                    'ADMIN SET FRONTEND CONFIG ("FORCE_OLAP_TABLE_REPLICATION_NUM" = "1")'
+                )
+                for statement in (
+                    "ADMIN SET FRONTEND CONFIG ('force_olap_table_replication_num' = '3')",
+                    "ADMIN SET FRONTEND CONFIG ('other_key' = '1')",
+                    "ADMIN SET REPLICA STATUS PROPERTIES ('tablet_id' = '1')",
+                    "ADMIN REBALANCE DISK",
+                    "ADMIN CHECK TABLET (1)",
+                ):
+                    with self.subTest(statement=statement), self.assertRaises(QueryError) as raised:
+                        client.query(statement)
+                    self.assertEqual(raised.exception.code, 1235)
             finally:
                 client.close()
 
