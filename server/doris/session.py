@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation, localcontext
 
 from .catalog import Catalog, ColumnMetadata, TableMetadata
 from .functions import doris_length, left, murmur_hash3_64, right
-from .sql import DorisError, Result, _value_size, execute
+from .sql import DorisError, Result, _table_comment, _value_size, execute
 
 INFORMATION_SCHEMA = "information_schema"
 MAX_SQLITE_VALUE_BYTES = 8 * 1024 * 1024
@@ -256,6 +256,8 @@ _SYSTEM_TABLES: dict[str, TableMetadata] = {
             _system_column("TABLE_TYPE", "VARCHAR(32)"),
             _system_column("ENGINE", "VARCHAR(32)"),
             _system_column("TABLE_ROWS", "BIGINT"),
+            _system_column("TABLE_COMMENT", "VARCHAR(1024)"),
+            _system_column("TABLE_OWNER", "VARCHAR(128)"),
         ],
         "key_columns": [],
         "create_sql": "",
@@ -521,7 +523,8 @@ class DorisSession:
                 _SCHEMA_CATALOG, database, "utf8mb4", "utf8mb4_general_ci", None))
 
         for system in _SYSTEM_TABLES.values():
-            append("tables", (INFORMATION_SCHEMA, system["name"], "SYSTEM VIEW", None, None))
+            append("tables", (INFORMATION_SCHEMA, system["name"], "SYSTEM VIEW", None,
+                              None, "", None))
             for ordinal, column in enumerate(system["columns"], 1):
                 type_name = column["type"]
                 data_type = re.split(r"[<(]", type_name, maxsplit=1)[0].strip()
@@ -537,7 +540,9 @@ class DorisSession:
 
         for database in self.catalog.iter_databases():
             for table in self.catalog.iter_tables(database):
-                append("tables", (database, table["name"], "BASE TABLE", "OLAP", None))
+                append("tables", (
+                    database, table["name"], "BASE TABLE", "OLAP", None,
+                    _table_comment(table["create_sql"]), None))
                 for ordinal, column in enumerate(table["columns"], 1):
                     type_name = column["type"]
                     data_type = re.split(r"[<(]", type_name, maxsplit=1)[0].strip()

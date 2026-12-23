@@ -65,6 +65,47 @@ class DorisMetadataTest(unittest.TestCase):
         self.assertEqual(columns.rows,
                          [("id", "BIGINT"), ("title", "VARCHAR"), ("score", "DECIMAL")])
 
+    def test_usl_catalog_cte_returns_table_comments_owners_and_column_metadata(self) -> None:
+        self.session.execute(
+            "CREATE TABLE commented (id INT COMMENT 'identifier') "
+            "DUPLICATE KEY(id) COMMENT 'important table'")
+        self.session.execute(
+            "CREATE TABLE uncommented (label VARCHAR(20)) "
+            "DUPLICATE KEY(label)")
+        query = """
+            WITH tables AS (
+                SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_COMMENT, TABLE_OWNER
+                FROM information_schema.tables
+                WHERE UPPER(TABLE_SCHEMA) = UPPER('analytics')
+            ), columns AS (
+                SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION,
+                       DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT,
+                       COLUMN_COMMENT, EXTRA
+                FROM information_schema.columns
+                WHERE UPPER(TABLE_SCHEMA) = UPPER('analytics')
+            )
+            SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.TABLE_COMMENT, t.TABLE_OWNER,
+                   c.COLUMN_NAME, c.ORDINAL_POSITION, c.DATA_TYPE, c.COLUMN_TYPE,
+                   c.IS_NULLABLE, c.COLUMN_DEFAULT, c.COLUMN_COMMENT, c.EXTRA
+            FROM tables AS t JOIN columns AS c USING (TABLE_SCHEMA, TABLE_NAME)
+            ORDER BY c.ORDINAL_POSITION
+        """
+
+        result = self.session.execute(query)
+
+        self.assertCountEqual(result.rows, [
+            ("analytics", "commented", "important table", None,
+             "id", 1, "INT", "INT", "YES", None, "identifier", ""),
+            ("analytics", "events", None, None,
+             "id", 1, "BIGINT", "BIGINT", "NO", None, "", ""),
+            ("analytics", "uncommented", None, None,
+             "label", 1, "VARCHAR", "VARCHAR(20)", "YES", None, "", ""),
+            ("analytics", "events", None, None,
+             "title", 2, "VARCHAR", "VARCHAR(30)", "YES", None, "event title", ""),
+            ("analytics", "events", None, None,
+             "score", 3, "DECIMAL", "DECIMAL(9,2)", "YES", "0", "", ""),
+        ])
+
     def test_information_schema_refresh_ignores_string_literals(self) -> None:
         with mock.patch.object(
                 self.session, "refresh_information_schema",
@@ -307,6 +348,10 @@ class DorisMetadataTest(unittest.TestCase):
             "SELECT TABLE_TYPE FROM information_schema.tables "
             "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'VIEWS'").rows,
             [("SYSTEM VIEW",)])
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT, TABLE_OWNER FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'VIEWS'").rows,
+            [("", None)])
         routines = self.session.execute(
             "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE "
             "FROM information_schema.routines ORDER BY ROUTINE_NAME")

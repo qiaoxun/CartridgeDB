@@ -213,6 +213,7 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 - [ ] Add remaining dbt-doris/mysql_async metadata tables and columns (catalogs and broader metadata discovery remain open).
 - [x] Add the bounded local `information_schema.schemata`, `statistics`, `table_constraints`, and `key_column_usage` subset from logical databases/tables/columns, UNIQUE KEY models, named local UNIQUE constraints, and representable SQLite indexes.
+- [x] Expose `TABLE_COMMENT` from stored CREATE TABLE comments and `TABLE_OWNER` as NULL; cover a USL-shaped joined CTE query.
 - [-] Add synthetic empty `information_schema.views` and `information_schema.routines` populated only from functions registered by the current DorisSession.
 - [x] Add `SHOW INDEX/INDEXES/KEYS FROM [database.]table` with deterministic local index ordering; omit SQLite expression/partial indexes and private catalog objects.
 - [-] Add bounded `SHOW DATABASES LIKE`, `SHOW TABLES [FROM|IN db] LIKE`, `SHOW FULL TABLES`, and `SHOW TABLE STATUS`; LIKE uses `%`, `_`, and MySQL backslash escaping.

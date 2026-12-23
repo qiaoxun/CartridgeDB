@@ -309,7 +309,7 @@
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
       "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、日期时间与字符串函数、MurmurHash3、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义。",
-      "tests": 258,
+      "tests": 259,
       "parity": 1,
       "capabilities": [
         {
@@ -325,7 +325,7 @@
         {
           "name": "数据库与目录",
           "status": "partial",
-          "note": "支持 SHOW DATABASES LIKE、SHOW TABLES [FROM|IN db] LIKE、SHOW FULL TABLES、SHOW TABLE STATUS、SHOW INDEX/INDEXES/KEYS 与本地 information_schema（TABLES/COLUMNS/SCHEMATA/STATISTICS/TABLE_CONSTRAINTS/KEY_COLUMN_USAGE/VIEWS/ROUTINES）；LIKE 使用 %、_ 和反斜杠转义，views 合成空视图，routines 只列本会话注册的 SQL 函数；目录从本地 catalog 刷新并受 100,000 行/64 MiB 限制，TABLE_ROWS 为 NULL，不暴露私有 SQLite catalog。"
+          "note": "支持 SHOW DATABASES LIKE、SHOW TABLES [FROM|IN db] LIKE、SHOW FULL TABLES、SHOW TABLE STATUS、SHOW INDEX/INDEXES/KEYS 与本地 information_schema（TABLES/COLUMNS/SCHEMATA/STATISTICS/TABLE_CONSTRAINTS/KEY_COLUMN_USAGE/VIEWS/ROUTINES）；TABLE_COMMENT 来自存储的 CREATE TABLE 注释、TABLE_OWNER 为 NULL，TABLE_ROWS 为 NULL；LIKE 使用 %、_ 和反斜杠转义，views 合成空视图，routines 只列本会话注册的 SQL 函数；目录从本地 catalog 刷新并受 100,000 行/64 MiB 限制，不暴露私有 SQLite catalog。"
         },
         {
           "name": "表模型与 DDL",
