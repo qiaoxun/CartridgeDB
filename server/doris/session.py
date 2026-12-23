@@ -325,6 +325,35 @@ _SYSTEM_TABLES: dict[str, TableMetadata] = {
             ("REFERENCED_COLUMN_NAME", "VARCHAR(128)"))],
         "key_columns": [], "create_sql": "",
     },
+    "views": {
+        "name": "VIEWS",
+        "physical": "_doris_info_views",
+        "columns": [_system_column(name, kind) for name, kind in (
+            ("TABLE_CATALOG", "VARCHAR(64)"), ("TABLE_SCHEMA", "VARCHAR(128)"),
+            ("TABLE_NAME", "VARCHAR(128)"), ("VIEW_DEFINITION", "VARCHAR(65535)"),
+            ("CHECK_OPTION", "VARCHAR(8)"), ("IS_UPDATABLE", "VARCHAR(3)"),
+            ("DEFINER", "VARCHAR(288)"), ("SECURITY_TYPE", "VARCHAR(7)"),
+            ("CHARACTER_SET_CLIENT", "VARCHAR(32)"),
+            ("COLLATION_CONNECTION", "VARCHAR(32)"))],
+        "key_columns": [], "create_sql": "",
+    },
+    "routines": {
+        "name": "ROUTINES",
+        "physical": "_doris_info_routines",
+        "columns": [_system_column(name, kind) for name, kind in (
+            ("ROUTINE_CATALOG", "VARCHAR(64)"), ("ROUTINE_SCHEMA", "VARCHAR(128)"),
+            ("ROUTINE_NAME", "VARCHAR(128)"), ("ROUTINE_TYPE", "VARCHAR(16)"),
+            ("DATA_TYPE", "VARCHAR(32)"),
+            ("CHARACTER_MAXIMUM_LENGTH", "BIGINT"),
+            ("NUMERIC_PRECISION", "BIGINT"), ("NUMERIC_SCALE", "BIGINT"),
+            ("IS_DETERMINISTIC", "VARCHAR(3)"),
+            ("SQL_DATA_ACCESS", "VARCHAR(16)"),
+            ("ROUTINE_DEFINITION", "VARCHAR(65535)"),
+            ("SECURITY_TYPE", "VARCHAR(7)"), ("CREATED", "DATETIME"),
+            ("LAST_ALTERED", "DATETIME"), ("SQL_MODE", "VARCHAR(1024)"),
+            ("ROUTINE_COMMENT", "VARCHAR(1024)"), ("DEFINER", "VARCHAR(288)"))],
+        "key_columns": [], "create_sql": "",
+    },
 }
 
 _SCHEMA_CATALOG = "def"
@@ -344,44 +373,45 @@ class DorisSession:
         self.database: str | None = None
         self.autocommit = True
         self.last_insert_id = 0
-        conn.create_function("DATABASE", 0, lambda: self.database)
-        conn.create_function("LAST_INSERT_ID", 0, lambda: self.last_insert_id)
-        conn.create_function("VERSION", 0, lambda: "DorisCompat v1 (SQLiteAnything)")
-        conn.create_function("LENGTH", 1, doris_length)
-        conn.create_function("LEFT", 2, left)
-        conn.create_function("RIGHT", 2, right)
-        conn.create_function("MURMUR_HASH3_64", -1, murmur_hash3_64)
-        conn.create_function("NOW", 0, self._current_timestamp)
-        conn.create_function("CURRENT_TIMESTAMP", 0, self._current_timestamp)
-        conn.create_function("DORIS_CURRENT_TIMESTAMP", 0, self._current_timestamp)
-        conn.create_function(
+        self._registered_functions: set[str] = set()
+        self._register_function("DATABASE", 0, lambda: self.database)
+        self._register_function("LAST_INSERT_ID", 0, lambda: self.last_insert_id)
+        self._register_function("VERSION", 0, lambda: "DorisCompat v1 (SQLiteAnything)")
+        self._register_function("LENGTH", 1, doris_length)
+        self._register_function("LEFT", 2, left)
+        self._register_function("RIGHT", 2, right)
+        self._register_function("MURMUR_HASH3_64", -1, murmur_hash3_64)
+        self._register_function("NOW", 0, self._current_timestamp)
+        self._register_function("CURRENT_TIMESTAMP", 0, self._current_timestamp)
+        self._register_function("DORIS_CURRENT_TIMESTAMP", 0, self._current_timestamp)
+        self._register_function(
             "FROM_UNIXTIME", -1,
             lambda *args: _from_unixtime(
                 args[0] if args else None,
                 args[1] if len(args) > 1 else None, self._timezone)
             if len(args) <= 2 else None)
-        conn.create_function(
+        self._register_function(
             "TIMESTAMPDIFF", 3,
             lambda unit, start, end: _timestamp_diff(
                 unit, start, end, self._timezone))
-        conn.create_function(
+        self._register_function(
             "TIMESTAMPADD", 3,
             lambda unit, amount, value: _timestamp_add(
                 unit, amount, value, self._timezone))
-        conn.create_function(
+        self._register_function(
             "DATE_TRUNC", 2,
             lambda value, unit: _date_trunc(value, unit, self._timezone))
-        conn.create_function("ARRAY_CONTAINS", 2, _array_contains)
-        conn.create_function("ARRAY_LENGTH", 1, _array_length)
-        conn.create_function("SIZE", 1, _size)
-        conn.create_function("JSON_EXTRACT", 2, _json_extract)
-        conn.create_function("GET_JSON_INT", 2, _get_json_int)
-        conn.create_function("GET_JSON_STRING", 2, _get_json_string)
-        conn.create_aggregate("DORIS_DECIMAL_SUM", 1, _DecimalSum)
-        conn.create_aggregate("DORIS_DECIMAL_AVG", 1, _DecimalAverage)
+        self._register_function("ARRAY_CONTAINS", 2, _array_contains)
+        self._register_function("ARRAY_LENGTH", 1, _array_length)
+        self._register_function("SIZE", 1, _size)
+        self._register_function("JSON_EXTRACT", 2, _json_extract)
+        self._register_function("GET_JSON_INT", 2, _get_json_int)
+        self._register_function("GET_JSON_STRING", 2, _get_json_string)
+        self._register_aggregate("DORIS_DECIMAL_SUM", 1, _DecimalSum)
+        self._register_aggregate("DORIS_DECIMAL_AVG", 1, _DecimalAverage)
         conn.create_collation("DORIS_DECIMAL", _decimal_compare)
         conn.create_collation("DORIS_LARGEINT", _largeint_compare)
-        conn.create_function("DORIS_LARGEINT_VALID", 1, _largeint_valid,
+        self._register_function("DORIS_LARGEINT_VALID", 1, _largeint_valid,
                              deterministic=True)
         collations = {
             "TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "SCHEMA_NAME",
@@ -500,6 +530,11 @@ class DorisSession:
                     column["default"], "YES" if column["nullable"] else "NO",
                     data_type, type_name, column.get("comment", ""), ""))
 
+        for routine_name in sorted(self._registered_functions):
+            append("routines", (
+                _SCHEMA_CATALOG, INFORMATION_SCHEMA, routine_name, "FUNCTION",
+                *(None for _ in range(13))))
+
         for database in self.catalog.iter_databases():
             for table in self.catalog.iter_tables(database):
                 append("tables", (database, table["name"], "BASE TABLE", "OLAP", None))
@@ -589,6 +624,14 @@ class DorisSession:
             direction, None, None, None,
             "YES" if column is None or column["nullable"] else "NO",
             "BTREE", "", "", "YES", None)
+
+    def _register_function(self, name: str, *args, **kwargs) -> None:
+        self.conn.create_function(name, *args, **kwargs)
+        self._registered_functions.add(name.upper())
+
+    def _register_aggregate(self, name: str, *args) -> None:
+        self.conn.create_aggregate(name, *args)
+        self._registered_functions.add(name.upper())
 
     def _current_timestamp(self) -> str:
         moment = self._statement_now or _utc_now().astimezone(self._timezone)

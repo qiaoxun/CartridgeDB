@@ -249,6 +249,96 @@ class DorisMetadataTest(unittest.TestCase):
             "SELECT SCHEMA_NAME FROM information_schema.schemata "
             "WHERE SCHEMA_NAME = 'archive'").rows, [])
 
+    def test_show_database_and_table_like_filters_are_escaped_and_ordered(self) -> None:
+        self.session.execute("CREATE DATABASE archive")
+        self.session.execute("CREATE DATABASE analytical")
+        self.assertEqual(self.session.execute(
+            "SHOW DATABASES LIKE 'ANAL%' ").rows, [("analytical",), ("analytics",)])
+
+        self.session.execute(
+            "CREATE TABLE event_1 (id INT) DUPLICATE KEY(id)")
+        self.session.execute(
+            "CREATE TABLE `event%` (id INT) DUPLICATE KEY(id)")
+        self.assertEqual(self.session.execute(
+            "SHOW TABLES LIKE 'eve_t%' ").rows, [("event%",), ("event_1",), ("events",)])
+        self.assertEqual(self.session.execute(
+            r"SHOW TABLES LIKE 'event\\_%'").rows, [("event_1",)])
+        self.assertEqual(self.session.execute(
+            r"SHOW TABLES LIKE 'event\\%' ").rows, [("event%",)])
+        self.assertEqual(self.session.execute(
+            "SHOW TABLES IN analytics LIKE 'events'").rows, [("events",)])
+
+    def test_full_tables_and_status_report_local_table_kinds_and_shapes(self) -> None:
+        self.session.execute(
+            "CREATE TABLE status_table (id INT NOT NULL) UNIQUE KEY(id)")
+        full = self.session.execute("SHOW FULL TABLES FROM analytics")
+        self.assertEqual(full.columns, ["Tables_in_analytics", "Table_type"])
+        self.assertEqual(full.column_types, ["VARCHAR", "VARCHAR"])
+        self.assertEqual(full.rows, [
+            ("events", "BASE TABLE"), ("status_table", "BASE TABLE")])
+
+        status = self.session.execute("SHOW TABLE STATUS LIKE 'status%'")
+        self.assertEqual(status.columns, [
+            "Name", "Engine", "Version", "Row_format", "Rows", "Avg_row_length",
+            "Data_length", "Max_data_length", "Index_length", "Data_free",
+            "Auto_increment", "Create_time", "Update_time", "Check_time",
+            "Collation", "Checksum", "Create_options", "Comment"])
+        self.assertEqual(status.column_types, [
+            "VARCHAR", "VARCHAR", "INT", "VARCHAR", "BIGINT", "BIGINT",
+            "BIGINT", "BIGINT", "BIGINT", "BIGINT", "BIGINT", "DATETIME",
+            "DATETIME", "DATETIME", "VARCHAR", "BIGINT", "VARCHAR", "VARCHAR"])
+        self.assertEqual(status.rows, [(
+            "status_table", "OLAP", 10, "Dynamic", None, None, None, None,
+            None, None, None, None, None, None, "utf8mb4_general_ci", None,
+            "", "")])
+        status_from = self.session.execute(
+            "SHOW TABLE STATUS IN analytics LIKE 'status%'")
+        self.assertEqual(status_from.rows, status.rows)
+        byte_bounded = self.session.execute("SHOW TABLE STATUS", max_bytes=0)
+        self.assertEqual(byte_bounded.rows, [])
+        self.assertTrue(byte_bounded.truncated)
+
+    def test_information_schema_views_and_registered_routines_are_bounded_metadata(self) -> None:
+        views = self.session.execute(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION "
+            "FROM information_schema.views")
+        self.assertEqual(views.rows, [])
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_TYPE FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'VIEWS'").rows,
+            [("SYSTEM VIEW",)])
+        routines = self.session.execute(
+            "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE "
+            "FROM information_schema.routines ORDER BY ROUTINE_NAME")
+        self.assertEqual(routines.rows, [
+            ("information_schema", name, "FUNCTION") for name in sorted((
+                "ARRAY_CONTAINS", "ARRAY_LENGTH", "CURRENT_TIMESTAMP", "DATABASE",
+                "DATE_TRUNC", "DORIS_CURRENT_TIMESTAMP", "DORIS_DECIMAL_AVG",
+                "DORIS_DECIMAL_SUM", "DORIS_LARGEINT_VALID", "FROM_UNIXTIME",
+                "GET_JSON_INT", "GET_JSON_STRING", "JSON_EXTRACT", "LAST_INSERT_ID",
+                "LEFT", "LENGTH", "MURMUR_HASH3_64", "NOW", "RIGHT", "SIZE",
+                "TIMESTAMPADD", "TIMESTAMPDIFF", "VERSION"))])
+        bounded = self.session.execute(
+            "SHOW TABLE STATUS", max_rows=0)
+        self.assertEqual(bounded.rows, [])
+        self.assertTrue(bounded.truncated)
+        metadata = self.session.execute(
+            "SELECT TABLE_NAME FROM information_schema.tables ORDER BY TABLE_NAME",
+            max_rows=8)
+        self.assertEqual(len(metadata.rows), 8)
+        self.assertTrue(metadata.truncated)
+
+    def test_show_filters_and_full_forms_reject_invalid_syntax(self) -> None:
+        for statement in (
+                "SHOW DATABASES LIKE 1",
+                "SHOW DATABASES LIKE 'a%' WHERE 1=1",
+                "SHOW TABLES FROM analytics LIKE 'x' EXTRA",
+                "SHOW FULL TABLES WHERE 1=1",
+                "SHOW TABLE STATUS LIKE 4",
+                "SHOW TABLE STATUS FROM analytics EXTRA"):
+            with self.subTest(statement=statement), self.assertRaises(DorisError):
+                self.session.execute(statement)
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

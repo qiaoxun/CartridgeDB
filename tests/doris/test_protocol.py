@@ -88,6 +88,98 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_bounded_show_and_information_schema_metadata_over_protocol(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.query("CREATE DATABASE archive")
+                client.query("CREATE DATABASE analytical")
+                client.init_db("analytics")
+                client.query("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
+                client.query("CREATE TABLE event_1 (id INT) DUPLICATE KEY(id)")
+                client.query("CREATE TABLE `event%` (id INT) DUPLICATE KEY(id)")
+
+                self.assertEqual(client.query("SHOW DATABASES LIKE 'ANAL%'").rows,
+                                 [["analytical"], ["analytics"]])
+                self.assertEqual(client.query("SHOW TABLES LIKE 'eve_t%'").rows,
+                                 [["event%"], ["event_1"], ["events"]])
+                self.assertEqual(client.query(r"SHOW TABLES LIKE 'event\\_%'").rows,
+                                 [["event_1"]])
+                self.assertEqual(client.query(r"SHOW TABLES LIKE 'event\\%'").rows,
+                                 [["event%"]])
+
+                full = client.query("SHOW FULL TABLES IN analytics")
+                self.assertEqual(full.columns, ["Tables_in_analytics", "Table_type"])
+                self.assertEqual(full.column_types, [
+                    wire.MYSQL_TYPE_VAR_STRING, wire.MYSQL_TYPE_VAR_STRING])
+                self.assertEqual(full.rows, [
+                    ["event%", "BASE TABLE"], ["event_1", "BASE TABLE"],
+                    ["events", "BASE TABLE"]])
+
+                status = client.query("SHOW TABLE STATUS LIKE 'event%'")
+                self.assertEqual(status.columns, [
+                    "Name", "Engine", "Version", "Row_format", "Rows", "Avg_row_length",
+                    "Data_length", "Max_data_length", "Index_length", "Data_free",
+                    "Auto_increment", "Create_time", "Update_time", "Check_time",
+                    "Collation", "Checksum", "Create_options", "Comment"])
+                self.assertEqual(status.column_types, [
+                    wire.MYSQL_TYPE_VAR_STRING, wire.MYSQL_TYPE_VAR_STRING,
+                    wire.MYSQL_TYPE_LONG, wire.MYSQL_TYPE_VAR_STRING,
+                    wire.MYSQL_TYPE_LONGLONG, wire.MYSQL_TYPE_LONGLONG,
+                    wire.MYSQL_TYPE_LONGLONG, wire.MYSQL_TYPE_LONGLONG,
+                    wire.MYSQL_TYPE_LONGLONG, wire.MYSQL_TYPE_LONGLONG,
+                    wire.MYSQL_TYPE_LONGLONG, wire.MYSQL_TYPE_DATETIME,
+                    wire.MYSQL_TYPE_DATETIME, wire.MYSQL_TYPE_DATETIME,
+                    wire.MYSQL_TYPE_VAR_STRING, wire.MYSQL_TYPE_LONGLONG,
+                    wire.MYSQL_TYPE_VAR_STRING, wire.MYSQL_TYPE_VAR_STRING])
+                self.assertEqual([row[:4] for row in status.rows], [
+                    ["event%", "OLAP", "10", "Dynamic"],
+                    ["event_1", "OLAP", "10", "Dynamic"],
+                    ["events", "OLAP", "10", "Dynamic"]])
+
+                views = client.query(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION "
+                    "FROM information_schema.views")
+                self.assertEqual(views.columns, [
+                    "TABLE_SCHEMA", "TABLE_NAME", "VIEW_DEFINITION"])
+                self.assertEqual(views.column_types, [
+                    wire.MYSQL_TYPE_VAR_STRING] * 3)
+                self.assertEqual(views.rows, [])
+                system_tables = client.query(
+                    "SHOW FULL TABLES FROM information_schema")
+                self.assertTrue(system_tables.rows)
+                self.assertTrue(all(row[1] == "SYSTEM VIEW"
+                                    for row in system_tables.rows))
+                self.assertIn(["VIEWS", "SYSTEM VIEW"], system_tables.rows)
+                self.assertIn(["ROUTINES", "SYSTEM VIEW"], system_tables.rows)
+                self.assertFalse(any("_doris_" in row[0]
+                                     for row in system_tables.rows))
+                routines = client.query(
+                    "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM "
+                    "information_schema.routines ORDER BY ROUTINE_NAME")
+                self.assertEqual(routines.columns, ["ROUTINE_NAME", "ROUTINE_TYPE"])
+                self.assertEqual(routines.column_types, [
+                    wire.MYSQL_TYPE_VAR_STRING, wire.MYSQL_TYPE_VAR_STRING])
+                self.assertEqual(routines.rows[0], ["ARRAY_CONTAINS", "FUNCTION"])
+                self.assertIn(["VERSION", "FUNCTION"], routines.rows)
+                self.assertNotIn(["NOT_A_FUNCTION", "FUNCTION"], routines.rows)
+
+                with mock.patch("server.doris.core.MAX_PROTOCOL_ROWS", 1), \
+                        self.assertRaises(QueryError) as bounded:
+                    client.query("SHOW TABLE STATUS")
+                self.assertEqual(bounded.exception.code, 1406)
+                for statement in (
+                        "SHOW DATABASES LIKE 1",
+                        "SHOW FULL TABLES WHERE 1=1",
+                        "SHOW TABLE STATUS LIKE 4"):
+                    with self.subTest(statement=statement), \
+                            self.assertRaises(QueryError):
+                        client.query(statement)
+                client.ping()
+            finally:
+                client.close()
+
     def test_oversized_command_packet_is_bounded_during_receive(self) -> None:
         body = bytes(100_000)
         frame = len(body).to_bytes(3, "little") + b"\x00" + body

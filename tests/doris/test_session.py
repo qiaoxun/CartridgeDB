@@ -37,10 +37,11 @@ class DorisSessionTest(unittest.TestCase):
             self.session.execute(f"CREATE DATABASE `{boundary_name}x`")
         self.assertEqual(raised.exception.code, 1059)
 
-    def test_unsupported_show_database_filter_is_not_ignored(self) -> None:
-        with self.assertRaises(DorisError) as raised:
-            self.session.execute("SHOW DATABASES LIKE 'ana%'")
-        self.assertEqual(raised.exception.code, 1235)
+    def test_show_database_like_filter(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("CREATE DATABASE archive")
+        result = self.session.execute("SHOW DATABASES LIKE 'ana%'")
+        self.assertEqual(result.rows, [("analytics",)])
 
     def test_unique_key_insert_does_not_replace_rows_for_secondary_constraint_conflict(self) -> None:
         self.session.execute("CREATE DATABASE analytics")

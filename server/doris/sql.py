@@ -371,14 +371,26 @@ def execute(session: DorisSession, statement: str, *,
         return _use_database(session, text)
     if head == "SHOW":
         if re.match(r"(?is)^SHOW\s+DATABASES\b", text):
-            if re.match(r"(?is)^SHOW\s+DATABASES\s*$", text) is None:
-                raise DorisError("SHOW DATABASES 子句暂不支持", code=1235,
+            match = re.match(r"(?is)^SHOW\s+DATABASES\b", text)
+            assert match is not None
+            pattern = _show_like_pattern(text[match.end():])
+            if pattern is None and _skip_sql_trivia(text, match.end()) < len(text):
+                raise DorisError("SHOW DATABASES 仅支持 LIKE 字符串模式", code=1235,
                                  sqlstate="42000")
-            return _named_result(
-                "Database", session.iter_databases(), max_rows, max_bytes)
+            names = session.iter_databases()
+            if pattern is not None:
+                matches = _like_matcher(pattern)
+                names = (name for name in names if matches(name))
+            return _named_result("Database", names, max_rows, max_bytes)
+        if re.match(r"(?is)^SHOW\s+FULL\s+TABLES\b", text):
+            return _show_tables(session, text, full=True, max_rows=max_rows,
+                                max_bytes=max_bytes)
         if re.match(r"(?is)^SHOW\s+TABLES\b", text):
             return _show_tables(session, text, max_rows=max_rows,
                                 max_bytes=max_bytes)
+        if re.match(r"(?is)^SHOW\s+TABLE\s+STATUS\b", text):
+            return _show_table_status(session, text, max_rows=max_rows,
+                                      max_bytes=max_bytes)
         if re.match(r"(?is)^SHOW\s+(?:INDEX|INDEXES|KEYS)\b", text):
             return _show_indexes(session, text, max_rows=max_rows,
                                  max_bytes=max_bytes)
@@ -564,28 +576,146 @@ def _named_result(name: str, values, max_rows: int | None,
     return Result([name], rows)
 
 
-def _show_tables(session: DorisSession, statement: str, *,
+def _show_like_pattern(rest: str) -> str | None:
+    position = _skip_sql_trivia(rest, 0)
+    if position >= len(rest):
+        return None
+    match = re.match(r"(?is)^LIKE\b", rest[position:])
+    if match is None:
+        return None
+    tokens = _tokens(rest[position + match.end():])
+    if len(tokens) != 1 or tokens[0].kind != "string":
+        raise DorisError("SHOW LIKE 仅支持字符串字面量模式", code=1064,
+                         sqlstate="42000")
+    return tokens[0].value
+
+
+def _like_matcher(pattern: str):
+    expression = [r"\A"]
+    minimum_length = 0
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            index += 1
+            literal = pattern[index] if index < len(pattern) else "\\"
+            expression.append(re.escape(literal))
+            minimum_length += 1
+        elif char == "%":
+            if not expression or expression[-1] != ".*":
+                expression.append(".*")
+        elif char == "_":
+            expression.append(".")
+            minimum_length += 1
+        else:
+            expression.append(re.escape(char))
+            minimum_length += 1
+        if minimum_length > 256:
+            return lambda _value: False
+        index += 1
+    expression.append(r"\Z")
+    compiled = re.compile("".join(expression), re.IGNORECASE | re.DOTALL)
+    return lambda value: compiled.fullmatch(value) is not None
+
+
+def _show_target(rest: str, default_database: str | None
+                 ) -> tuple[str | None, str | None]:
+    position = _skip_sql_trivia(rest, 0)
+    database = default_database
+    from_match = re.match(r"(?is)^(?:FROM|IN)\b\s*", rest[position:])
+    if from_match is not None:
+        database, end = _read_identifier(rest, position + from_match.end())
+        rest = rest[end:]
+    pattern = _show_like_pattern(rest)
+    if pattern is None and _skip_sql_trivia(rest, 0) < len(rest):
+        raise DorisError("SHOW 表查询仅支持 FROM/IN 和 LIKE", code=1235,
+                         sqlstate="42000")
+    return database, pattern
+
+
+def _show_tables(session: DorisSession, statement: str, *, full: bool = False,
                  max_rows: int | None = None,
                  max_bytes: int | None = None) -> Result:
-    match = re.match(r"(?is)^SHOW\s+TABLES\b", statement)
-    rest = statement[match.end():].strip()
-    database = session.database
-    if rest:
-        from_match = re.match(r"(?is)^(?:FROM|IN)\s+", rest)
-        if not from_match:
-            raise DorisError("SHOW TABLES 只支持 FROM 数据库", code=1235,
-                             sqlstate="42000")
-        database, end = _read_identifier(rest, from_match.end())
-        if rest[end:].strip():
-            raise DorisError("SHOW TABLES 后有不支持的选项", code=1235,
-                             sqlstate="42000")
+    prefix = (r"(?is)^SHOW\s+FULL\s+TABLES\b" if full
+              else r"(?is)^SHOW\s+TABLES\b")
+    match = re.match(prefix, statement)
+    assert match is not None
+    database, pattern = _show_target(statement[match.end():], session.database)
     database = _selected_database(session, database)
     if (database.casefold() != INFORMATION_SCHEMA
             and not session.catalog.has_database(database)):
         raise DorisError(f"未知数据库：{database}", code=1049, sqlstate="42000")
-    return _named_result(
-        f"Tables_in_{database}", session.iter_table_names(database),
-        max_rows, max_bytes)
+    names = session.iter_table_names(database)
+    if pattern is not None:
+        matches = _like_matcher(pattern)
+        names = (name for name in names if matches(name))
+    if not full:
+        return _named_result(f"Tables_in_{database}", names, max_rows, max_bytes)
+    rows = ((name, "SYSTEM VIEW" if database.casefold() == INFORMATION_SCHEMA
+             else "BASE TABLE") for name in names)
+    return _bounded_rows_result(
+        [f"Tables_in_{database}", "Table_type"], rows,
+        ["VARCHAR", "VARCHAR"], max_rows, max_bytes)
+
+
+def _show_table_status(session: DorisSession, statement: str, *,
+                       max_rows: int | None = None,
+                       max_bytes: int | None = None) -> Result:
+    match = re.match(r"(?is)^SHOW\s+TABLE\s+STATUS\b", statement)
+    assert match is not None
+    database, pattern = _show_target(statement[match.end():], session.database)
+    database = _selected_database(session, database)
+    if (database.casefold() != INFORMATION_SCHEMA
+            and not session.catalog.has_database(database)):
+        raise DorisError(f"未知数据库：{database}", code=1049, sqlstate="42000")
+    names = session.iter_table_names(database)
+    if pattern is not None:
+        matches = _like_matcher(pattern)
+        names = (name for name in names if matches(name))
+
+    def rows():
+        for name in names:
+            record = session.table_record(database, name)
+            if record is None:
+                continue
+            system_view = database.casefold() == INFORMATION_SCHEMA
+            auto_column = next((column for column in record["columns"]
+                                if column.get("auto_increment")), None)
+            next_auto_increment = (
+                session.catalog.auto_increment_high_watermark(record["physical"]) + 1
+                if auto_column is not None and not system_view else None)
+            yield (
+                name, "SYSTEM" if system_view else "OLAP", 10, "Dynamic",
+                None, None, None, None, None, None, next_auto_increment,
+                None, None, None, "utf8mb4_general_ci", None, "",
+                _table_comment(record["create_sql"]) or "")
+
+    columns = [
+        "Name", "Engine", "Version", "Row_format", "Rows", "Avg_row_length",
+        "Data_length", "Max_data_length", "Index_length", "Data_free",
+        "Auto_increment", "Create_time", "Update_time", "Check_time",
+        "Collation", "Checksum", "Create_options", "Comment"]
+    types = [
+        "VARCHAR", "VARCHAR", "INT", "VARCHAR", "BIGINT", "BIGINT", "BIGINT",
+        "BIGINT", "BIGINT", "BIGINT", "BIGINT", "DATETIME", "DATETIME",
+        "DATETIME", "VARCHAR", "BIGINT", "VARCHAR", "VARCHAR"]
+    return _bounded_rows_result(columns, rows(), types, max_rows, max_bytes)
+
+
+def _bounded_rows_result(columns: list[str], rows, column_types: list[str],
+                         max_rows: int | None, max_bytes: int | None) -> Result:
+    results = []
+    size = 0
+    truncated = False
+    for row in rows:
+        row_size = sum(_value_size(value) for value in row)
+        if ((max_rows is not None and len(results) >= max_rows)
+                or (max_bytes is not None and size + row_size > max_bytes)):
+            truncated = True
+            break
+        results.append(row)
+        size += row_size
+    return Result(columns, results, truncated=truncated, column_types=column_types)
 
 
 def _show_columns(session: DorisSession, statement: str) -> Result:

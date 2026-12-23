@@ -211,14 +211,16 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 5.1 Expand metadata surfaces
 
-- [ ] Add remaining dbt-doris/mysql_async metadata tables and columns (views, functions, catalogs, and broader SHOW filters are not in this first slice).
+- [ ] Add remaining dbt-doris/mysql_async metadata tables and columns (catalogs and broader metadata discovery remain open).
 - [x] Add the bounded local `information_schema.schemata`, `statistics`, `table_constraints`, and `key_column_usage` subset from logical databases/tables/columns, UNIQUE KEY models, named local UNIQUE constraints, and representable SQLite indexes.
+- [-] Add synthetic empty `information_schema.views` and `information_schema.routines` populated only from functions registered by the current DorisSession.
 - [x] Add `SHOW INDEX/INDEXES/KEYS FROM [database.]table` with deterministic local index ordering; omit SQLite expression/partial indexes and private catalog objects.
-- [x] Keep the metadata snapshot within existing 100,000-row / 64-MiB limits, report uncounted `TABLE_ROWS` as NULL, and refresh after schema/table create, rename, constraint change, and drop.
-- [ ] Add remaining required `SHOW` variants and filters with deterministic ordering.
-- [ ] Keep all other metadata synchronized after ALTER, CTAS, rename, and drop.
+- [-] Add bounded `SHOW DATABASES LIKE`, `SHOW TABLES [FROM|IN db] LIKE`, `SHOW FULL TABLES`, and `SHOW TABLE STATUS`; LIKE uses `%`, `_`, and MySQL backslash escaping.
+- [-] Keep the expanded metadata snapshot within existing 100,000-row / 64-MiB limits, report uncounted `TABLE_ROWS` as NULL, and refresh after schema/table create, rename, constraint change, and drop.
+- [ ] Add other remaining `SHOW` variants and filters outside this bounded slice.
+- [-] Verify expanded local metadata remains synchronized after ALTER, CTAS, rename, and drop; CREATE VIEW remains unsupported and `information_schema.views` stays empty.
 
-**First-slice boundary:** `DUPLICATE KEY` is not presented as a unique index. Doris `UNIQUE KEY` is represented as a local `PRIMARY` metadata key, not as a claim about Doris physical indexes or distributed behavior. Snapshot tests cover local catalog changes only; broader dbt metadata discovery remains open.
+**First-slice boundary:** `DUPLICATE KEY` is not presented as a unique index. Doris `UNIQUE KEY` is represented as a local `PRIMARY` metadata key, not as a claim about Doris physical indexes or distributed behavior. `information_schema.views` is a synthetic empty view. `information_schema.routines` lists functions registered by the current DorisSession without claiming routine bodies or signature metadata. Snapshot tests cover local catalog changes only; broader dbt metadata discovery remains open. The new slice is implemented and tested in the working tree; review/commit remain pending because this task explicitly forbids committing.
 
 ### 5.2 dbt-doris adapter compatibility
 
