@@ -369,6 +369,18 @@ class DorisSQLLimitTest(unittest.TestCase):
             self.assertEqual(by_bytes.rows, [(1,)])
             self.assertTrue(by_bytes.truncated)
 
+            compound = (
+                "SELECT id FROM values_table UNION ALL "
+                "SELECT id FROM values_table ORDER BY id")
+            compound_by_rows = session.execute(
+                compound, max_rows=1, timeout=None)
+            self.assertEqual(compound_by_rows.rows, [(1,)])
+            self.assertTrue(compound_by_rows.truncated)
+            compound_by_bytes = session.execute(
+                compound, max_bytes=10, timeout=None)
+            self.assertEqual(compound_by_bytes.rows, [(1,)])
+            self.assertTrue(compound_by_bytes.truncated)
+
             session.execute(
                 "CREATE TABLE slow_values (id INT) DUPLICATE KEY(id)")
             physical = session.catalog.table("nested_budget", "slow_values")["physical"]
@@ -376,9 +388,8 @@ class DorisSQLLimitTest(unittest.TestCase):
                 f'INSERT INTO "{physical}" VALUES (?)',
                 ((value,) for value in range(1000)))
             expensive = (
-                "SELECT COUNT(*) FROM "
-                "(SELECT left_side.id FROM slow_values AS left_side "
-                "CROSS JOIN slow_values AS right_side) AS nested")
+                "SELECT left_side.id FROM slow_values AS left_side "
+                "CROSS JOIN slow_values AS right_side UNION SELECT -1")
             with self.assertRaises(DorisError) as timed_out:
                 session.execute(expensive, timeout=0.0)
             self.assertEqual(timed_out.exception.code, 3024)
