@@ -1914,7 +1914,10 @@ def _replace_table(session: DorisSession, database: str, table_name: str,
     assert match is not None
     source_database, source_name, position = _read_qualified_identifier(
         action, match.end())
-    selected_source = _selected_database(session, source_database)
+    selected_source = (
+        database if source_database is None
+        else _selected_database(session, source_database)
+    )
     if selected_source.casefold() != database.casefold():
         raise DorisError("REPLACE WITH TABLE 要求 source 与 target 位于同一逻辑数据库",
                          code=1235, sqlstate="42000")

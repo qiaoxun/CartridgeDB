@@ -1231,6 +1231,63 @@ class DorisDdlTest(unittest.TestCase):
         self.assertEqual(self.session.execute(
             "SELECT id, value FROM staging").rows, [(2, "source")])
 
+    def test_replace_with_table_unqualified_source_uses_target_database(self) -> None:
+        self.session.execute("CREATE DATABASE ontology")
+        self.session.execute("CREATE DATABASE ontology_dw")
+        self.session.execute("USE ontology")
+        self.session.execute(
+            "CREATE TABLE ontology.staging (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO ontology.staging VALUES (99, 'wrong-db')")
+        self.session.execute(
+            "CREATE TABLE ontology_dw.target (id INT, old_value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO ontology_dw.target VALUES (1, 'old')")
+        self.session.execute(
+            "CREATE TABLE ontology_dw.staging (id INT NOT NULL, value VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("ALTER TABLE ontology_dw.staging ADD CONSTRAINT uq_val UNIQUE (value)")
+        self.session.execute("INSERT INTO ontology_dw.staging VALUES (2, 'new')")
+        source_meta = self.session.catalog.table("ontology_dw", "staging")
+        assert source_meta is not None
+
+        self.session.execute(
+            "ALTER TABLE ontology_dw.target REPLACE WITH TABLE staging "
+            "PROPERTIES('swap' = 'False')")
+
+        target = self.session.catalog.table("ontology_dw", "target")
+        assert target is not None
+        self.assertEqual(target["key_model"], "UNIQUE")
+        self.assertEqual(target["columns"], source_meta["columns"])
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM ontology_dw.target").rows, [(2, "new")])
+        self.assertEqual(
+            [c["name"] for c in self.session.catalog.constraints("ontology_dw", "target")],
+            ["uq_val"])
+        self.assertIsNone(self.session.catalog.table("ontology_dw", "staging"))
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM ontology.staging").rows, [(99, "wrong-db")])
+
+    def test_replace_with_table_rejects_cross_database_qualified_source(self) -> None:
+        self.session.execute("CREATE DATABASE ontology")
+        self.session.execute("CREATE DATABASE ontology_dw")
+        self.session.execute("USE ontology")
+        self.session.execute(
+            "CREATE TABLE ontology_dw.target (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO ontology_dw.target VALUES (1, 'old')")
+        self.session.execute(
+            "CREATE TABLE ontology.staging (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO ontology.staging VALUES (2, 'other-db')")
+
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                "ALTER TABLE ontology_dw.target REPLACE WITH TABLE ontology.staging "
+                "PROPERTIES('swap' = 'False')")
+
+        self.assertEqual(raised.exception.code, 1235)
+        self.assertIn("同一逻辑数据库", raised.exception.message)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM ontology_dw.target").rows, [(1, "old")])
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM ontology.staging").rows, [(2, "other-db")])
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

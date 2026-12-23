@@ -229,11 +229,11 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 ### 5.2 dbt-doris adapter compatibility
 
 - [x] Accept the pinned adapter's quoted `SET NAMES 'utf8' COLLATE 'utf8_general_ci'` setup as a validated no-op; verified via the unchanged USL dbt debug connection check.
-- [ ] Capture every other startup/introspection/session SQL statement emitted by the pinned dbt-doris version.
-- [x] Support the observed same-database `ALTER TABLE [db.]target REPLACE WITH TABLE [db.]staging PROPERTIES('swap'='False')` form, with atomic source data/index/catalog/AUTO_INCREMENT transfer; reject swap, partition/tablet, and unknown-property variants.
-- [ ] Implement remaining session variables and other relation-management statements.
-- [ ] Add unchanged dbt compile/run tests for representative USL models.
-- [ ] Cover table, append incremental, Unique Key, and insert-overwrite paths.
+- [x] Capture every other startup/introspection/session SQL statement emitted by the pinned dbt-doris version for the supported `dw/dbt_ontology` run (`SET NAMES`, `set autocommit=0`, `rollback`, `information_schema.schemata`, `information_schema.tables`, CTAS with `COMMENT ''` + `PROPERTIES`, `DROP TABLE IF EXISTS`, `ALTER TABLE ... RENAME <bare>`, and `ALTER TABLE ... REPLACE WITH TABLE ... PROPERTIES('swap' = 'False')`).
+- [x] Support the observed same-database `ALTER TABLE [db.]target REPLACE WITH TABLE [db.]staging PROPERTIES('swap'='False')` form, with atomic source data/index/catalog/AUTO_INCREMENT transfer (including unqualified `staging` resolved against the target table's database); reject swap, partition/tablet, and unknown-property variants.
+- [x] Implement MySQL/Doris-style DDL implicit commit under `autocommit=0` (keeping failed DDL atomic via savepoints and DML transactional) and 4-part external snapshot column qualifiers (`catalog.schema.table.col`), plus CTAS `COMMENT '...'` and read-only external snapshot sources in local-target CTAS.
+- [x] Add unchanged `dbt run` smoke test for representative USL models (`tests/usl/run_dbt_ontology_smoke.py`): 20/20 `dw/dbt_ontology` models pass under 4 concurrent threads (`table`, `ephemeral`, `incremental/append`, 3-part `pg_salesforce` reads, plus `--full-refresh` swap on `mg_a3c48d43_customer_matching`).
+- [ ] Cover `UNIQUE KEY` and `insert_overwrite` paths end-to-end (`mg_a3c48d43_customer_identity_map` / `mg_a3c48d43_customer_object` are blocked by `WITH RECURSIVE`, `UNION DISTINCT`, `UNIX_TIMESTAMP`, `DENSE_RANK`, `FIRST_VALUE`, and `QUALIFY ROW_NUMBER()`; `e80ce2d8_ontology_user_crnws5z5pxiyi9vzihz3u1b8` also has an upstream USL SQL bug referencing `work_email` instead of `email`).
 
 ### 5.3 PostgreSQL JDBC catalog emulation
 
