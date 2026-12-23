@@ -531,6 +531,27 @@ class DorisSessionTest(unittest.TestCase):
             self.session.execute("SELECT id, label FROM destination ORDER BY id").rows,
             [(1, "new"), (2, "other")])
 
+    def test_unique_key_cte_compound_insert_select_defaults_upserts(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE target (id INT NOT NULL, domain_id VARCHAR(20) NOT NULL) "
+            "UNIQUE KEY(id)")
+        self.session.execute("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+        self.session.execute("CREATE TABLE other (id INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO target VALUES (2, 'stale')")
+        self.session.execute("INSERT INTO source VALUES (4), (5)")
+        self.session.execute("INSERT INTO other VALUES (2)")
+
+        self.session.execute(
+            "INSERT INTO target (id) WITH picked AS ("
+            "SELECT id FROM source WHERE id > 3) "
+            "SELECT id FROM picked UNION ALL SELECT id FROM other ORDER BY id LIMIT 2")
+
+        self.assertEqual(
+            self.session.execute("SELECT id, domain_id FROM target ORDER BY id").rows,
+            [(2, ""), (4, "")])
+
     def test_same_table_name_is_isolated_across_logical_databases(self) -> None:
         for database, value in (("current", "one"), ("archive", "two")):
             self.session.execute(f"CREATE DATABASE {database}")

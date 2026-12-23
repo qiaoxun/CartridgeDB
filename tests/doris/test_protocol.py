@@ -575,6 +575,33 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_unique_key_cte_compound_insert_select_preserves_parameter_order(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.query("USE analytics")
+                client.query(
+                    "CREATE TABLE target (id INT NOT NULL, domain_id VARCHAR(20) NOT NULL) "
+                    "UNIQUE KEY(id)")
+                client.query("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+                client.query("CREATE TABLE other (id INT) DUPLICATE KEY(id)")
+                client.query("INSERT INTO target VALUES (2, 'stale')")
+                client.query("INSERT INTO source VALUES (4), (5)")
+                client.query("INSERT INTO other VALUES (2)")
+
+                statement_id, count = client.prepare(
+                    "INSERT INTO target (id) WITH picked AS ("
+                    "SELECT id FROM source WHERE id > ?) "
+                    "SELECT id FROM picked UNION ALL SELECT id FROM other ORDER BY id LIMIT ?")
+                self.assertEqual(count, 2)
+                self.assertEqual(client.execute(statement_id, [3, 2]).affected, 2)
+                self.assertEqual(
+                    client.query("SELECT id, domain_id FROM target ORDER BY id").rows,
+                    [["2", ""], ["4", ""]])
+            finally:
+                client.close()
+
     def test_unselected_database_and_unknown_database_errors(self) -> None:
         with DorisServer() as server:
             client = server.connect()
@@ -1226,6 +1253,36 @@ class DorisProtocolTest(unittest.TestCase):
                 self.assertEqual(
                     client.execute(select_id, [1], send_types=False).rows,
                     [[1, "alpha"]])
+            finally:
+                client.close()
+
+    def test_prepared_insert_with_implicit_defaults_preserves_bound_parameters(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE metadata (id INT NOT NULL, domain_id VARCHAR(20) NOT NULL) "
+                    "DUPLICATE KEY(id)")
+                statement_id, count = client.prepare(
+                    "INSERT INTO metadata (id) VALUES (?)")
+                self.assertEqual(count, 1)
+                self.assertEqual(client.execute(statement_id, [1]).affected, 1)
+                select_id, count = client.prepare(
+                    "INSERT INTO metadata (id) SELECT ?")
+                self.assertEqual(count, 1)
+                self.assertEqual(client.execute(select_id, [2]).affected, 1)
+                client.query(
+                    "CREATE TABLE source (id INT, label VARCHAR(20)) DUPLICATE KEY(id)")
+                client.query("INSERT INTO source VALUES (3, 'alpha')")
+                filtered_id, count = client.prepare(
+                    "INSERT INTO metadata (id) SELECT id FROM source WHERE label LIKE ?")
+                self.assertEqual(count, 1)
+                self.assertEqual(client.execute(filtered_id, ["alpha%"]).affected, 1)
+                self.assertEqual(client.query(
+                    "SELECT id, domain_id FROM metadata ORDER BY id").rows,
+                    [["1", ""], ["2", ""], ["3", ""]])
             finally:
                 client.close()
 

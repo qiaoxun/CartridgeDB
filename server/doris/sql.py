@@ -210,16 +210,76 @@ def _cte_relation_indexes(statement: str,
             else:
                 index += 1
 
-    if tokens[0].kind != "word" or tokens[0].value.upper() != "WITH":
-        scan_query(0, len(tokens), frozenset())
+    outer_with_index = None
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "WITH"):
+            outer_with_index = index
+            break
+    if outer_with_index is not None and (
+            outer_with_index == 0
+            or (tokens[0].kind == "word" and tokens[0].value.upper() == "INSERT")):
+        scan_query(outer_with_index, len(tokens), frozenset(), required=True)
     else:
-        scan_query(0, len(tokens), frozenset(), required=True)
+        scan_query(0, len(tokens), frozenset())
     unparsed_with = next((token for index, token in enumerate(tokens)
                           if token.kind == "word" and token.value.upper() == "WITH"
                           and index not in parsed_with), None)
     if unparsed_with is not None:
         syntax_error("WITH 必须开始一条查询")
     return cte_references
+
+
+def _main_select_after_with(tokens: list[_Token], with_index: int) -> int | None:
+    """Return the main SELECT after a validated top-level WITH clause."""
+    position = with_index + 1
+    if (position < len(tokens) and tokens[position].kind == "word"
+            and tokens[position].value.upper() == "RECURSIVE"):
+        return None
+    while position < len(tokens):
+        if tokens[position].kind not in {"word", "identifier"}:
+            return None
+        position += 1
+        if position < len(tokens) and tokens[position].value == "(":
+            depth = 1
+            position += 1
+            while position < len(tokens) and depth:
+                if tokens[position].value == "(":
+                    depth += 1
+                elif tokens[position].value == ")":
+                    depth -= 1
+                position += 1
+            if depth:
+                return None
+        if (position >= len(tokens) or tokens[position].kind != "word"
+                or tokens[position].value.upper() != "AS"):
+            return None
+        position += 1
+        if position >= len(tokens) or tokens[position].value != "(":
+            return None
+        depth = 1
+        position += 1
+        while position < len(tokens) and depth:
+            if tokens[position].value == "(":
+                depth += 1
+            elif tokens[position].value == ")":
+                depth -= 1
+            position += 1
+        if depth:
+            return None
+        if position < len(tokens) and tokens[position].value == ",":
+            position += 1
+            continue
+        if (position < len(tokens) and tokens[position].kind == "word"
+                and tokens[position].value.upper() == "SELECT"):
+            return position
+        return None
+    return None
 
 
 def _validate_select_subset(head: str, tokens: list[_Token],
@@ -2862,6 +2922,8 @@ def _rewrite_mysql_async_server_variables(session: DorisSession, statement: str)
 
 def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
                               bound_parameters: bool = False) -> str:
+    if first_keyword(statement) == "INSERT":
+        statement = _rewrite_implicit_insert_defaults(session, statement)
     statement = _rewrite_mysql_async_server_variables(session, statement)
     _validate_like_patterns(statement, bound_parameters=bound_parameters)
     statement = _rewrite_memory_block_relation(session, statement)
@@ -2956,7 +3018,8 @@ def validate_prepared_insert(session: DorisSession, statement: str,
         except sqlite3.Error as exc:
             raise DorisError(str(exc), code=1064, sqlstate="42000") from None
         return
-    rewritten = _rewrite_sqlite_statement(session, text)
+    rewritten = _rewrite_sqlite_statement(
+        session, text, bound_parameters=True)
     try:
         cursor = session.conn.execute(
             f"EXPLAIN {rewritten}", (0,) * parameter_count)
@@ -2993,6 +3056,123 @@ def validate_prepared_delete(session: DorisSession, statement: str,
         cursor.close()
     except sqlite3.Error as exc:
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+
+
+def _implicit_default_expression(column: ColumnMetadata) -> str:
+    """Return the local DorisCompat default for an omitted required column."""
+    root = _type_root(column["type"])
+    if root in {"VARCHAR", "CHAR", "STRING", "TEXT", "JSON", "JSONB", "IP",
+                "IPV4", "IPV6", "VARIANT", "TIME", "TIMEV2"}:
+        return "''"
+    if root in {"TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "INT1", "INT2",
+                "INT4", "INT8", "BOOLEAN", "BOOL", "YEAR"}:
+        return "0"
+    if root in {"FLOAT", "DOUBLE", "REAL"}:
+        return "0.0"
+    if root in _DECIMAL_TYPES or root == "LARGEINT":
+        return "'0'"
+    if root in {"DATE", "DATETIME"}:
+        raise DorisError(
+            f"DorisCompat cannot infer an implicit value for required {root} column "
+            f"{column['name']}", code=1364, sqlstate="HY000")
+    raise DorisError(
+        f"DorisCompat cannot infer an implicit value for required column {column['name']} "
+        f"of type {column['type']}", code=1364, sqlstate="HY000")
+
+
+def _rewrite_implicit_insert_defaults(session: DorisSession, statement: str) -> str:
+    """Fill omitted local NOT NULL columns for explicit-list INSERT compatibility.
+
+    This deliberately applies only to explicit target lists. Explicit DEFAULT or NULL
+    expressions remain in their original positions, and auto-increment values retain
+    their dedicated allocation path.
+    """
+    tokens = _tokens(statement)
+    if (len(tokens) < 3 or tokens[0].value.upper() != "INSERT"
+            or tokens[1].kind != "word" or tokens[1].value.upper() != "INTO"):
+        return statement
+    database, table_name, position = _read_qualified_identifier(statement, tokens[1].end)
+    position = _skip_space(statement, position)
+    if position >= len(statement) or statement[position] != "(":
+        return statement
+    target_text, target_end = _parenthesized(statement, position)
+    database = _selected_database(session, database)
+    record = session.table_record(database, table_name)
+    if record is None:
+        return statement
+    target_columns = [_read_identifier(item, 0)[0] for item in _split_top_level(target_text)]
+    target_names = {name.casefold() for name in target_columns}
+    omitted = [
+        column for column in record["columns"]
+        if (not column["nullable"] and column["default"] is None
+            and not column.get("auto_increment")
+            and column["name"].casefold() not in target_names)
+    ]
+    if not omitted:
+        return statement
+    defaults = [_implicit_default_expression(column) for column in omitted]
+    expanded_target = target_text.rstrip() + ", " + ", ".join(
+        _quote(column["name"]) for column in omitted)
+    source_position = _skip_sql_trivia(statement, target_end)
+    source_tokens = _tokens(statement[source_position:])
+    depth = 0
+    source = None
+    for token in source_tokens:
+        if token.value == "(":
+            depth += 1
+            continue
+        if token.value == ")":
+            depth = max(0, depth - 1)
+            continue
+        if (depth == 0 and token.kind == "word"
+                and token.value.upper() in {"VALUES", "SELECT"}):
+            source = token
+            break
+    if source is None:
+        return statement
+    source_start = source_position + source.start
+    if source.value.upper() == "VALUES":
+        replacements: list[tuple[int, int, str]] = [(position + 1, target_end - 1, expanded_target)]
+        row_position = _skip_sql_trivia(statement, source_position + source.end)
+        while row_position < len(statement) and statement[row_position] == "(":
+            _contents, row_end = _parenthesized(statement, row_position)
+            replacements.append((row_end - 1, row_end - 1, ", " + ", ".join(defaults)))
+            row_position = _skip_sql_trivia(statement, row_end)
+            if row_position >= len(statement) or statement[row_position] != ",":
+                break
+            row_position = _skip_sql_trivia(statement, row_position + 1)
+        return _apply_replacements(statement, replacements)
+
+    all_tokens = _tokens(statement)
+    source_index = next(index for index, token in enumerate(all_tokens)
+                        if token.start == source_start)
+    select_indexes: list[int] = []
+    depth = 0
+    for index, token in enumerate(all_tokens[source_index:], source_index):
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and token.kind == "word" and token.value.upper() == "SELECT":
+            select_indexes.append(index)
+    replacements = [(position + 1, target_end - 1, expanded_target)]
+    projection_boundaries = {
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT"}
+    for select_index in select_indexes:
+        projection_end = len(statement)
+        depth = 0
+        for token in all_tokens[select_index + 1:]:
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth = max(0, depth - 1)
+            elif (depth == 0 and ((token.kind == "word"
+                                  and token.value.upper() in projection_boundaries)
+                                 or token.value == ";")):
+                projection_end = token.start
+                break
+        replacements.append((projection_end, projection_end, ", " + ", ".join(defaults)))
+    return _apply_replacements(statement, replacements)
 
 
 def _auto_increment_insert_target(
@@ -4530,20 +4710,51 @@ def _rewrite_unique_key_insert(session: DorisSession, statement: str) -> str:
         f"{_quote(column['name'])} = excluded.{_quote(column['name'])}"
         for column in record["columns"])
     clause = f" ON CONFLICT ({keys}) DO UPDATE SET {updates}"
-    select = next((token for token in tokens[2:]
-                   if token.kind == "word" and token.value.upper() == "SELECT"), None)
-    if select is not None:
+    with_index = None
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() == "WITH"):
+            with_index = index
+            break
+    if with_index is not None:
+        _cte_relation_indexes(statement, tokens)
+        select_index = _main_select_after_with(tokens, with_index)
+    else:
+        select_index = next((index for index, token in enumerate(tokens[2:], 2)
+                             if token.kind == "word" and token.value.upper() == "SELECT"),
+                            None)
+    if select_index is not None:
         depth = 0
-        has_where = False
-        where_position = None
-        for token in tokens:
-            if token.start < select.end:
-                continue
+        for token in tokens[:select_index]:
             if token.value == "(":
                 depth += 1
             elif token.value == ")":
                 depth = max(0, depth - 1)
-            elif depth == 0 and token.kind == "word":
+        select_depth = depth
+        final_select_index = select_index
+        for index, token in enumerate(tokens[select_index + 1:], select_index + 1):
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth = max(0, depth - 1)
+            elif (depth == select_depth and token.kind == "word"
+                  and token.value.upper() == "SELECT"):
+                final_select_index = index
+
+        depth = select_depth
+        has_where = False
+        where_position = None
+        for token in tokens[final_select_index + 1:]:
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth = max(0, depth - 1)
+            elif depth == select_depth and token.kind == "word":
                 keyword = token.value.upper()
                 if keyword == "WHERE":
                     has_where = True

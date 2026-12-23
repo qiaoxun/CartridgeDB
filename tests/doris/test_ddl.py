@@ -251,6 +251,84 @@ class DorisDdlTest(unittest.TestCase):
             "(link_type_id, field_name, column_name, column_type) "
             "VALUES ('owns', 'since', 'since', 'DATE')").last_insert_id, 1)
 
+    def test_implicit_defaults_fill_omitted_usl_metadata_domain_id(self) -> None:
+        self.session.execute(
+            "CREATE TABLE _meta_object_type ("
+            "object_type_id VARCHAR(255) NOT NULL, id BIGINT NOT NULL AUTO_INCREMENT, "
+            "table_name VARCHAR(255) NOT NULL, id_column VARCHAR(255) NOT NULL, "
+            "description STRING NULL, domain_id VARCHAR(255) NOT NULL) "
+            "UNIQUE KEY(object_type_id)")
+
+        # Unchanged USL init.sql shape: the explicit list omits NOT NULL domain_id.
+        result = self.session.execute(
+            "INSERT INTO _meta_object_type "
+            "(object_type_id, table_name, id_column, description) "
+            "VALUES ('plant', 'plant', 'id', NULL)")
+
+        self.assertEqual(result.last_insert_id, 1)
+        self.assertEqual(self.session.execute(
+            "SELECT object_type_id, id, domain_id FROM _meta_object_type").rows,
+            [("plant", 1, "")])
+
+    def test_implicit_defaults_cover_values_select_parameters_and_multiple_rows(self) -> None:
+        self.session.execute(
+            "CREATE TABLE defaults (id INT NOT NULL, text_value VARCHAR(20) NOT NULL, "
+            "int_value BOOLEAN NOT NULL, float_value DOUBLE NOT NULL, "
+            "decimal_value DECIMAL(10,2) NOT NULL, large_value LARGEINT NOT NULL, "
+            "nullable_value VARCHAR(20), explicit_default INT NOT NULL DEFAULT 7) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO defaults (id) VALUES (?), (?)", parameters=(1, 2))
+        self.session.execute("INSERT INTO defaults (id) SELECT 3")
+
+        self.assertEqual(self.session.execute(
+            "SELECT id, text_value, int_value, float_value, decimal_value, large_value, "
+            "nullable_value, explicit_default FROM defaults ORDER BY id").rows,
+            [(1, "", 0, 0.0, "0", "0", None, 7),
+             (2, "", 0, 0.0, "0", "0", None, 7),
+             (3, "", 0, 0.0, "0", "0", None, 7)])
+
+    def test_implicit_defaults_cover_compound_insert_select(self) -> None:
+        self.session.execute("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO source VALUES (1), (2)")
+        self.session.execute(
+            "CREATE TABLE target (id INT NOT NULL, domain_id VARCHAR(20) NOT NULL) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO target (id) SELECT id FROM source UNION ALL SELECT 3")
+        self.assertEqual(self.session.execute(
+            "SELECT id, domain_id FROM target ORDER BY id").rows,
+            [(1, ""), (2, ""), (3, "")])
+
+    def test_implicit_defaults_preserve_null_default_unique_and_transaction_behavior(self) -> None:
+        self.session.execute(
+            "CREATE TABLE settings (id INT NOT NULL, label VARCHAR(20) NOT NULL, "
+            "rank INT NOT NULL DEFAULT 7, optional VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute(
+            "INSERT INTO settings (id, label, optional) VALUES (1, 'provided', NULL)")
+        self.assertEqual(self.session.execute(
+            "SELECT id, label, rank, optional FROM settings").rows,
+            [(1, "provided", 7, None)])
+        with self.assertRaises(DorisError):
+            self.session.execute(
+                "INSERT INTO settings (id, label, optional) VALUES (3, NULL, NULL)")
+
+        self.session.execute("SET AUTOCOMMIT=0")
+        self.session.execute("INSERT INTO settings (id) VALUES (2)")
+        self.session.execute("ROLLBACK")
+        self.assertEqual(self.session.execute("SELECT id FROM settings ORDER BY id").rows, [(1,)])
+
+    def test_implicit_defaults_reject_omitted_date_before_any_row_changes(self) -> None:
+        self.session.execute(
+            "CREATE TABLE dated (id INT NOT NULL, created_at DATETIME NOT NULL, "
+            "label VARCHAR(20) NOT NULL) DUPLICATE KEY(id)")
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute("INSERT INTO dated (id) VALUES (1), (2)")
+
+        self.assertEqual(raised.exception.code, 1364)
+        self.assertIn("created_at", raised.exception.message)
+        self.assertEqual(self.session.execute("SELECT * FROM dated").rows, [])
+
     def test_column_rename_updates_preserved_partition_and_distribution_columns(self) -> None:
         self.session.execute(
             "CREATE TABLE daily (id INT, day DATE) DUPLICATE KEY(id) "
