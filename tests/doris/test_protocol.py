@@ -1819,6 +1819,75 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_mysql_async_server_variable_protocol_metadata(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                result = client.query(
+                    "SELECT @@socket AS socket_path, @@session.max_allowed_packet AS packet, "
+                    "@@global.wait_timeout AS timeout")
+                self.assertEqual(result.rows, [[None, str(16 * 1024 * 1024 - 1024), "28800"]])
+                self.assertEqual(result.columns, ["socket_path", "packet", "timeout"])
+                self.assertEqual(result.column_types, [
+                    wire.MYSQL_TYPE_VAR_STRING,
+                    wire.MYSQL_TYPE_LONGLONG,
+                    wire.MYSQL_TYPE_LONGLONG,
+                ])
+                statement_id, parameter_count = client.prepare(
+                    "SELECT @@socket AS socket_path, @@max_allowed_packet AS packet, "
+                    "@@wait_timeout AS timeout")
+                self.assertEqual(parameter_count, 0)
+                self.assertEqual(client.prepared_result_metadata, [
+                    ("socket_path", wire.MYSQL_TYPE_VAR_STRING),
+                    ("packet", wire.MYSQL_TYPE_LONGLONG),
+                    ("timeout", wire.MYSQL_TYPE_LONGLONG),
+                ])
+                prepared = client.execute(statement_id, [])
+                self.assertEqual(prepared.rows, [[None, 16 * 1024 * 1024 - 1024, 8 * 60 * 60]])
+                self.assertEqual(prepared.column_types, [
+                    wire.MYSQL_TYPE_VAR_STRING,
+                    wire.MYSQL_TYPE_LONGLONG,
+                    wire.MYSQL_TYPE_LONGLONG,
+                ])
+            finally:
+                client.close()
+
+    def test_mysql_async_server_variables_do_not_consume_aliases_or_order_by(self) -> None:
+        cases = [
+            ("SELECT @@socket socket_path", ["socket_path"], [[None]],
+             [wire.MYSQL_TYPE_VAR_STRING]),
+            ("SELECT @@max_allowed_packet packet, @@wait_timeout timeout",
+             ["packet", "timeout"],
+             [[str(16 * 1024 * 1024 - 1024), "28800"]],
+             [wire.MYSQL_TYPE_LONGLONG, wire.MYSQL_TYPE_LONGLONG]),
+            ("SELECT @@wait_timeout AS wait_value ORDER BY 1", ["wait_value"],
+             [["28800"]], [wire.MYSQL_TYPE_LONGLONG]),
+        ]
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                for statement, columns, direct_rows, column_types in cases:
+                    with self.subTest(protocol="direct", statement=statement):
+                        result = client.query(statement)
+                        self.assertEqual(result.columns, columns)
+                        self.assertEqual(result.rows, direct_rows)
+                        self.assertEqual(result.column_types, column_types)
+
+                    with self.subTest(protocol="prepared", statement=statement):
+                        statement_id, parameter_count = client.prepare(statement)
+                        self.assertEqual(parameter_count, 0)
+                        self.assertEqual(client.prepared_result_metadata,
+                                         list(zip(columns, column_types)))
+                        prepared = client.execute(statement_id, [])
+                        self.assertEqual(prepared.rows, [
+                            [None if value is None else int(value) if type_id
+                             == wire.MYSQL_TYPE_LONGLONG else value
+                             for value, type_id in zip(direct_rows[0], column_types)]
+                        ])
+                        self.assertEqual(prepared.column_types, column_types)
+            finally:
+                client.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

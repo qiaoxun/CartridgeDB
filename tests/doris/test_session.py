@@ -1417,6 +1417,32 @@ class DorisSessionTest(unittest.TestCase):
                 self.session.execute(statement)
             self.assertEqual(raised.exception.code, 1235)
 
+    def test_mysql_async_server_variables_are_allowlisted_and_typed(self) -> None:
+        direct = self.session.execute(
+            "SELECT @@socket, @@max_allowed_packet, @@wait_timeout")
+        self.assertEqual(direct.rows, [(None, 16 * 1024 * 1024 - 1024, 8 * 60 * 60)])
+        self.assertEqual(direct.column_types, ["VARCHAR", "BIGINT", "BIGINT"])
+
+        scoped = self.session.execute(
+            "SELECT @@session.max_allowed_packet AS packet, "
+            "@@global.wait_timeout AS timeout, @@global.socket AS path")
+        self.assertEqual(scoped.rows, [(16 * 1024 * 1024 - 1024, 8 * 60 * 60, None)])
+        self.assertEqual(scoped.columns, ["packet", "timeout", "path"])
+        self.assertEqual(scoped.column_types, ["BIGINT", "BIGINT", "VARCHAR"])
+
+        self.assertEqual(
+            self.session.execute("SELECT '@@socket' AS literal /* @@wait_timeout */").rows,
+            [("@@socket",)])
+        with self.assertRaises(DorisError) as identifier:
+            self.session.execute("SELECT `@@socket`")
+        self.assertEqual(identifier.exception.code, 1064)
+        with self.assertRaises(DorisError) as unsupported:
+            self.session.execute("SELECT @@session.sql_mode")
+        self.assertEqual(unsupported.exception.code, 1193)
+        with self.assertRaises(DorisError) as assignment:
+            self.session.execute("SET @@session.wait_timeout = 1")
+        self.assertEqual(assignment.exception.code, 1235)
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

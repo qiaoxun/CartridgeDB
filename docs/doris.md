@@ -79,6 +79,8 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 
 服务通过 MySQL 协议发送版本串 `5.7.99-DorisCompat-v1-...`，以兼容会解析数值版本前缀的 MySQL 客户端；它不表示兼容某个完整 Doris 或 MySQL 发行版。`SELECT VERSION()` 返回 DorisCompat 标识。
 
+为让未修改的 `mysql_async` 0.34.2 能完成 TCP 启动探测，DorisCompat 只支持 `@@socket`、`@@max_allowed_packet` 和 `@@wait_timeout`，并接受 `@@session.` / `@@global.` 前缀。`socket` 返回 `NULL`，避免客户端尝试 Unix socket；`max_allowed_packet` 返回 `16,776,192`，不超过 16 MiB 协议响应预算；`wait_timeout` 返回并匹配协议的 8 小时命令空闲超时。这些表达式在文本和预处理结果中保留 VARCHAR/BIGINT MySQL 列类型。字面量、注释和标识符中的 `@` 不会改写。其他 `@@` 或用户 `@` 变量，以及 `SET @@...`，明确返回错误而不会交给 SQLite。
+
 ## 2. 配置与安全
 
 默认只监听 `127.0.0.1`，默认不鉴权。Doris 配置与项目共用全局 `server.bind`；若绑定到非 loopback 地址，Doris 必须设置带非空密码的 `auth`：

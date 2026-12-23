@@ -285,7 +285,9 @@ class DorisHandler(Handler):
                                timeout=30.0, check_same_thread=False)
         conn.execute("PRAGMA busy_timeout=5000")
         return DorisSession(conn, timezone_offset=self.mw.timezone_offset,
-                            local_backend=self.mw.local_backend)
+                            local_backend=self.mw.local_backend,
+                            mysql_max_allowed_packet=MAX_RESPONSE_BYTES,
+                            mysql_wait_timeout=IDLE_COMMAND_TIMEOUT_SECONDS)
 
     def _authenticate(self, user: str, token: bytes) -> bool:
         expected = self.mw.auth

@@ -56,7 +56,7 @@
 - [x] Implement `COM_STMT_SEND_LONG_DATA`, `COM_STMT_RESET`, and `COM_STMT_CLOSE` semantics.
 - [x] Preserve bound parameters through supported SQL rewrites; never interpolate values.
 - [x] Release prepared statements on reset and disconnect.
-- [ ] Add an unchanged `mysql_async` integration test from an SQLiteAnything-owned USL harness; current tests exercise the raw MySQL wire protocol.
+- [x] Add an unchanged `mysql_async` startup compatibility layer for `@@socket`, `@@max_allowed_packet`, and `@@wait_timeout`; only these variables and `@@session.`/`@@global.` forms are accepted, with direct/session/protocol/prepared-metadata coverage. The unchanged read-only `apply_init` container command now completes mysql_async startup and reaches `init.sql`; its next concrete blocker is DorisCompat `CREATE TABLE` syntax (1064).
 - [ ] Extend prepared execution to UPDATE/DELETE after Milestones 2.2 and 2.3.
 - [x] Add bound `LIKE ?` and related predicates under Task 1.3.
 

@@ -407,6 +407,9 @@ def execute(session: DorisSession, statement: str, *,
     if head in {"DESC", "DESCRIBE"}:
         return _show_columns(session, text)
     if head == "SET":
+        if any(token.value == "@" for token in tokens):
+            raise DorisError("DorisCompat v1 不支持设置 MySQL 服务器变量", code=1235,
+                             sqlstate="42000")
         charset_name = r"(?:[A-Za-z0-9_]+|'[A-Za-z0-9_]+'|\"[A-Za-z0-9_]+\")"
         if re.fullmatch(
                 rf"(?ais)SET\s+(?:NAMES|CHARACTER\s+SET)\s+{charset_name}"
@@ -2796,8 +2799,70 @@ def _rewrite_memory_block_relation(session: DorisSession, statement: str) -> str
     return statement[:keyword.start] + f'{keyword.value} "{physical}"' + statement[closing.end:]
 
 
+
+_MYSQL_ASYNC_SERVER_VARIABLES = {
+    "socket": ("VARCHAR", "CAST(NULL AS TEXT)"),
+    "max_allowed_packet": ("BIGINT", None),
+    "wait_timeout": ("BIGINT", None),
+}
+
+
+def _mysql_async_server_variable_tokens(tokens: list[_Token], start: int) -> tuple[str, int]:
+    """Parse one ``@@[session.|global.]name`` token sequence."""
+    if (start + 2 >= len(tokens) or tokens[start].value != "@"
+            or tokens[start + 1].value != "@" or tokens[start + 2].kind != "word"
+            or tokens[start].end != tokens[start + 1].start
+            or tokens[start + 1].end != tokens[start + 2].start):
+        raise DorisError("DorisCompat v1 不支持 MySQL 用户变量或此服务器变量语法",
+                         code=1193, sqlstate="HY000")
+    end = start + 3
+    name = tokens[start + 2].value.casefold()
+    if (name in {"session", "global"} and end + 1 < len(tokens)
+            and tokens[end].value == "." and tokens[end - 1].end == tokens[end].start
+            and tokens[end].end == tokens[end + 1].start
+            and tokens[end + 1].kind == "word"):
+        name = tokens[end + 1].value.casefold()
+        end += 2
+    if name not in _MYSQL_ASYNC_SERVER_VARIABLES:
+        raise DorisError(f"Unknown system variable '{name}'", code=1193,
+                         sqlstate="HY000")
+    return name, end
+
+
+def _mysql_async_server_variable(tokens: list[_Token]) -> str | None:
+    """Return the supported ``@@`` variable name, rejecting every other @ form."""
+    if not any(token.value == "@" for token in tokens):
+        return None
+    name, end = _mysql_async_server_variable_tokens(tokens, 0)
+    if end != len(tokens):
+        raise DorisError("DorisCompat v1 不支持此 MySQL 服务器变量语法",
+                         code=1193, sqlstate="HY000")
+    return name
+
+
+def _rewrite_mysql_async_server_variables(session: DorisSession, statement: str) -> str:
+    """Rewrite the three mysql_async startup variables outside literals/comments only."""
+    tokens = _tokens(statement)
+    replacements = []
+    index = 0
+    while index < len(tokens):
+        if tokens[index].value != "@":
+            index += 1
+            continue
+        name, end = _mysql_async_server_variable_tokens(tokens, index)
+        _type_name, replacement = _MYSQL_ASYNC_SERVER_VARIABLES[name]
+        if replacement is None:
+            value = (session.mysql_max_allowed_packet
+                     if name == "max_allowed_packet" else session.mysql_wait_timeout)
+            replacement = f"CAST({value} AS INTEGER)"
+        replacements.append((tokens[index].start, tokens[end - 1].end, replacement))
+        index = end
+    return _apply_replacements(statement, replacements)
+
+
 def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
                               bound_parameters: bool = False) -> str:
+    statement = _rewrite_mysql_async_server_variables(session, statement)
     _validate_like_patterns(statement, bound_parameters=bound_parameters)
     statement = _rewrite_memory_block_relation(session, statement)
     if first_keyword(statement) == "SELECT":
@@ -4158,6 +4223,16 @@ def _infer_expression_type(expression: str, tables, aliases) -> str | None:
             break
     if not tokens:
         return None
+    if tokens[0].value == "@":
+        mysql_async_variable, end = _mysql_async_server_variable_tokens(tokens, 0)
+        if (end == len(tokens) or end + 1 == len(tokens)
+                and tokens[end].kind in {"word", "identifier"}):
+            return _MYSQL_ASYNC_SERVER_VARIABLES[mysql_async_variable][0]
+        raise DorisError("DorisCompat v1 不支持此 MySQL 服务器变量语法",
+                         code=1193, sqlstate="HY000")
+    mysql_async_variable = _mysql_async_server_variable(tokens)
+    if mysql_async_variable is not None:
+        return _MYSQL_ASYNC_SERVER_VARIABLES[mysql_async_variable][0]
     head = tokens[0].value.upper() if tokens[0].kind == "word" else ""
     if head == "CAST":
         depth = 0
