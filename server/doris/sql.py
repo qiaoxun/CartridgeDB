@@ -543,40 +543,97 @@ def _validate_set_operations(tokens: list[_Token]) -> None:
 
 
 def _validate_window_subset(tokens: list[_Token]) -> None:
-    """Allow only ROW_NUMBER with an ordered SQLite window specification."""
-    windows = [index for index, token in enumerate(tokens)
-               if token.kind == "word" and token.value.upper() == "OVER"]
-    row_number_calls = [index for index, token in enumerate(tokens)
-                        if token.kind == "word"
-                        and token.value.upper() == "ROW_NUMBER"
-                        and index + 1 < len(tokens)
-                        and tokens[index + 1].value == "("]
-    for index in row_number_calls:
-        if (index + 3 >= len(tokens) or tokens[index + 2].value != ")"
-                or tokens[index + 3].kind != "word"
-                or tokens[index + 3].value.upper() != "OVER"):
-            raise DorisError("DorisCompat v1 仅支持 ROW_NUMBER() OVER (...)",
-                             code=1235, sqlstate="42000")
-    for index in windows:
-        if (index < 3 or tokens[index - 1].value != ")"
-                or tokens[index - 2].value != "("
-                or tokens[index - 3].kind != "word"
-                or tokens[index - 3].value.upper() != "ROW_NUMBER"):
-            raise DorisError("DorisCompat v1 仅支持 ROW_NUMBER() 窗口函数",
-                             code=1235, sqlstate="42000")
-        if index + 1 >= len(tokens) or tokens[index + 1].value != "(":
-            raise DorisError("窗口定义必须使用括号", code=1235,
-                             sqlstate="42000")
+    """Allow ROW_NUMBER, DENSE_RANK, and FIRST_VALUE with ordered windows."""
+    def matching_close(open_index: int) -> int | None:
         depth = 0
-        close = None
-        for candidate in range(index + 1, len(tokens)):
+        for candidate in range(open_index, len(tokens)):
             if tokens[candidate].value == "(":
                 depth += 1
             elif tokens[candidate].value == ")":
                 depth -= 1
                 if depth == 0:
-                    close = candidate
-                    break
+                    return candidate
+        return None
+
+    def matching_open(close_index: int) -> int | None:
+        depth = 0
+        for candidate in range(close_index, -1, -1):
+            if tokens[candidate].value == ")":
+                depth += 1
+            elif tokens[candidate].value == "(":
+                depth -= 1
+                if depth == 0:
+                    return candidate
+        return None
+
+    def has_single_argument(open_index: int, close_index: int) -> bool:
+        inner = tokens[open_index + 1:close_index]
+        if not inner:
+            return False
+        depth = 0
+        for token in inner:
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth -= 1
+            elif token.value == "," and depth == 0:
+                return False
+        return True
+
+    for index, token in enumerate(tokens):
+        if token.kind != "word" or index + 1 >= len(tokens) or tokens[index + 1].value != "(":
+            continue
+        name = token.value.upper()
+        if name in {"ROW_NUMBER", "DENSE_RANK"}:
+            if (index + 3 >= len(tokens) or tokens[index + 2].value != ")"
+                    or tokens[index + 3].kind != "word"
+                    or tokens[index + 3].value.upper() != "OVER"):
+                raise DorisError(
+                    f"DorisCompat v1 仅支持 {name}() OVER (...)",
+                    code=1235, sqlstate="42000")
+        elif name == "FIRST_VALUE":
+            close = matching_close(index + 1)
+            if close is None:
+                raise DorisError("窗口函数括号不匹配", code=1064, sqlstate="42000")
+            if (close + 1 >= len(tokens) or tokens[close + 1].kind != "word"
+                    or tokens[close + 1].value.upper() != "OVER"):
+                raise DorisError(
+                    "DorisCompat v1 仅支持 FIRST_VALUE(<expr>) OVER (...)",
+                    code=1235, sqlstate="42000")
+            if not has_single_argument(index + 1, close):
+                raise DorisError(
+                    "DorisCompat v1 的 FIRST_VALUE() 仅支持单个非空参数",
+                    code=1235, sqlstate="42000")
+
+    windows = [index for index, token in enumerate(tokens)
+               if token.kind == "word" and token.value.upper() == "OVER"]
+    for index in windows:
+        if index < 3 or tokens[index - 1].value != ")":
+            raise DorisError(
+                "DorisCompat v1 仅支持 ROW_NUMBER()、DENSE_RANK()、FIRST_VALUE() 窗口函数",
+                code=1235, sqlstate="42000")
+        open_index = matching_open(index - 1)
+        if open_index is None or open_index < 1 or tokens[open_index - 1].kind != "word":
+            raise DorisError(
+                "DorisCompat v1 仅支持 ROW_NUMBER()、DENSE_RANK()、FIRST_VALUE() 窗口函数",
+                code=1235, sqlstate="42000")
+        fn_name = tokens[open_index - 1].value.upper()
+        if fn_name not in {"ROW_NUMBER", "DENSE_RANK", "FIRST_VALUE"}:
+            raise DorisError(
+                "DorisCompat v1 仅支持 ROW_NUMBER()、DENSE_RANK()、FIRST_VALUE() 窗口函数",
+                code=1235, sqlstate="42000")
+        if fn_name in {"ROW_NUMBER", "DENSE_RANK"} and open_index + 1 != index - 1:
+            raise DorisError(
+                f"DorisCompat v1 仅支持无参数 {fn_name}() OVER (...)",
+                code=1235, sqlstate="42000")
+        if fn_name == "FIRST_VALUE" and not has_single_argument(open_index, index - 1):
+            raise DorisError(
+                "DorisCompat v1 的 FIRST_VALUE() 仅支持单个非空参数",
+                code=1235, sqlstate="42000")
+        if index + 1 >= len(tokens) or tokens[index + 1].value != "(":
+            raise DorisError("窗口定义必须使用括号", code=1235,
+                             sqlstate="42000")
+        close = matching_close(index + 1)
         if close is None:
             raise DorisError("窗口定义括号不匹配", code=1064,
                              sqlstate="42000")
@@ -611,7 +668,7 @@ def _validate_window_subset(tokens: list[_Token]) -> None:
         if (not valid_order or not valid_partition
                 or partition_index is not None and partition_index > order_index):
             raise DorisError(
-                "ROW_NUMBER 窗口仅支持可选 PARTITION BY 和必需 ORDER BY",
+                f"{fn_name} 窗口仅支持可选 PARTITION BY 和必需 ORDER BY",
                 code=1235, sqlstate="42000")
 
 
@@ -2611,7 +2668,7 @@ def _apply_replacements(statement: str,
 
 def _validate_like_patterns(statement: str, *, bound_parameters: bool = False) -> None:
     tokens = _tokens(statement)
-    boundaries = {"AND", "OR", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT",
+    boundaries = {"AND", "OR", "WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT",
                   "ON", "JOIN", "FROM", "UNION", "INTERSECT", "EXCEPT"}
     allowed_following = boundaries | {"AS", "IS", "WHEN", "THEN", "ELSE", "END"}
     for index, operator in enumerate(tokens):
@@ -3204,8 +3261,359 @@ def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
     rewritten = _rewrite_complex_access(session, rewritten)
     if first_keyword(statement) == "INSERT":
         rewritten = _rewrite_unique_key_insert(session, rewritten)
-    return _rewrite_table_references(
+    rewritten = _rewrite_table_references(
         session, rewritten, {"FROM", "JOIN", "INTO"})
+    return _rewrite_qualify(rewritten)
+
+
+_QUALIFY_TAIL_KEYWORDS = frozenset({
+    "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT",
+})
+_QUALIFY_SET_KEYWORDS = frozenset({"UNION", "INTERSECT", "EXCEPT"})
+_QUALIFY_NON_ALIAS_KEYWORDS = frozenset({
+    "NULL", "TRUE", "FALSE", "END", "THEN", "ELSE", "WHEN", "CASE",
+    "AND", "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN", "EXISTS",
+    "FROM", "WHERE", "GROUP", "HAVING", "QUALIFY", "ORDER", "LIMIT",
+    "UNION", "INTERSECT", "EXCEPT", "AS", "ON", "USING", "COLLATE",
+})
+_QUALIFY_PREFIX_KEYWORDS = frozenset({
+    "AND", "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN", "GLOB", "MATCH",
+    "REGEXP", "COLLATE", "ESCAPE", "WHEN", "THEN", "ELSE", "CASE", "DISTINCT",
+    "ALL", "AS",
+})
+
+
+class _QualifyState:
+    def __init__(self, haystack: str) -> None:
+        self._lower = haystack.casefold()
+        self._counter = 0
+
+    def fresh_name(self, prefix: str) -> str:
+        while True:
+            candidate = f"_doris_qualify_{prefix}_{self._counter}"
+            self._counter += 1
+            if candidate.casefold() not in self._lower:
+                self._lower += f" {candidate.casefold()}"
+                return candidate
+
+    def fresh_helper(self) -> str:
+        while True:
+            candidate = f"_doris_qualify_{self._counter}"
+            self._counter += 1
+            if candidate.casefold() not in self._lower:
+                self._lower += f" {candidate.casefold()}"
+                return candidate
+
+
+def _qualify_needs_param_numbering(tokens: list[_Token]) -> bool:
+    """Return True if any QUALIFY predicate with `?` moves ahead of `?` in FROM..QUALIFY."""
+    def scan(start: int, end: int) -> bool:
+        index = start
+        while index < end:
+            token = tokens[index]
+            if token.value == "(":
+                depth = 1
+                close = index + 1
+                while close < end and depth > 0:
+                    if tokens[close].value == "(":
+                        depth += 1
+                    elif tokens[close].value == ")":
+                        depth -= 1
+                    close += 1
+                if scan(index + 1, close - 1):
+                    return True
+                index = close
+                continue
+            if token.kind == "word" and token.value.upper() == "SELECT":
+                depth = 0
+                from_idx = None
+                qualify_idx = None
+                cursor = index + 1
+                while cursor < end:
+                    tok = tokens[cursor]
+                    if tok.value == "(":
+                        depth += 1
+                    elif tok.value == ")":
+                        if depth == 0:
+                            break
+                        depth -= 1
+                    elif depth == 0 and tok.kind == "word":
+                        upper = tok.value.upper()
+                        if upper == "FROM" and from_idx is None:
+                            from_idx = cursor
+                        elif upper == "QUALIFY" and qualify_idx is None:
+                            qualify_idx = cursor
+                        elif (upper in _QUALIFY_SET_KEYWORDS
+                              or qualify_idx is not None
+                              and upper in _QUALIFY_TAIL_KEYWORDS):
+                            break
+                    cursor += 1
+                if qualify_idx is not None:
+                    before_start = from_idx if from_idx is not None else index + 1
+                    before_has_param = any(
+                        tok.kind == "symbol" and tok.value == "?"
+                        for tok in tokens[before_start:qualify_idx])
+                    after_has_param = any(
+                        tok.kind == "symbol" and tok.value == "?"
+                        for tok in tokens[qualify_idx + 1:cursor])
+                    if before_has_param and after_has_param:
+                        return True
+            index += 1
+        return False
+
+    return scan(0, len(tokens))
+
+
+def _number_positional_params(statement: str, tokens: list[_Token]) -> str:
+    replacements: list[tuple[int, int, str]] = []
+    param_index = 1
+    for index, token in enumerate(tokens):
+        if token.kind == "symbol" and token.value == "?":
+            if (index + 1 < len(tokens)
+                    and tokens[index + 1].kind == "word"
+                    and tokens[index + 1].value.isdigit()
+                    and tokens[index + 1].start == token.end):
+                continue
+            replacements.append((token.start, token.end, f"?{param_index}"))
+            param_index += 1
+    return _apply_replacements(statement, replacements)
+
+
+def _qualify_item_info(item_text: str) -> tuple[str, str, int | None, int | None]:
+    """Return (output_name, kind, alias_start, alias_end) for one projection item.
+
+    kind is 'explicit_as', 'implicit', 'column', or 'expr'.
+    """
+    stripped = item_text.strip()
+    if not stripped:
+        raise DorisError("QUALIFY 投影列表无效", code=1064, sqlstate="42000")
+    tokens = _tokens(item_text)
+    if not tokens:
+        raise DorisError("QUALIFY 投影列表无效", code=1064, sqlstate="42000")
+    if (len(tokens) == 1 and tokens[0].value == "*") or (
+            tokens[-1].value == "*" and len(tokens) >= 2 and tokens[-2].value == "."):
+        raise DorisError(
+            "DorisCompat v1 的 QUALIFY 暂不支持 SELECT * 投影，请显式列出列",
+            code=1235, sqlstate="42000")
+    # Check for top-level AS alias at the end.
+    depth = 0
+    for index, token in enumerate(tokens):
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth -= 1
+        elif (depth == 0 and token.kind == "word" and token.value.upper() == "AS"
+              and index > 0 and index + 2 == len(tokens)
+              and tokens[-1].kind in {"word", "identifier"}):
+            return tokens[-1].value, "explicit_as", token.start, tokens[-1].end
+    # Single identifier / column name.
+    if len(tokens) == 1 and tokens[0].kind in {"word", "identifier"}:
+        return tokens[0].value, "column", None, None
+    # Qualified column name (t.col, db.t.col, cat.db.t.col).
+    if (len(tokens) >= 3 and len(tokens) % 2 == 1
+            and all(tokens[i].kind in {"word", "identifier"} for i in range(0, len(tokens), 2))
+            and all(tokens[i].value == "." for i in range(1, len(tokens), 2))):
+        return tokens[-1].value, "column", None, None
+    # Implicit alias without AS (e.g. `NOW() ts`, `t.col alias`, `CASE ... END flag`).
+    if len(tokens) >= 2 and tokens[-1].kind in {"word", "identifier"}:
+        last = tokens[-1]
+        prev = tokens[-2]
+        if ((last.kind == "identifier"
+             or last.value.upper() not in _QUALIFY_NON_ALIAS_KEYWORDS)
+                and (prev.value == ")"
+                     or prev.kind == "string"
+                     or (prev.kind == "word"
+                         and prev.value.upper() not in _QUALIFY_PREFIX_KEYWORDS))):
+            return last.value, "implicit", last.start, last.end
+    return stripped, "expr", None, None
+
+
+def _split_qualify_projection_spans(text: str) -> list[tuple[int, int]]:
+    """Split a SELECT projection on top-level commas without tracking `<`/`>`."""
+    tokens = _tokens(text)
+    spans: list[tuple[int, int]] = []
+    start = 0
+    depth = 0
+    for token in tokens:
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth -= 1
+        elif depth == 0 and token.kind == "symbol" and token.value == ",":
+            spans.append((start, token.start))
+            start = token.end
+    spans.append((start, len(text)))
+    return spans
+
+
+def _rewrite_qualify_range(text: str, state: _QualifyState) -> str:
+    tokens = _tokens(text)
+    if not any(token.kind == "word" and token.value.upper() == "QUALIFY"
+               for token in tokens):
+        return text
+
+    # First, rewrite any parenthesized subqueries (inside-out).
+    paren_replacements: list[tuple[int, int, str]] = []
+    index = 0
+    while index < len(tokens):
+        if tokens[index].value == "(":
+            depth = 1
+            close = index + 1
+            has_qualify = False
+            while close < len(tokens) and depth > 0:
+                if tokens[close].value == "(":
+                    depth += 1
+                elif tokens[close].value == ")":
+                    depth -= 1
+                elif tokens[close].kind == "word" and tokens[close].value.upper() == "QUALIFY":
+                    has_qualify = True
+                close += 1
+            if depth == 0 and has_qualify:
+                inner_start = tokens[index].end
+                inner_end = tokens[close - 1].start
+                rewritten_inner = _rewrite_qualify_range(text[inner_start:inner_end], state)
+                if rewritten_inner != text[inner_start:inner_end]:
+                    paren_replacements.append((inner_start, inner_end, rewritten_inner))
+            index = close
+            continue
+        index += 1
+    if paren_replacements:
+        text = _apply_replacements(text, paren_replacements)
+        tokens = _tokens(text)
+        if not any(token.kind == "word" and token.value.upper() == "QUALIFY"
+                   for token in tokens):
+            return text
+
+    # Rewrite depth-0 SELECT ... QUALIFY ... branches.
+    replacements: list[tuple[int, int, str]] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.value == "(":
+            depth = 1
+            index += 1
+            while index < len(tokens) and depth > 0:
+                if tokens[index].value == "(":
+                    depth += 1
+                elif tokens[index].value == ")":
+                    depth -= 1
+                index += 1
+            continue
+        if token.kind == "word" and token.value.upper() == "SELECT":
+            select_tok = token
+            distinct_clause = ""
+            proj_tok_idx = index + 1
+            if (proj_tok_idx < len(tokens) and tokens[proj_tok_idx].kind == "word"
+                    and tokens[proj_tok_idx].value.upper() in {"DISTINCT", "ALL"}):
+                if tokens[proj_tok_idx].value.upper() == "DISTINCT":
+                    distinct_clause = "DISTINCT "
+                proj_start = tokens[proj_tok_idx].end
+                proj_tok_idx += 1
+            else:
+                proj_start = select_tok.end
+
+            depth = 0
+            from_tok = None
+            qualify_tok = None
+            qualify_tok_idx = None
+            qualify_end_idx = None
+            cursor = proj_tok_idx
+            while cursor < len(tokens):
+                tok = tokens[cursor]
+                if tok.value == "(":
+                    depth += 1
+                elif tok.value == ")":
+                    depth -= 1
+                elif depth == 0 and tok.kind == "word":
+                    upper = tok.value.upper()
+                    if upper == "FROM" and from_tok is None:
+                        from_tok = tok
+                    elif upper == "QUALIFY":
+                        if qualify_tok is not None:
+                            raise DorisError(
+                                "同一个 SELECT 查询中不能有多个 QUALIFY 子句",
+                                code=1064, sqlstate="42000")
+                        qualify_tok = tok
+                        qualify_tok_idx = cursor
+                    elif (upper in _QUALIFY_SET_KEYWORDS
+                          or qualify_tok is not None
+                          and upper in _QUALIFY_TAIL_KEYWORDS):
+                        qualify_end_idx = cursor
+                        break
+                cursor += 1
+            if qualify_tok is not None:
+                assert qualify_tok_idx is not None
+                proj_end = from_tok.start if from_tok is not None else qualify_tok.start
+                proj_text = text[proj_start:proj_end]
+                from_where = (text[from_tok.start:qualify_tok.start].rstrip()
+                              if from_tok is not None else "")
+                pred_stop_idx = (qualify_end_idx if qualify_end_idx is not None
+                                 else len(tokens))
+                if pred_stop_idx <= qualify_tok_idx + 1:
+                    raise DorisError("QUALIFY 缺少谓词表达式",
+                                     code=1064, sqlstate="42000")
+                pred_end = (tokens[qualify_end_idx].start
+                            if qualify_end_idx is not None else len(text))
+                predicate = text[qualify_tok.end:tokens[pred_stop_idx - 1].end].strip()
+                if not predicate:
+                    raise DorisError("QUALIFY 缺少谓词表达式",
+                                     code=1064, sqlstate="42000")
+
+                spans = _split_qualify_projection_spans(proj_text)
+                raw_items = [_qualify_item_info(proj_text[s:e]) for s, e in spans]
+                name_counts: dict[str, int] = {}
+                for out_name, _kind, _a_start, _a_end in raw_items:
+                    folded = out_name.casefold()
+                    name_counts[folded] = name_counts.get(folded, 0) + 1
+
+                inner_parts: list[str] = []
+                outer_parts: list[str] = []
+                for (span_start, span_end), (out_name, kind, a_start, a_end) in zip(
+                        spans, raw_items):
+                    item_text = proj_text[span_start:span_end]
+                    quoted_out = _quote(out_name)
+                    if name_counts[out_name.casefold()] > 1:
+                        internal = state.fresh_name("col")
+                        if kind in {"explicit_as", "implicit"} and a_start is not None:
+                            inner_parts.append(
+                                item_text[:a_start].rstrip() + f" AS {internal}")
+                        else:
+                            inner_parts.append(f"{item_text.strip()} AS {internal}")
+                        outer_parts.append(f"{internal} AS {quoted_out}")
+                    elif kind == "expr":
+                        inner_parts.append(f"{item_text.strip()} AS {quoted_out}")
+                        outer_parts.append(quoted_out)
+                    else:
+                        inner_parts.append(item_text.strip())
+                        outer_parts.append(quoted_out)
+
+                helper_alias = state.fresh_helper()
+                sub_alias = state.fresh_name("sub")
+                from_prefix = f" {from_where}" if from_where else ""
+                rewritten_select = (
+                    f"SELECT {distinct_clause}{', '.join(outer_parts)} "
+                    f"FROM (SELECT {', '.join(inner_parts)}, ({predicate}\n) AS {helper_alias}"
+                    f"{from_prefix}) AS {sub_alias} "
+                    f"WHERE {helper_alias}"
+                )
+                if qualify_end_idx is not None:
+                    # Keep trailing whitespace between SELECT...QUALIFY and ORDER/LIMIT/UNION.
+                    rewritten_select += " "
+                replacements.append((select_tok.start, pred_end, rewritten_select))
+            index = cursor
+            continue
+        index += 1
+    return _apply_replacements(text, replacements)
+
+
+def _rewrite_qualify(statement: str) -> str:
+    tokens = _tokens(statement)
+    if not any(token.kind == "word" and token.value.upper() == "QUALIFY"
+               for token in tokens):
+        return statement
+    if _qualify_needs_param_numbering(tokens):
+        statement = _number_positional_params(statement, tokens)
+    return _rewrite_qualify_range(statement, _QualifyState(statement))
 
 
 def describe_select(session: DorisSession, statement: str,
@@ -4600,7 +5008,8 @@ def _infer_projection_types(session: DorisSession, statement: str,
                     and tokens[alias_index].kind in {"word", "identifier"}
                     and tokens[alias_index].value.upper() not in {
                         "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL",
-                        "INNER", "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT"}):
+                        "INNER", "CROSS", "GROUP", "ORDER", "HAVING", "QUALIFY",
+                        "LIMIT"}):
                 alias = tokens[alias_index].value
             aliases[alias.casefold()] = record
     inferred = []
@@ -4683,8 +5092,67 @@ def _infer_expression_type(expression: str, tables, aliases) -> str | None:
         return "BLOB"
     if head == "X" and len(tokens) == 2 and tokens[1].kind == "string":
         return "BLOB"
-    if head == "ROW_NUMBER":
+    if head in {"ROW_NUMBER", "DENSE_RANK"}:
         return "BIGINT"
+    if head == "FIRST_VALUE":
+        if len(tokens) > 1 and tokens[1].value == "(":
+            arguments, _ = _parenthesized(expression, tokens[1].start)
+            if arguments:
+                parts = _split_top_level(arguments)
+                if len(parts) == 1 and parts[0].strip():
+                    return _infer_expression_type(parts[0].strip(), tables, aliases)
+        return None
+    if head == "GREATEST":
+        if len(tokens) > 1 and tokens[1].value == "(":
+            arguments, _ = _parenthesized(expression, tokens[1].start)
+            if arguments:
+                arg_types = [
+                    _infer_expression_type(part.strip(), tables, aliases)
+                    for part in _split_top_level(arguments)
+                    if part.strip()]
+                if arg_types and all(arg_types):
+                    roots = [_type_root(item) for item in arg_types]
+                    int_roots = {"TINYINT", "SMALLINT", "INT", "INTEGER",
+                                 "BIGINT", "INT1", "INT2", "INT4", "INT8"}
+                    float_roots = {"FLOAT", "DOUBLE", "REAL"}
+                    str_roots = {"CHAR", "VARCHAR", "STRING", "TEXT"}
+                    if all(root in _DECIMAL_TYPES for root in roots):
+                        shapes = []
+                        for item in arg_types:
+                            match = re.fullmatch(
+                                r"(?is)[A-Z0-9_]+\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)",
+                                item.strip())
+                            if match is None:
+                                shapes = []
+                                break
+                            precision = int(match.group(1))
+                            scale = int(match.group(2) or "0")
+                            shapes.append((precision, scale))
+                        if shapes:
+                            max_int = max(p - s for p, s in shapes)
+                            max_scale = max(s for _p, s in shapes)
+                            merged_p = max_int + max_scale
+                            if merged_p <= 38:
+                                return f"DECIMAL({merged_p}, {max_scale})"
+                            return None
+                        if len({item.strip().upper() for item in arg_types}) == 1:
+                            return arg_types[0]
+                        return None
+                    if all(root in int_roots for root in roots):
+                        if len(set(roots)) == 1:
+                            return arg_types[0]
+                        return "BIGINT" if {"BIGINT", "INT8"} & set(roots) else "INT"
+                    if all(root in int_roots | float_roots for root in roots):
+                        return "DOUBLE"
+                    if all(root in str_roots for root in roots):
+                        return "VARCHAR"
+                    if len(set(roots)) == 1:
+                        return arg_types[0]
+        return None
+    if head == "UNIX_TIMESTAMP":
+        return "BIGINT"
+    if head == "YEAR":
+        return "INT"
     if head == "COUNT":
         return "BIGINT"
     if head in {"SUM", "MIN", "MAX", "AVG"} and len(tokens) > 2:
@@ -4823,7 +5291,7 @@ def _referenced_tables(session: DorisSession, statement: str, *,
     tables = []
     aliases = {}
     reserved = {"AS", "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL", "INNER",
-                "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT", "UNION", "SET",
+                "CROSS", "GROUP", "ORDER", "HAVING", "QUALIFY", "LIMIT", "UNION", "SET",
                 "VALUES", "DUPLICATE", "DISTRIBUTED", "PARTITION", "PROPERTIES"}
     for _keyword, first_index in relation_list:
         if first_index >= len(tokens) or tokens[first_index].value == "(":
@@ -5103,7 +5571,7 @@ def _rewrite_database_qualified_columns(session: DorisSession,
         return statement
     tables, aliases = _referenced_tables(session, statement)
     reserved = {"AS", "ON", "WHERE", "JOIN", "LEFT", "RIGHT", "FULL",
-                "INNER", "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT",
+                "INNER", "CROSS", "GROUP", "ORDER", "HAVING", "QUALIFY", "LIMIT",
                 "UNION", "INTERSECT", "EXCEPT", "SET", "VALUES", "DUPLICATE",
                 "DISTRIBUTED", "PARTITION", "PROPERTIES", "USING"}
     cte_references = _cte_relation_indexes(statement, tokens)

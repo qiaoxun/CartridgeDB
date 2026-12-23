@@ -117,6 +117,20 @@ class DorisStringFunctionTest(unittest.TestCase):
                     Exception, "无效的本地 BITMAP"):
                 self.session.execute(statement)
 
+    def test_greatest_handles_types_null_propagation_and_single_arg(self) -> None:
+        result = self.session.execute(
+            "SELECT GREATEST(1, 5, 3), GREATEST(1.5, 2.7, 0.2), "
+            "GREATEST('apple', 'pear', 'banana'), GREATEST(1, 2.5), "
+            "GREATEST(5, 2.5), GREATEST(42), GREATEST(1, NULL, 3), "
+            "GREATEST(NULL), GREATEST(10, '2'), GREATEST('a', 1)")
+        row = result.rows[0]
+        self.assertEqual(row, (5, 2.7, "pear", 2.5, 5, 42, None, None, 10, "a"))
+        self.assertIs(type(row[3]), float)
+        self.assertIs(type(row[4]), int)
+        self.assertIs(type(row[8]), int)
+        self.assertIs(type(row[9]), str)
+        self.assertEqual(self.session.execute("SELECT GREATEST()").rows, [(None,)])
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

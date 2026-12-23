@@ -160,6 +160,53 @@ def _from_unixtime(value, pattern, timezone: dt.timezone):
     return _mysql_date_format(moment, pattern) if isinstance(pattern, str) else None
 
 
+def _unix_timestamp(args: tuple, timezone: dt.timezone,
+                    statement_now: dt.datetime | None) -> int | None:
+    if not args:
+        moment = (statement_now or _utc_now().astimezone(timezone)).replace(microsecond=0)
+        return int(moment.timestamp())
+    if len(args) > 1 or args[0] is None:
+        return None
+    moment = _parse_datetime(args[0], timezone)
+    if moment is None:
+        return None
+    try:
+        return int(moment.replace(tzinfo=timezone).timestamp())
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def _year(value, timezone: dt.timezone) -> int | None:
+    moment = _parse_datetime(value, timezone)
+    return None if moment is None else moment.year
+
+
+def _greatest(*args):
+    if not args or any(arg is None for arg in args):
+        return None
+    try:
+        return max(args)
+    except TypeError:
+        def _as_number(value):
+            if isinstance(value, bool):
+                return int(value)
+            if isinstance(value, (int, float)):
+                return value
+            return float(value)
+
+        try:
+            pairs = [(_as_number(arg), arg) for arg in args]
+            if all(math.isfinite(num) for num, _ in pairs):
+                return max(pairs, key=lambda item: item[0])[1]
+        except (OverflowError, TypeError, ValueError):
+            pass
+        return max(
+            args,
+            key=lambda item: (item.decode("utf-8", "replace")
+                              if isinstance(item, (bytes, bytearray, memoryview))
+                              else str(item)))
+
+
 def _timestamp_unit(unit) -> str | None:
     if not isinstance(unit, str):
         return None
@@ -414,6 +461,14 @@ class DorisSession:
                 args[0] if args else None,
                 args[1] if len(args) > 1 else None, self._timezone)
             if len(args) <= 2 else None)
+        self._register_function(
+            "UNIX_TIMESTAMP", -1,
+            lambda *args: _unix_timestamp(
+                args, self._timezone, self._statement_now))
+        self._register_function(
+            "YEAR", 1,
+            lambda value: _year(value, self._timezone))
+        self._register_function("GREATEST", -1, _greatest)
         self._register_function(
             "TIMESTAMPDIFF", 3,
             lambda unit, start, end: _timestamp_diff(

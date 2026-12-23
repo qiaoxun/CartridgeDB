@@ -173,6 +173,53 @@ class DorisDateTimeTest(unittest.TestCase):
         finally:
             session.close()
 
+    def test_unix_timestamp_matches_now_across_offsets_and_is_statement_stable(self) -> None:
+        fixed_first = dt.datetime(2026, 7, 2, 0, 41, 41, 750_000, tzinfo=dt.timezone.utc)
+        fixed_second = dt.datetime(2026, 7, 2, 0, 41, 45, tzinfo=dt.timezone.utc)
+        expected_first = int(fixed_first.timestamp())
+        expected_second = int(fixed_second.timestamp())
+        for offset in ("+08:00", "+00:00", "-05:30"):
+            with self.subTest(offset=offset):
+                session = self.make_session(offset)
+                try:
+                    with mock.patch("server.doris.session._utc_now",
+                                    side_effect=[fixed_first, fixed_second]):
+                        result = session.execute(
+                            "SELECT UNIX_TIMESTAMP(), UNIX_TIMESTAMP(), "
+                            "UNIX_TIMESTAMP(NOW()), UNIX_TIMESTAMP('1970-01-01 00:00:00')")
+                        tz = dt.timezone(dt.timedelta(
+                            hours=int(offset[1:3]) * (1 if offset[0] == "+" else -1),
+                            minutes=int(offset[4:6]) * (1 if offset[0] == "+" else -1)))
+                        epoch_wall = int(dt.datetime(1970, 1, 1, 0, 0, 0, tzinfo=tz).timestamp())
+                        self.assertEqual(result.rows, [(
+                            expected_first, expected_first, expected_first, epoch_wall)])
+                        self.assertEqual(
+                            session.execute("SELECT UNIX_TIMESTAMP()").rows,
+                            [(expected_second,)])
+                finally:
+                    session.close()
+
+    def test_unix_timestamp_null_invalid_out_of_range_and_extra_args(self) -> None:
+        session = self.make_session()
+        try:
+            result = session.execute(
+                "SELECT UNIX_TIMESTAMP(NULL), UNIX_TIMESTAMP('not-a-date'), "
+                "UNIX_TIMESTAMP(''), UNIX_TIMESTAMP(1e100), "
+                "UNIX_TIMESTAMP('2024-01-01', '%Y-%m-%d')")
+            self.assertEqual(result.rows, [(None, None, None, None, None)])
+        finally:
+            session.close()
+
+    def test_year_extracts_from_date_datetime_and_returns_null_on_invalid(self) -> None:
+        session = self.make_session()
+        try:
+            result = session.execute(
+                "SELECT YEAR('2024-05-19'), YEAR('2025-12-31 23:59:59'), "
+                "YEAR('2026-01-01T00:00:00Z'), YEAR(NULL), YEAR('not-a-date')")
+            self.assertEqual(result.rows, [(2024, 2025, 2026, None, None)])
+        finally:
+            session.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -769,11 +769,236 @@ class DorisSessionTest(unittest.TestCase):
         for statement in (
                 ("SELECT ROW_NUMBER() OVER (ORDER BY 1 ROWS BETWEEN 1 PRECEDING "
                  "AND CURRENT ROW)"),
+                ("SELECT DENSE_RANK() OVER (ORDER BY 1 RANGE BETWEEN UNBOUNDED "
+                 "PRECEDING AND CURRENT ROW)"),
+                ("SELECT FIRST_VALUE(1) OVER (ORDER BY 1 GROUPS BETWEEN 1 "
+                 "PRECEDING AND CURRENT ROW)"),
                 "SELECT RANK() OVER (ORDER BY 1)",
-                "SELECT ROW_NUMBER() OVER ()"):
+                "SELECT LAG(1) OVER (ORDER BY 1)",
+                "SELECT LEAD(1) OVER (ORDER BY 1)",
+                "SELECT SUM(1) OVER (ORDER BY 1)",
+                "SELECT ROW_NUMBER() OVER ()",
+                "SELECT DENSE_RANK() OVER ()",
+                "SELECT DENSE_RANK(1) OVER (ORDER BY 1)",
+                "SELECT FIRST_VALUE() OVER (ORDER BY 1)",
+                "SELECT FIRST_VALUE(1, 2) OVER (ORDER BY 1)",
+                "SELECT FIRST_VALUE(1)"):
             with self.subTest(statement=statement), self.assertRaises(DorisError) as raised:
                 self.session.execute(statement)
             self.assertEqual(raised.exception.code, 1235)
+
+    def test_dense_rank_and_first_value_window_functions(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE scores (id INT, team VARCHAR(8), score INT, label VARCHAR(16)) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO scores VALUES "
+            "(1, 'a', 20, 'hi'), (2, 'a', 20, NULL), (3, 'a', 10, 'lo'), "
+            "(4, 'b', NULL, 'only'), (5, 'b', 5, 'top')")
+
+        dense = self.session.execute(
+            "SELECT id, DENSE_RANK() OVER (PARTITION BY team ORDER BY score DESC) AS dr "
+            "FROM scores ORDER BY team, dr, id")
+        self.assertEqual(dense.rows, [(1, 1), (2, 1), (3, 2), (5, 1), (4, 2)])
+
+        first_val = self.session.execute(
+            "SELECT s.id, "
+            "FIRST_VALUE(s.`label`) OVER (PARTITION BY s.team ORDER BY "
+            "CASE WHEN s.`label` IS NULL THEN 1 ELSE 0 END, s.score, s.id) AS picked, "
+            "FIRST_VALUE(COALESCE(s.`label`, 'fallback')) OVER (PARTITION BY s.team "
+            "ORDER BY s.score NULLS LAST, s.id) AS fallback_label "
+            "FROM scores s ORDER BY s.id")
+        self.assertEqual(first_val.rows, [
+            (1, "lo", "lo"),
+            (2, "lo", "lo"),
+            (3, "lo", "lo"),
+            (4, "only", "top"),
+            (5, "only", "top"),
+        ])
+
+    def test_qualify_rewrite_filters_after_window_without_leaking_helper_column(self) -> None:
+        self.session.execute("CREATE DATABASE ontology_dw")
+        self.session.execute("USE ontology_dw")
+        self.session.execute(
+            "CREATE TABLE im (entity_id VARCHAR(16), source_pk INT, source_type VARCHAR(16)) "
+            "DUPLICATE KEY(entity_id)")
+        self.session.execute(
+            "CREATE TABLE p (source_pk INT, source_type VARCHAR(16), "
+            "customer_name VARCHAR(32), phone VARCHAR(32), city VARCHAR(32)) "
+            "DUPLICATE KEY(source_pk)")
+        self.session.execute(
+            "CREATE TABLE m (pk_a INT, src_a VARCHAR(16), pk_b INT, src_b VARCHAR(16), "
+            "confidence DOUBLE) DUPLICATE KEY(pk_a)")
+        self.session.execute(
+            "INSERT INTO im VALUES "
+            "('e1', 1, 'b2b_customer'), ('e1', 2, 'dtc_customer'), ('e2', 3, 'pos_customer')")
+        self.session.execute(
+            "INSERT INTO p VALUES "
+            "(1, 'b2b_customer', 'B2B Name', '111-1111', 'Shanghai'), "
+            "(2, 'dtc_customer', NULL, '222-2222', NULL), "
+            "(3, 'pos_customer', 'POS Name', NULL, 'Beijing')")
+        self.session.execute(
+            "INSERT INTO m VALUES (1, 'b2b_customer', 2, 'dtc_customer', 0.9)")
+
+        # Mirror mg_a3c48d43_customer_object.sql pattern inside CTAS with UNIQUE KEY.
+        self.session.execute(
+            "CREATE TABLE customer_obj UNIQUE KEY(entity_id) AS "
+            "WITH entity_scores AS ("
+            "  SELECT im.entity_id, AVG(m.confidence) AS match_confidence "
+            "  FROM im JOIN m ON ((m.pk_a = im.source_pk AND m.src_a = im.source_type) "
+            "    OR (m.pk_b = im.source_pk AND m.src_b = im.source_type)) "
+            "  GROUP BY im.entity_id"
+            ") "
+            "SELECT im.entity_id, "
+            "FIRST_VALUE(p.`customer_name`) OVER (PARTITION BY im.entity_id ORDER BY "
+            "CASE WHEN p.`customer_name` IS NULL THEN 1 ELSE 0 END, "
+            "CASE p.source_type WHEN 'dtc_customer' THEN 0 WHEN 'pos_customer' THEN 1 "
+            "WHEN 'b2b_customer' THEN 2 ELSE 999 END, CAST(p.source_pk AS VARCHAR)) "
+            "AS `customer_name`, "
+            "FIRST_VALUE(p.`phone`) OVER (PARTITION BY im.entity_id ORDER BY "
+            "CASE WHEN p.`phone` IS NULL THEN 1 ELSE 0 END, "
+            "CASE p.source_type WHEN 'dtc_customer' THEN 0 WHEN 'pos_customer' THEN 1 "
+            "WHEN 'b2b_customer' THEN 2 ELSE 999 END, CAST(p.source_pk AS VARCHAR)) "
+            "AS `phone`, "
+            "FIRST_VALUE(p.`city`) OVER (PARTITION BY im.entity_id ORDER BY "
+            "CASE WHEN p.`city` IS NULL THEN 1 ELSE 0 END, "
+            "CASE p.source_type WHEN 'dtc_customer' THEN 0 WHEN 'pos_customer' THEN 1 "
+            "WHEN 'b2b_customer' THEN 2 ELSE 999 END, CAST(p.source_pk AS VARCHAR)) "
+            "AS `city`, "
+            "COALESCE(es.match_confidence, 0) AS match_confidence, "
+            "NOW() AS created_at, NOW() AS updated_at "
+            "FROM im JOIN p ON p.source_pk = im.source_pk AND p.source_type = im.source_type "
+            "LEFT JOIN entity_scores es ON es.entity_id = im.entity_id "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY im.entity_id ORDER BY im.entity_id) = 1")
+
+        rows = self.session.execute(
+            "SELECT entity_id, customer_name, phone, city, match_confidence "
+            "FROM customer_obj ORDER BY entity_id")
+        self.assertEqual(rows.columns, [
+            "entity_id", "customer_name", "phone", "city", "match_confidence"])
+        self.assertEqual(rows.rows, [
+            ("e1", "B2B Name", "222-2222", "Shanghai", "0.9"),
+            ("e2", "POS Name", None, "Beijing", "0"),
+        ])
+        meta = self.session.table_record("ontology_dw", "customer_obj")
+        assert meta is not None
+        self.assertEqual(meta["key_model"], "UNIQUE")
+        self.assertEqual([c["name"] for c in meta["columns"]], [
+            "entity_id", "customer_name", "phone", "city",
+            "match_confidence", "created_at", "updated_at"])
+
+    def test_qualify_with_order_limit_cte_parameters_distinct_and_star_rejection(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE items (grp VARCHAR(8), val INT, label VARCHAR(16)) "
+            "DUPLICATE KEY(grp)")
+        self.session.execute(
+            "INSERT INTO items VALUES "
+            "('a', 30, 'a3'), ('a', 10, 'a1'), ('a', 20, 'a2'), "
+            "('b', 50, 'b5'), ('b', 40, 'b4')")
+
+        param_res = self.session.execute(
+            "SELECT grp, val, label FROM items WHERE grp IN (?, ?) "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) <= ? "
+            "ORDER BY grp, val LIMIT ?",
+            parameters=("a", "b", 2, 3))
+        self.assertEqual(param_res.columns, ["grp", "val", "label"])
+        self.assertEqual(param_res.rows, [("a", 10, "a1"), ("a", 20, "a2"), ("b", 40, "b4")])
+
+        cte_res = self.session.execute(
+            "WITH top_items AS ("
+            "  SELECT grp, val FROM items "
+            "  QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC) = 1"
+            ") SELECT grp, val FROM top_items ORDER BY grp")
+        self.assertEqual(cte_res.columns, ["grp", "val"])
+        self.assertEqual(cte_res.rows, [("a", 30), ("b", 50)])
+
+        distinct_res = self.session.execute(
+            "SELECT DISTINCT grp FROM items "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) <= 2 "
+            "ORDER BY grp")
+        self.assertEqual(distinct_res.columns, ["grp"])
+        self.assertEqual(distinct_res.rows, [("a",), ("b",)])
+
+        union_res = self.session.execute(
+            "SELECT grp, val FROM items WHERE grp = 'a' "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) = 1 "
+            "UNION ALL "
+            "SELECT grp, val FROM items WHERE grp = 'b' "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC) = 1 "
+            "ORDER BY grp")
+        self.assertEqual(union_res.columns, ["grp", "val"])
+        self.assertEqual(union_res.rows, [("a", 10), ("b", 50)])
+
+        self.session.execute(
+            "CREATE TABLE out_items (grp VARCHAR(8), val INT) DUPLICATE KEY(grp)")
+        self.session.execute(
+            "INSERT OVERWRITE out_items "
+            "SELECT grp, val FROM items "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) = 1")
+        self.assertEqual(
+            self.session.execute("SELECT grp, val FROM out_items ORDER BY grp").rows,
+            [("a", 10), ("b", 40)])
+
+        derived_res = self.session.execute(
+            "SELECT grp, val FROM ("
+            "  SELECT grp, val FROM items "
+            "  QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC) = 1"
+            ") AS sub ORDER BY grp")
+        self.assertEqual(derived_res.columns, ["grp", "val"])
+        self.assertEqual(derived_res.rows, [("a", 30), ("b", 50)])
+
+        dup_res = self.session.execute(
+            "SELECT grp, grp, val + 1 FROM items WHERE grp = 'a' "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) = 1")
+        self.assertEqual(dup_res.columns, ["grp", "grp", "val + 1"])
+        self.assertEqual(dup_res.rows, [("a", "a", 11)])
+
+        # `<` / `<=` in projection must not swallow subsequent columns.
+        cmp_res = self.session.execute(
+            "SELECT items.val <= 10, grp FROM items "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) = 1 "
+            "ORDER BY grp")
+        self.assertEqual(cmp_res.columns, ["items.val <= 10", "grp"])
+        self.assertEqual(cmp_res.rows, [(1, "a"), (0, "b")])
+
+        # Trailing line comments inside QUALIFY predicate must not comment out wrapper paren.
+        dash_comment = self.session.execute(
+            "SELECT grp, val FROM items "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) = 1 -- pick min")
+        self.assertEqual(sorted(dash_comment.rows), [("a", 10), ("b", 40)])
+        hash_comment = self.session.execute(
+            "SELECT grp, val FROM items "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) = 1 # pick min")
+        self.assertEqual(sorted(hash_comment.rows), [("a", 10), ("b", 40)])
+
+        # Quoted SQL keyword as implicit alias must still be recognized as an alias.
+        quoted_alias = self.session.execute(
+            "SELECT val `from`, grp FROM items "
+            "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) = 1 "
+            "ORDER BY grp")
+        self.assertEqual(quoted_alias.columns, ["from", "grp"])
+        self.assertEqual(quoted_alias.rows, [(10, "a"), (40, "b")])
+
+        # GREATEST DECIMAL(p, s) widening and >38 precision fallback.
+        dec_widened = self.session.execute(
+            "SELECT GREATEST(CAST(1 AS DECIMAL(10, 2)), CAST(2 AS DECIMAL(12, 4)))")
+        self.assertEqual(dec_widened.column_types, ["DECIMAL(12, 4)"])
+        dec_overflow = self.session.execute(
+            "SELECT GREATEST(CAST(1 AS DECIMAL(36, 0)), CAST(2 AS DECIMAL(10, 4)))")
+        self.assertEqual(dec_overflow.column_types, [None])
+        dec_cross_shape = self.session.execute(
+            "SELECT GREATEST(CAST(1 AS DECIMAL(10, 0)), CAST(2 AS DECIMAL(6, 4)))")
+        self.assertEqual(dec_cross_shape.column_types, ["DECIMAL(14, 4)"])
+
+        with self.assertRaises(DorisError) as star_err:
+            self.session.execute(
+                "SELECT * FROM items "
+                "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val) = 1")
+        self.assertEqual(star_err.exception.code, 1235)
 
     def test_set_operations_match_sqlite_duplicate_order_and_nested_cte_behavior(self) -> None:
         self.session.execute("CREATE DATABASE analytics")

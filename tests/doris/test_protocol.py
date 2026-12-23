@@ -1937,6 +1937,50 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_slice1_functions_windows_and_qualify_metadata(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE scores (id INT, team VARCHAR(8), score INT, label VARCHAR(16)) "
+                    "DUPLICATE KEY(id)")
+                client.query(
+                    "INSERT INTO scores VALUES "
+                    "(1, 'a', 20, 'hi'), (2, 'a', 20, 'tie'), (3, 'a', 10, 'lo'), "
+                    "(4, 'b', 5, 'top')")
+
+                fn_id, fn_count = client.prepare(
+                    "SELECT UNIX_TIMESTAMP(?), YEAR(?), GREATEST(?, ?)")
+                self.assertEqual(fn_count, 4)
+                self.assertEqual([kind for _name, kind in client.prepared_result_metadata], [
+                    wire.MYSQL_TYPE_LONGLONG,
+                    wire.MYSQL_TYPE_LONG,
+                    wire.MYSQL_TYPE_VAR_STRING,
+                ])
+                fn_rows = client.execute(
+                    fn_id, ["1970-01-01 08:00:00", "2025-03-04", 10, 20]).rows
+                self.assertEqual(fn_rows, [[0, 2025, 20]])
+
+                win_id, win_count = client.prepare(
+                    "SELECT id, DENSE_RANK() OVER (PARTITION BY team ORDER BY score DESC) AS dr, "
+                    "FIRST_VALUE(label) OVER (PARTITION BY team ORDER BY score, id) AS fv "
+                    "FROM scores WHERE team = ? "
+                    "QUALIFY ROW_NUMBER() OVER (PARTITION BY team ORDER BY id) <= ? "
+                    "ORDER BY id")
+                self.assertEqual(win_count, 2)
+                self.assertEqual(client.prepared_result_metadata, [
+                    ("id", wire.MYSQL_TYPE_LONG),
+                    ("dr", wire.MYSQL_TYPE_LONGLONG),
+                    ("fv", wire.MYSQL_TYPE_VAR_STRING),
+                ])
+                self.assertEqual(
+                    client.execute(win_id, ["a", 2]).rows,
+                    [[1, 1, "lo"], [2, 1, "lo"]])
+            finally:
+                client.close()
+
     def test_prepared_bitmap_aggregate_reports_blob_metadata(self) -> None:
         with DorisServer() as server:
             client = server.connect()
