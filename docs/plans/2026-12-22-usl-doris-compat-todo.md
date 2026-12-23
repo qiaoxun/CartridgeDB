@@ -177,15 +177,15 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 - [x] Support non-recursive CTEs used by USL feature and dbt SQL: `WITH cte AS (SELECT ...) SELECT ...` and comma-separated CTEs.
 - [x] Preserve CTE names using SQLite scope/shadowing so they are never rewritten as catalog tables; rewrite actual logical base tables inside CTE bodies.
 - [x] Support prepared parameters inside CTE bodies and outer queries in textual order.
-- [x] Explicitly reject recursive CTE variants, including nested `WITH RECURSIVE`, and malformed/unsupported CTE syntax with Doris errors.
+- [x] Support bounded `WITH RECURSIVE` CTEs (commit `cf5bd88`, bounded by `set_progress_handler` `timeout` → `3024` plus upfront `MAX_SQL_TOKENS`/`MAX_SQL_NESTING` limits) and keep rejecting malformed CTE syntax with Doris errors.
 
 **Limits:** CTE bodies and outer queries use SQLite execution and its query planner. Prepared metadata propagates known types through dependent/forward CTEs; unknown computed CTE outputs use a consistent `VARCHAR` wire type. Existing 32-level parenthesis, 4,096-token, row, byte, and deadline limits remain in force. Set operations are supported only within the §4.4 subset; unsupported window forms remain explicitly rejected.
 
 ### 4.3 Window functions
 
-- [x] Support `ROW_NUMBER() OVER (ORDER BY ...)` and USL-used `PARTITION BY ... ORDER BY ...` variants.
+- [x] Support `ROW_NUMBER()`, `DENSE_RANK()`, and `FIRST_VALUE(<expr>)` `OVER (... ORDER BY ...)` variants plus `QUALIFY <predicate>` rewrite (commit `a1bbfe4`).
 - [x] Preserve SQLite ordering semantics, including `CASE` expressions and NULL ordering.
-- [x] Reject other window functions and explicit frame clauses with stable errors. Explicit frames stay unsupported unless a tested USL fixture requires one.
+- [x] Reject other window functions (`RANK`, `LAG`, `LEAD`, aggregates over windows) and explicit frame clauses with stable errors. Explicit frames stay unsupported unless a tested USL fixture requires one.
 
 **Limits:** Ranking and expressions execute in SQLite. Window frames and named windows remain explicitly unsupported.
 
@@ -233,7 +233,7 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 - [x] Support the observed same-database `ALTER TABLE [db.]target REPLACE WITH TABLE [db.]staging PROPERTIES('swap'='False')` form, with atomic source data/index/catalog/AUTO_INCREMENT transfer (including unqualified `staging` resolved against the target table's database); reject swap, partition/tablet, and unknown-property variants.
 - [x] Implement MySQL/Doris-style DDL implicit commit under `autocommit=0` (keeping failed DDL atomic via savepoints and DML transactional) and 4-part external snapshot column qualifiers (`catalog.schema.table.col`), plus CTAS `COMMENT '...'` and read-only external snapshot sources in local-target CTAS.
 - [x] Add unchanged `dbt run` smoke test for representative USL models (`tests/usl/run_dbt_ontology_smoke.py`): 20/20 `dw/dbt_ontology` models pass under 4 concurrent threads (`table`, `ephemeral`, `incremental/append`, 3-part `pg_salesforce` reads, plus `--full-refresh` swap on `mg_a3c48d43_customer_matching`).
-- [ ] Cover `UNIQUE KEY` and `insert_overwrite` paths end-to-end (`mg_a3c48d43_customer_identity_map` / `mg_a3c48d43_customer_object` are blocked by `WITH RECURSIVE`, `UNION DISTINCT`, `UNIX_TIMESTAMP`, `DENSE_RANK`, `FIRST_VALUE`, and `QUALIFY ROW_NUMBER()`; `e80ce2d8_ontology_user_crnws5z5pxiyi9vzihz3u1b8` also has an upstream USL SQL bug referencing `work_email` instead of `email`).
+- [x] Cover `UNIQUE KEY` and `insert_overwrite` paths end-to-end (commits `a1bbfe4`, `cf5bd88`, `4228eeb`, `14de9c3`): `UNIX_TIMESTAMP`, `YEAR`, `GREATEST`, `DENSE_RANK`, `FIRST_VALUE`, `QUALIFY`, bounded `WITH RECURSIVE`, `information_schema.columns` length/precision/scale, parenthesized `INSERT ... (SELECT ...)`, and `\nUNIQUE KEY(` / `\nDUPLICATE KEY(` `SHOW CREATE TABLE` formatting. Verified live on unchanged `dw/dbt_ontology`: **26/26** initial (`3.62s`), **3/3** incremental re-run (`1.34s`, `entity_id`s and `customer_object` rows/timestamps preserved), and **3/3** `--full-refresh` swap (`1.00s`). Remaining non-DorisCompat items: `e80ce2d8_ontology_user_crnws5z5pxiyi9vzihz3u1b8` selects `work_email` instead of `email`, and `gold_unified_sales_order` joins `'silver_*_customer'` instead of `'*_customer'`.
 
 ### 5.3 PostgreSQL JDBC catalog emulation
 
