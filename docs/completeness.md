@@ -20,7 +20,7 @@
 | PostgreSQL (pgwire) | full | 71 | 32 | wire 3.0 + 单库；支持模式/表/视图；控制台只读 SQL |
 | MySQL 5.7 | partial | 56 | 21 | 5.7 native 认证、文本查询、SHOW/information_schema、预处理；无 SSL/复制/存储过程 |
 | MySQL 8.0 | partial | 56 | 21 | 8.0 caching_sha2、文本查询、SHOW/information_schema、预处理；无 SSL/复制/存储过程 |
-| Apache Doris (DorisCompat v1) | partial | 286 | — | 9030 MySQL text/COM_STMT subset; bounded local JSONL snapshot catalogs and deterministic local BITMAP BLOBs (`BITMAP_AGG`/`BITMAP_CONTAINS` only, not Doris binary format); no live JDBC/FE/BE distributed semantics |
+| Apache Doris (DorisCompat v1) | partial | 298 | — | 9030 MySQL text/COM_STMT subset; local JSONL snapshot catalogs, deterministic BITMAP BLOBs, and token-gated loopback memory blocks; no live JDBC/FE/BE distributed semantics |
 | Qdrant (vector) | full | 66 | 25 | collection/点/相似检索；无 HNSW/分片 |
 | MQTT | full | 78 | 23 | MQTT 3.1.1；无 QoS2/TLS/集群 |
 | S3 / MinIO | full | 477 | 38 | 25 操作；无多版本/真实 ACL/生命周期 |

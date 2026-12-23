@@ -10,12 +10,14 @@ import struct
 import threading
 import time
 
-from ..daemon import Handler, Middleware
+from ..daemon import Handler, Middleware, Server
 from ..log import log
 from ..mysql import auth, wire
 from ..version import __version__
 from .catalog import Catalog
 from .external import ExternalCatalogError, SnapshotCatalogImporter
+from .memory_block import MemoryBlockStore
+from .memory_http import MemoryBlockHttpMiddleware
 from .prepared import PreparedStatement, count_parameters
 from .session import (
     DorisError,
@@ -80,6 +82,24 @@ class DorisMiddleware(Middleware):
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
         self._init_db()
+        self.memory_store = MemoryBlockStore(self.path, reset=True)
+        raw_memory_port = config.get("memory_block_port")
+        self.memory_block_port = None
+        self.memory_block_auth_token = str(config.get("memory_block_auth_token") or "").strip()
+        self.memory_block_bind = None
+        self._memory_http = None
+        self._memory_server = None
+        if raw_memory_port is not None:
+            if not self.memory_block_auth_token:
+                raise ValueError(
+                    "memory_block_auth_token must be non-empty when memory_block_port is enabled")
+            self.memory_block_port = int(raw_memory_port)
+            # The transport has no TLS. It is always local, regardless of the Doris bind.
+            self.memory_block_bind = "127.0.0.1"
+            self._memory_http = MemoryBlockHttpMiddleware(
+                store=self.memory_store, auth_token=self.memory_block_auth_token, config=config)
+            self._memory_server = Server(self._memory_http, bind=self.memory_block_bind,
+                                         port=self.memory_block_port)
         import_root = config.get("snapshot_import_root")
         manifest = config.get("snapshot_manifest")
         if bool(import_root) != bool(manifest):
@@ -118,6 +138,14 @@ class DorisMiddleware(Middleware):
     def _client_closed(self) -> None:
         with self._lock:
             self.connections = max(0, self.connections - 1)
+
+    def start(self) -> None:
+        if self._memory_server is not None:
+            self.memory_block_port = self._memory_server.start()
+
+    def close(self) -> None:
+        if self._memory_server is not None:
+            self._memory_server.shutdown()
 
 
 def _is_loopback_bind(bind: str) -> bool:

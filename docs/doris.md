@@ -4,6 +4,14 @@ SQLiteAnything 提供一个本地 Doris 兼容子集，使用 MySQL 文本协议
 
 Doris 的 MySQL 协议查询端口默认是 9030；客户端连接示例见 [Doris 官方连接文档](https://doris.apache.org/docs/4.x/connection-integration/mysql-proto/)。
 
+## Memory-block BE HTTP compatibility
+
+The memory-block HTTP listener is disabled unless both `memory_block_port` and a non-empty `memory_block_auth_token` are configured. An enabled port with an empty token is rejected at startup. The listener always binds to `127.0.0.1`, even if the Doris server uses a non-loopback `server.bind`, because this transport has no TLS. It accepts only the USL endpoints `PUT /api/memory_block/{session_id}/{block_name}`, `DELETE /api/memory_block/{session_id}/{block_name}`, and `DELETE /api/memory_block/{session_id}`. Send the token in `Auth-Token`; comparison is exact and constant-time, and omitted or incorrect tokens return 401.
+
+Remote or container USL memory-block integration is not supported directly. If it is explicitly required, put a trusted local TLS tunnel or proxy in front of the loopback listener and keep the token secret. Session IDs share this token-protected local trust domain; they are not per-principal identities.
+
+Blocks accept JSON with exactly `columns`, `types`, and `data`; session IDs and block names are ASCII-safe and at most 128 UTF-8 bytes each. Types are `BIGINT`, `DOUBLE`, `STRING`, or `BOOLEAN`, and input is bounded. Quotas include serialized block contents, identifier bytes, and a conservative 128-byte record overhead. Blocks are project-isolated in `doris.db`, are cleared whenever the Doris service starts (including restart), and are not durable across restarts. SQL supports only the fixed read relation `memory_block("session_id" = "...", "name" = "...")`, such as `SELECT BITMAP_AGG(entity_id) FROM memory_block("session_id" = "s1", "name" = "candidates")`. It does not implement a general BE HTTP API, TTL, or arbitrary table-valued functions.
+
 ## 1. 启动与连接
 
 在设置页「服务与端口」启动 Apache Doris 服务，或在配置中启用自启动：

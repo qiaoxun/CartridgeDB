@@ -21,6 +21,7 @@ from .functions import (
     murmur_hash3_64,
     right,
 )
+from .memory_block import MemoryBlockError, MemoryBlockStore
 from .sql import DorisError, Result, _table_comment, _value_size, execute
 
 INFORMATION_SCHEMA = "information_schema"
@@ -490,6 +491,25 @@ class DorisSession:
 
     def external_table_record(self, catalog: str, schema: str, name: str):
         return external_table(self.conn, catalog, schema, name)
+
+    def materialize_memory_block(self, session_id: str, name: str) -> str:
+        """Copy one validated block into this SQLite connection's temp schema."""
+        try:
+            databases = {str(row[1]): str(row[2])
+                         for row in self.conn.execute("PRAGMA database_list")}
+            block = MemoryBlockStore(databases["main"]).get(session_id, name)
+        except (MemoryBlockError, sqlite3.Error) as exc:
+            raise DorisError(str(exc), code=1146, sqlstate="42S02") from None
+        physical = "_doris_memory_block"
+        self.conn.execute(f'DROP TABLE IF EXISTS temp."{physical}"')
+        types = {"BIGINT": "INTEGER", "DOUBLE": "REAL", "STRING": "TEXT", "BOOLEAN": "INTEGER"}
+        definitions = ", ".join(
+            '"' + column.replace('"', '""') + '" ' + types[type_name]
+            for column, type_name in zip(block.columns, block.types))
+        self.conn.execute(f'CREATE TEMP TABLE "{physical}" ({definitions})')
+        placeholders = ", ".join("?" for _ in block.columns)
+        self.conn.executemany(f'INSERT INTO temp."{physical}" VALUES ({placeholders})', block.rows)
+        return physical
 
     def use_database(self, name: str) -> None:
         if name.casefold() == INFORMATION_SCHEMA:

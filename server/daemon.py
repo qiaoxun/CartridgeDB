@@ -137,6 +137,9 @@ class Server:
     def start(self) -> int:
         if self._thread is not None:
             return self.port
+        starter = getattr(self.middleware, "start", None)
+        if starter is not None:
+            starter()
         self.bind_socket()
         self._thread = threading.Thread(
             target=self._accept_loop, name=f"{self.middleware.name}-accept", daemon=True)

@@ -359,6 +359,8 @@ def execute(session: DorisSession, statement: str, *,
         raise DorisError("无法解析 SQL 语句", code=1064, sqlstate="42000")
 
     head = first_keyword(text)
+    if head != "SELECT" and re.search(r"(?i)\bmemory_block\s*\(", text):
+        raise DorisError("memory_block 是只读表值关系", code=1044, sqlstate="HY000")
     second = tokens[1].value.upper() if len(tokens) > 1 and tokens[1].kind == "word" else ""
     _validate_select_subset(head, tokens, text)
     if head in {"INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE"}:
@@ -2719,9 +2721,42 @@ def _reject_exact_numeric_arithmetic(session: DorisSession, statement: str) -> N
                 code=1235, sqlstate="42000")
 
 
+def _rewrite_memory_block_relation(session: DorisSession, statement: str) -> str:
+    """Rewrite the fixed USL memory_block TVF shape into a connection-local table."""
+    tokens = _tokens(statement)
+    matches = []
+    for index, token in enumerate(tokens):
+        if (token.kind != "word" or token.value.upper() not in {"FROM", "JOIN"}
+                or index + 10 >= len(tokens)):
+            continue
+        relation = tokens[index + 1:index + 11]
+        if not (relation[0].kind == "word" and relation[0].value.casefold() == "memory_block"
+                and relation[1].value == "(" and relation[2].kind == "identifier"
+                and relation[2].value.casefold() == "session_id" and relation[3].value == "="
+                and relation[4].kind in {"string", "identifier"} and relation[5].value == ","
+                and relation[6].kind == "identifier" and relation[6].value.casefold() == "name"
+                and relation[7].value == "=" and relation[8].kind in {"string", "identifier"}
+                and relation[9].value == ")"):
+            continue
+        matches.append((token, relation[4].value, relation[8].value, relation[9]))
+    calls = [token for index, token in enumerate(tokens[:-1])
+             if token.kind == "word" and token.value.casefold() == "memory_block"
+             and tokens[index + 1].value == "("]
+    if not matches:
+        if calls:
+            raise DorisError("memory_block 仅支持命名 session_id 和 name 的 FROM/JOIN 读取", code=1235, sqlstate="42000")
+        return statement
+    if len(matches) != 1 or len(calls) != 1:
+        raise DorisError("每条查询只支持一个 memory_block", code=1235, sqlstate="42000")
+    keyword, session_id, name, closing = matches[0]
+    physical = session.materialize_memory_block(session_id, name)
+    return statement[:keyword.start] + f'{keyword.value} "{physical}"' + statement[closing.end:]
+
+
 def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
                               bound_parameters: bool = False) -> str:
     _validate_like_patterns(statement, bound_parameters=bound_parameters)
+    statement = _rewrite_memory_block_relation(session, statement)
     if first_keyword(statement) == "SELECT":
         _reject_exact_numeric_arithmetic(session, statement)
     rewritten = _rewrite_string_literals(statement)
@@ -2778,9 +2813,11 @@ def describe_select(session: DorisSession, statement: str,
         cursor.close()
     except sqlite3.Error as exc:
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
-    return Result(columns, [], column_types=_infer_projection_types(
-        session, text, columns,
-        cte_outputs={} if cte_outputs is None else cte_outputs))
+    return Result(columns, [], column_types=(
+        [None] * len(columns) if "_doris_memory_block" in rewritten
+        else _infer_projection_types(
+            session, text, columns,
+            cte_outputs={} if cte_outputs is None else cte_outputs)))
 
 
 def validate_prepared_insert(session: DorisSession, statement: str,
@@ -3130,7 +3167,9 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
         if cursor.description is not None:
             names = [str(column[0]) for column in cursor.description]
             rows, truncated = _fetch_rows(cursor, max_rows, max_bytes)
-            column_types = _infer_projection_types(session, statement, names)
+            column_types = (
+                [None] * len(names) if "_doris_memory_block" in rewritten
+                else _infer_projection_types(session, statement, names))
             return Result(names, rows, truncated=truncated, column_types=column_types)
         return Result([], [], affected_rows=max(0, int(cursor.rowcount)),
                       last_insert_id=int(cursor.lastrowid or 0))
@@ -4250,6 +4289,8 @@ def _referenced_tables(session: DorisSession, statement: str, *,
         if first_index in cte_references:
             continue
         first = tokens[first_index]
+        if first.value.casefold() == "_doris_memory_block":
+            continue
         if first.kind not in {"word", "identifier"}:
             continue
         database = None
@@ -4418,6 +4459,8 @@ def _rewrite_table_references(session: DorisSession, statement: str,
         if first_index in cte_references:
             continue
         first = tokens[first_index]
+        if first.value.casefold() == "_doris_memory_block":
+            continue
         if first.kind not in {"word", "identifier"}:
             continue
         database = None
@@ -4506,6 +4549,8 @@ def _rewrite_database_qualified_columns(session: DorisSession,
         if first_index in cte_references:
             continue
         first = tokens[first_index]
+        if first.value.casefold() == "_doris_memory_block":
+            continue
         if first.kind not in {"word", "identifier"}:
             continue
         database = session.database

@@ -258,20 +258,22 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 ### 6.2 Memory-block store
 
-- [ ] Add an authenticated HTTP listener for USL-compatible port/configuration.
-- [ ] Implement `PUT /api/memory_block/{session}/{name}`.
-- [ ] Implement block and session `DELETE` endpoints.
-- [ ] Validate session/block names, schema, types, payload shape, row/byte limits, and auth token.
-- [ ] Make lifecycle cleanup deterministic on success, failure, timeout, and restart.
+- [x] Add an opt-in authenticated HTTP listener on the configured BE-compatible port; it starts only with non-empty `memory_block_auth_token` and binds loopback-only because no TLS is available.
+- [x] Implement `PUT /api/memory_block/{session}/{name}`.
+- [x] Implement block and session `DELETE` endpoints.
+- [x] Validate session/block names (128 UTF-8 bytes), schema, primitive types, payload shape, row/byte/block/session/global limits, and exact `Auth-Token` authentication.
+- [x] Make writes atomic, reject malformed/oversized updates without replacing prior data, and clear all blocks on Doris startup/restart.
+
+**Security boundary:** This is a shared-token, loopback-only local trust domain. Remote/container clients are not supported directly because the listener has no TLS; an explicit trusted local TLS tunnel/proxy is required if that integration is needed. It does not provide per-session ownership, TTL, or general BE APIs.
 
 ### 6.3 `memory_block` table-valued function
 
-- [ ] Parse `memory_block("session_id"=..., "name"=...)` in `FROM`.
-- [ ] Materialize the referenced block safely into query-local SQLite state.
-- [ ] Integrate with bitmap aggregation and guided-scan SQL.
-- [ ] Preserve isolation between sessions and reject missing/expired blocks clearly.
+- [x] Parse only `memory_block("session_id" = "...", "name" = "...")` in `FROM`.
+- [x] Materialize the validated read-only block into a connection-local SQLite temp table.
+- [x] Integrate with `BITMAP_AGG(entity_id)` and the local USL-shaped guided-scan query.
+- [x] Preserve project isolation and reject missing/expired blocks, dynamic TVF syntax, and all write/DDL use.
 
-**Acceptance:** Unchanged USL deep multi-hop load and linked-factor scoring tests pass locally.
+**Current acceptance:** SQLiteAnything-owned HTTP, SQL, prepared, quota, concurrency, restart-cleanup, and bitmap-guided-scan tests pass. Unchanged USL deep multi-hop and linked-factor scoring tests remain unrun because remote/container memory-block access is intentionally not enabled without a trusted TLS bridge.
 
 ## Milestone 7 — FE facade and administrative compatibility
 
