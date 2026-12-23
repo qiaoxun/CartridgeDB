@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 import unittest
+from unittest import mock
 
 from server.doris.session import DorisSession
+from server.doris.sql import DorisError
 
 
 class DorisStringFunctionTest(unittest.TestCase):
@@ -64,6 +66,56 @@ class DorisStringFunctionTest(unittest.TestCase):
             "SELECT MURMUR_HASH3_64('hello', NULL), "
             "MURMUR_HASH3_64(NULL, 'world')").rows,
             [(None, None)])
+
+    def test_bitmap_agg_serializes_sorted_unique_signed_64_bit_ids(self) -> None:
+        result = self.session.execute(
+            "SELECT BITMAP_AGG(id) AS bm FROM "
+            "(SELECT 3 AS id UNION ALL SELECT 1 UNION ALL SELECT 3)")
+        bitmap = result.rows[0][0]
+        self.assertIsInstance(bitmap, bytes)
+        self.assertEqual(bitmap, b"SABM1\x00\x00\x00\x02" + (1).to_bytes(8, "big")
+                         + (3).to_bytes(8, "big"))
+        self.assertEqual(self.session.execute(
+            "SELECT BITMAP_CONTAINS(?, 1), BITMAP_CONTAINS(?, 2), "
+            "BITMAP_CONTAINS(?, NULL)", parameters=(bitmap, bitmap, bitmap)).rows,
+            [(1, 0, None)])
+
+    def test_bitmap_aggregate_enforces_entry_limit(self) -> None:
+        from server.doris import functions
+
+        with mock.patch.object(functions, "_BITMAP_AGGREGATE_MAX_ENTRIES", 2), self.assertRaisesRegex(
+                Exception, "无效的本地 BITMAP"):
+            self.session.execute(
+                "SELECT BITMAP_AGG(id) FROM "
+                "(SELECT 1 AS id UNION ALL SELECT 2 UNION ALL SELECT 3)")
+
+    def test_bitmap_contains_rejects_canonical_bitmap_over_local_entry_limit(self) -> None:
+        from server.doris.functions import _BITMAP_AGGREGATE_MAX_ENTRIES
+
+        count = _BITMAP_AGGREGATE_MAX_ENTRIES + 1
+        bitmap = b"SABM1" + count.to_bytes(4, "big") + b"".join(
+            value.to_bytes(8, "big") for value in range(count))
+
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute("SELECT BITMAP_CONTAINS(?, 0)", parameters=(bitmap,))
+
+        self.assertEqual(raised.exception.code, 1105)
+        self.assertIn("无效的本地 BITMAP 序列化", str(raised.exception))
+
+    def test_bitmap_aggregate_and_contains_null_invalid_and_corrupt_values(self) -> None:
+        self.assertEqual(self.session.execute(
+            "SELECT BITMAP_AGG(id) FROM (SELECT NULL AS id UNION ALL SELECT NULL)").rows,
+            [(None,)])
+        self.assertEqual(self.session.execute(
+            "SELECT BITMAP_CONTAINS(NULL, 1)").rows, [(None,)])
+        for statement in (
+                "SELECT BITMAP_AGG(-1)", "SELECT BITMAP_AGG(1.5)",
+                "SELECT BITMAP_CONTAINS(x'5341424d3100000001', 1)",
+                "SELECT BITMAP_CONTAINS(x'00', 1)",
+                "SELECT BITMAP_CONTAINS(x'5341424d3100000000', -1)"):
+            with self.subTest(statement=statement), self.assertRaisesRegex(
+                    Exception, "无效的本地 BITMAP"):
+                self.session.execute(statement)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -1738,6 +1738,21 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_bitmap_aggregate_reports_blob_metadata(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                statement_id, count = client.prepare(
+                    "SELECT bitmap_agg(entity_id) AS bm FROM "
+                    "(SELECT ? AS entity_id UNION ALL SELECT ?)")
+                self.assertEqual(count, 2)
+                self.assertEqual(client.prepared_result_metadata,
+                                 [("bm", wire.MYSQL_TYPE_BLOB)])
+                self.assertEqual(client.execute(statement_id, [7, 7]).rows,
+                                 [["SABM1\x00\x00\x00\x01" + (7).to_bytes(8, "big").decode("latin1")]])
+            finally:
+                client.close()
+
     def test_ctas_and_insert_overwrite_work_over_mysql_protocol(self) -> None:
         with DorisServer() as server:
             client = server.connect()

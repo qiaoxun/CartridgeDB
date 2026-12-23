@@ -1022,6 +1022,8 @@ def _create_table_as_select(session: DorisSession, ctas, *,
             definition += " NOT NULL"
         if _type_root(column["type"]) == "LARGEINT":
             definition += f" CHECK (DORIS_LARGEINT_VALID({_quote(column['name'])}) = 1)"
+        if _type_root(column["type"]) == "BITMAP":
+            definition += f" CHECK (DORIS_BITMAP_VALID({_quote(column['name'])}) = 1)"
         definitions.append(definition)
     if key_model == "UNIQUE":
         definitions.append("UNIQUE (" + ", ".join(
@@ -1900,6 +1902,9 @@ def _parse_columns(text: str) -> tuple[list[ColumnMetadata], list[str]]:
         if _type_root(type_name) == "LARGEINT":
             quoted_name = _quote(name)
             definition += f" CHECK (DORIS_LARGEINT_VALID({quoted_name}) = 1)"
+        if _type_root(type_name) == "BITMAP":
+            quoted_name = _quote(name)
+            definition += f" CHECK (DORIS_BITMAP_VALID({quoted_name}) = 1)"
         definitions.append(definition)
     if not metadata:
         raise DorisError("表至少需要一列", code=1064, sqlstate="42000")
@@ -2070,9 +2075,11 @@ def _sqlite_type(type_name: str) -> str:
         "IPV4", "IPV6", "VARIANT", "LARGEINT",
     }
     complex_types = {"ARRAY", "MAP", "STRUCT"}
-    if base in {"BITMAP", "HLL", "AGG_STATE", "QUANTILE_STATE"}:
+    if base in {"HLL", "AGG_STATE", "QUANTILE_STATE"}:
         raise DorisError(f"DorisCompat v1 不支持 {base} 类型", code=1235,
                          sqlstate="42000")
+    if base == "BITMAP":
+        return "BLOB"
     if base in complex_types:
         if "<" not in type_name or not type_name.endswith(">"):
             raise DorisError(f"{base} 类型需要元素/字段定义", code=1064,
@@ -3131,6 +3138,9 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
         raise
     except sqlite3.IntegrityError as exc:
         message = str(exc)
+        if "DORIS_BITMAP_VALID" in message:
+            raise DorisError("无效的本地 BITMAP 序列化", code=1105,
+                             sqlstate="HY000") from None
         if "DORIS_LARGEINT_VALID" in message:
             raise DorisError("LARGEINT 值必须是有符号 128 位整数",
                              code=1264, sqlstate="22003") from None
@@ -3139,6 +3149,10 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
         raise DorisError(message, code=1064, sqlstate="42000") from None
     except sqlite3.Error as exc:
         message = str(exc)
+        if ("BITMAP_" in statement.upper()
+                and "user-defined" in message.lower()):
+            raise DorisError("无效的本地 BITMAP 序列化", code=1105,
+                             sqlstate="HY000") from None
         if "interrupted" in message.lower():
             raise DorisError("查询超过时间限制", code=3024) from None
         if _sqlite_value_too_big(exc):
@@ -4129,6 +4143,10 @@ def _infer_expression_type(expression: str, tables, aliases) -> str | None:
         return "VARCHAR"
     if head == "MURMUR_HASH3_64":
         return "BIGINT"
+    if head == "BITMAP_AGG":
+        return "BITMAP"
+    if head == "BITMAP_CONTAINS":
+        return "TINYINT"
     if head == "FROM_UNIXTIME":
         opening = next((index for index, token in enumerate(tokens)
                         if token.value == "("), None)

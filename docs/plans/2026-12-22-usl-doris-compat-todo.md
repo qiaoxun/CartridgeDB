@@ -249,10 +249,12 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 6.1 Bitmap type and functions
 
-- [ ] Add deterministic local `BITMAP` storage.
-- [ ] Implement `BITMAP_AGG()` and `BITMAP_CONTAINS()`.
-- [ ] Add bounded memory use, serialization validation, aggregate, NULL, and concurrency tests.
-- [ ] Document that local serialization is not Doris binary wire/storage format.
+- [x] Add deterministic local `BITMAP` storage.
+- [x] Implement `BITMAP_AGG()` and `BITMAP_CONTAINS()`.
+- [x] Add bounded memory use, serialization validation, aggregate, NULL, and concurrency-safe per-connection aggregate tests.
+- [x] Document that local serialization is not Doris binary wire/storage format.
+
+Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` serialization, not the Doris binary representation. `BITMAP_AGG` and `BITMAP_CONTAINS` are the only bitmap SQL functions exposed; no BE memory-block TVF is included in this task. Aggregate state is per SQLite aggregate invocation and is capped at 100,000 distinct nonnegative signed-64-bit IDs (within the existing 8 MiB SQLite value ceiling; stored values allow up to 1,048,574 IDs). Corrupt, noncanonical, oversized values and invalid IDs return a stable Doris error rather than matching.
 
 ### 6.2 Memory-block store
 

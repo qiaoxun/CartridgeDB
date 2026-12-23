@@ -12,7 +12,15 @@ from decimal import Decimal, InvalidOperation, localcontext
 
 from .catalog import Catalog, ColumnMetadata, TableMetadata
 from .external import external_table, iter_external_tables
-from .functions import doris_length, left, murmur_hash3_64, right
+from .functions import (
+    BitmapAggregate,
+    bitmap_contains,
+    bitmap_valid,
+    doris_length,
+    left,
+    murmur_hash3_64,
+    right,
+)
 from .sql import DorisError, Result, _table_comment, _value_size, execute
 
 INFORMATION_SCHEMA = "information_schema"
@@ -384,6 +392,10 @@ class DorisSession:
         self._register_function("LEFT", 2, left)
         self._register_function("RIGHT", 2, right)
         self._register_function("MURMUR_HASH3_64", -1, murmur_hash3_64)
+        self._register_function("BITMAP_CONTAINS", 2, bitmap_contains)
+        self._register_function("DORIS_BITMAP_VALID", 1, bitmap_valid,
+                                deterministic=True)
+        self._register_aggregate("BITMAP_AGG", 1, BitmapAggregate)
         self._register_function("NOW", 0, self._current_timestamp)
         self._register_function("CURRENT_TIMESTAMP", 0, self._current_timestamp)
         self._register_function("DORIS_CURRENT_TIMESTAMP", 0, self._current_timestamp)

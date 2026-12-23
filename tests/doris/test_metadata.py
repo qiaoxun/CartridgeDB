@@ -357,8 +357,8 @@ class DorisMetadataTest(unittest.TestCase):
             "FROM information_schema.routines ORDER BY ROUTINE_NAME")
         self.assertEqual(routines.rows, [
             ("information_schema", name, "FUNCTION") for name in sorted((
-                "ARRAY_CONTAINS", "ARRAY_LENGTH", "CURRENT_TIMESTAMP", "DATABASE",
-                "DATE_TRUNC", "DORIS_CURRENT_TIMESTAMP", "DORIS_DECIMAL_AVG",
+                "ARRAY_CONTAINS", "ARRAY_LENGTH", "BITMAP_AGG", "BITMAP_CONTAINS",
+                "CURRENT_TIMESTAMP", "DATABASE", "DATE_TRUNC", "DORIS_BITMAP_VALID", "DORIS_CURRENT_TIMESTAMP", "DORIS_DECIMAL_AVG",
                 "DORIS_DECIMAL_SUM", "DORIS_LARGEINT_VALID", "FROM_UNIXTIME",
                 "GET_JSON_INT", "GET_JSON_STRING", "JSON_EXTRACT", "LAST_INSERT_ID",
                 "LEFT", "LENGTH", "MURMUR_HASH3_64", "NOW", "RIGHT", "SIZE",

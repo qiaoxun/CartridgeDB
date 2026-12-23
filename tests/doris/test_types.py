@@ -426,13 +426,24 @@ class DorisTypeTest(unittest.TestCase):
         self.assertEqual(raised.exception.code, 1235)
 
     def test_bitmap_hll_and_quantile_state_columns_are_rejected(self) -> None:
-        for type_name in ("BITMAP", "HLL", "QUANTILE_STATE"):
+        for type_name in ("HLL", "QUANTILE_STATE"):
             with self.subTest(type_name=type_name):
                 with self.assertRaises(DorisError) as raised:
                     self.session.execute(
                         f"CREATE TABLE unsupported (id INT, state {type_name}) "
                         "DUPLICATE KEY(id)")
                 self.assertEqual(raised.exception.code, 1235)
+
+    def test_bitmap_columns_use_local_blob_storage_and_preserve_metadata(self) -> None:
+        self.session.execute(
+            "CREATE TABLE bitmap_values (id INT, members BITMAP) DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO bitmap_values SELECT 1, BITMAP_AGG(7)")
+        self.assertEqual(self.session.execute("DESC bitmap_values").rows[1][1], "BITMAP")
+        from server.doris.sql import describe_select
+        self.assertEqual(describe_select(
+            self.session, "SELECT members FROM bitmap_values", 0).column_types,
+            ["BITMAP"])
 
 
 if __name__ == "__main__":  # pragma: no cover

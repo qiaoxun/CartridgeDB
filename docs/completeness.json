@@ -308,8 +308,8 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、swap=False 同库本地表替换、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、SET NAMES/CHARACTER SET 安全词法兼容、日期时间与字符串函数、MurmurHash3、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义；可配置有界本地 JSONL 快照并以只读三段 `catalog.schema.table` 关系公开，不提供 JDBC 或远端连通性。",
-      "tests": 278,
+      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、swap=False 同库本地表替换、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、SET NAMES/CHARACTER SET 安全词法兼容、日期时间与字符串函数、MurmurHash3、本地确定性 BITMAP、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义；可配置有界本地 JSONL 快照并以只读三段 `catalog.schema.table` 关系公开，不提供 JDBC 或远端连通性。",
+      "tests": 286,
       "parity": 1,
       "capabilities": [
         {
@@ -346,6 +346,11 @@
           "name": "日期时间函数",
           "status": "partial",
           "note": "statement-stable NOW/CURRENT_TIMESTAMP；FROM_UNIXTIME 支持秒和有限 MySQL 格式码；TIMESTAMPDIFF/ADD 支持 USL 的秒到季度单位；Doris 顺序 DATE_TRUNC(datetime, unit)；固定 offset 默认 +08:00，未实现的格式/单位返回 NULL"
+        },
+        {
+          "name": "本地 BITMAP",
+          "status": "partial",
+          "note": "BITMAP BLOB 使用确定性 SABM1 本地编码（非 Doris 二进制格式）；仅 BITMAP_AGG 与 BITMAP_CONTAINS，NULL/损坏值、100,000 聚合项和 8 MiB/1,048,574 存储项限制有明确行为；无 BE memory-block TVF"
         },
         {
           "name": "字符串与哈希函数",

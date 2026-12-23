@@ -701,7 +701,7 @@ def _column_type(rows: list[tuple], index: int, declared_type: str | None = None
                 "DECIMAL128", "DECIMAL256", "NUMERIC"}:
             return wire.MYSQL_TYPE_NEWDECIMAL
         if base in {"BINARY", "VARBINARY", "BLOB", "TINYBLOB",
-                    "MEDIUMBLOB", "LONGBLOB"}:
+                    "MEDIUMBLOB", "LONGBLOB", "BITMAP"}:
             return wire.MYSQL_TYPE_BLOB
         if base in {"DATE", "DATEV2"}:
             return wire.MYSQL_TYPE_DATE

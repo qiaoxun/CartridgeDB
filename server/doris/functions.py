@@ -1,9 +1,96 @@
-"""Pure-Python implementations for Doris scalar-function compatibility."""
 from __future__ import annotations
 
 _MASK64 = (1 << 64) - 1
 _MURMUR_C1 = 0x87C37B91114253D5
 _MURMUR_C2 = 0x4CF5AD432745937F
+
+# Local BITMAP format: ASCII magic/version, big-endian entry count, sorted uint64 IDs.
+# This deterministic format is intentionally not Apache Doris' binary BITMAP format.
+_BITMAP_MAGIC = b"SABM1"
+_BITMAP_HEADER_SIZE = len(_BITMAP_MAGIC) + 4
+_BITMAP_MAX_BYTES = 8 * 1024 * 1024
+_BITMAP_MAX_ENTRIES = (_BITMAP_MAX_BYTES - _BITMAP_HEADER_SIZE) // 8
+# Python's set representation is much larger than the serialized eight-byte ID.
+# Keep aggregate state bounded well below SQLite's 8 MiB value ceiling.
+_BITMAP_AGGREGATE_MAX_ENTRIES = min(_BITMAP_MAX_ENTRIES, 100_000)
+_BITMAP_MAX_ID = (1 << 63) - 1
+
+
+class BitmapError(ValueError):
+    """A local bitmap value is malformed, oversized, or has an invalid ID."""
+
+
+def _bitmap_id(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise BitmapError("bitmap ID must be an integer")
+    if not 0 <= value <= _BITMAP_MAX_ID:
+        raise BitmapError("bitmap ID is outside the supported range")
+    return value
+
+
+def serialize_bitmap(ids: set[int]) -> bytes:
+    if len(ids) > _BITMAP_MAX_ENTRIES:
+        raise BitmapError("bitmap has too many entries")
+    ordered = sorted(ids)
+    result = bytearray(_BITMAP_MAGIC)
+    result.extend(len(ordered).to_bytes(4, "big"))
+    for value in ordered:
+        result.extend(value.to_bytes(8, "big"))
+    return bytes(result)
+
+
+def parse_bitmap(value: object) -> tuple[int, ...]:
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    if not isinstance(value, bytes):
+        raise BitmapError("bitmap must use local binary serialization")
+    if len(value) > _BITMAP_MAX_BYTES or len(value) < _BITMAP_HEADER_SIZE:
+        raise BitmapError("bitmap serialization has invalid length")
+    if not value.startswith(_BITMAP_MAGIC):
+        raise BitmapError("bitmap serialization has an unknown version")
+    count = int.from_bytes(value[len(_BITMAP_MAGIC):_BITMAP_HEADER_SIZE], "big")
+    # Reject before materializing the tuple below. This input may be a client-supplied
+    # BLOB, so the serialized size limit alone does not bound Python memory use.
+    if count > _BITMAP_AGGREGATE_MAX_ENTRIES:
+        raise BitmapError("bitmap exceeds local entry limit")
+    if count > _BITMAP_MAX_ENTRIES or len(value) != _BITMAP_HEADER_SIZE + count * 8:
+        raise BitmapError("bitmap serialization has invalid entry count")
+    values = tuple(int.from_bytes(value[offset:offset + 8], "big")
+                   for offset in range(_BITMAP_HEADER_SIZE, len(value), 8))
+    if any(item > _BITMAP_MAX_ID for item in values) or values != tuple(sorted(set(values))):
+        raise BitmapError("bitmap serialization is not canonical")
+    return values
+
+
+def bitmap_contains(bitmap: object, value: object) -> int | None:
+    if bitmap is None or value is None:
+        return None
+    return int(_bitmap_id(value) in set(parse_bitmap(bitmap)))
+
+
+def bitmap_valid(value: object) -> int:
+    if value is None:
+        return 1
+    try:
+        parse_bitmap(value)
+    except BitmapError:
+        return 0
+    return 1
+
+
+class BitmapAggregate:
+    def __init__(self) -> None:
+        self.ids: set[int] = set()
+
+    def step(self, value: object) -> None:
+        if value is None:
+            return
+        self.ids.add(_bitmap_id(value))
+        if len(self.ids) > _BITMAP_AGGREGATE_MAX_ENTRIES:
+            raise BitmapError("bitmap aggregate exceeds local entry limit")
+
+    def finalize(self) -> bytes | None:
+        return serialize_bitmap(self.ids) if self.ids else None
 
 
 def _rotate_left_64(value: int, amount: int) -> int:

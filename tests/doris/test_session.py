@@ -1337,6 +1337,70 @@ class DorisSessionTest(unittest.TestCase):
             "SELECT id, value FROM settings ORDER BY id").rows,
             [(1, "renamed"), (3, "second")])
 
+    def test_bitmap_aggregates_do_not_share_state_across_concurrent_sessions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "bitmap.db"
+            setup = DorisSession(sqlite3.connect(database_path, isolation_level=None))
+            try:
+                setup.execute("CREATE DATABASE analytics")
+                setup.execute("USE analytics")
+                setup.execute(
+                    "CREATE TABLE ids (id BIGINT) DUPLICATE KEY(id)")
+                setup.execute("INSERT INTO ids VALUES (1), (2), (3)")
+            finally:
+                setup.close()
+
+            barrier = threading.Barrier(2)
+            results: list[bytes | None] = [None, None]
+            failures: list[Exception] = []
+
+            def aggregate(index: int, condition: str) -> None:
+                session = DorisSession(sqlite3.connect(database_path, isolation_level=None))
+                try:
+                    session.execute("USE analytics")
+                    barrier.wait()
+                    results[index] = session.execute(
+                        f"SELECT BITMAP_AGG(id) FROM ids WHERE {condition}").rows[0][0]
+                except (sqlite3.Error, DorisError, threading.BrokenBarrierError) as exc:
+                    failures.append(exc)
+                finally:
+                    session.close()
+
+            threads = [threading.Thread(target=aggregate, args=(0, "id <= 2")),
+                       threading.Thread(target=aggregate, args=(1, "id >= 3"))]
+            for worker in threads:
+                worker.start()
+            for worker in threads:
+                worker.join()
+            self.assertEqual(failures, [])
+            self.assertEqual(results, [
+                b"SABM1\x00\x00\x00\x02" + (1).to_bytes(8, "big") + (2).to_bytes(8, "big"),
+                b"SABM1\x00\x00\x00\x01" + (3).to_bytes(8, "big"),
+            ])
+
+    def test_bitmap_guided_scan_cte_join_matches_usl_shape(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE links (src_id BIGINT, entity_id BIGINT) DUPLICATE KEY(src_id)")
+        self.session.execute(
+            "CREATE TABLE entities (entity_id BIGINT, label VARCHAR(16)) "
+            "DUPLICATE KEY(entity_id)")
+        self.session.execute("INSERT INTO links VALUES (7, 101), (7, 103), (8, 102)")
+        self.session.execute(
+            "INSERT INTO entities VALUES (101, 'first'), (102, 'second'), (103, 'third')")
+        result = self.session.execute("""
+            WITH guided AS (
+                SELECT bitmap_agg(entity_id) AS bm
+                FROM (SELECT src_id AS entity_id FROM links WHERE src_id = 7)
+            )
+            SELECT e.label FROM guided JOIN links AS lk
+              ON bitmap_contains(guided.bm, lk.src_id) = 1
+            JOIN entities AS e ON e.entity_id = lk.entity_id
+            ORDER BY e.entity_id
+        """)
+        self.assertEqual(result.rows, [("first",), ("third",)])
+
     def test_update_rejects_information_schema_multi_table_and_partition_forms(self) -> None:
         with self.assertRaises(DorisError) as read_only:
             self.session.execute(
