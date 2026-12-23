@@ -325,8 +325,7 @@ def _cte_relation_indexes(statement: str,
             position = start + 1
             if (position < end and tokens[position].kind == "word"
                     and tokens[position].value.upper() == "RECURSIVE"):
-                raise DorisError("DorisCompat v1 不支持递归 CTE", code=1235,
-                                 sqlstate="42000")
+                position += 1
             declared_names: set[str] = set()
             definitions: list[tuple[int, int]] = []
             while True:
@@ -452,7 +451,7 @@ def _main_select_after_with(tokens: list[_Token], with_index: int) -> int | None
     position = with_index + 1
     if (position < len(tokens) and tokens[position].kind == "word"
             and tokens[position].value.upper() == "RECURSIVE"):
-        return None
+        position += 1
     while position < len(tokens):
         if tokens[position].kind not in {"word", "identifier"}:
             return None
@@ -1517,20 +1516,16 @@ def _create_table_as_select(session: DorisSession, ctas, *,
             f"INSERT INTO {_quote(physical)} {rewritten}", tuple(parameters or ()))
         session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
     except DorisError:
-        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        _rollback_savepoint(session.conn, savepoint)
         raise
     except CatalogError as exc:
-        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        _rollback_savepoint(session.conn, savepoint)
         raise DorisError(str(exc), code=1050, sqlstate="42S01") from None
     except sqlite3.IntegrityError as exc:
-        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        _rollback_savepoint(session.conn, savepoint)
         raise DorisError(str(exc), code=1062, sqlstate="23000") from None
     except sqlite3.Error as exc:
-        session.conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-        session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        _rollback_savepoint(session.conn, savepoint)
         if "interrupted" in str(exc).lower():
             raise DorisError("查询超过时间限制", code=3024) from None
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
@@ -2352,14 +2347,24 @@ def _render_create_sql(table_name: str, columns: list[ColumnMetadata],
     return " ".join(parts)
 
 
+def _rollback_savepoint(conn: sqlite3.Connection, name: str) -> None:
+    if not conn.in_transaction:
+        return
+    try:
+        conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+    except sqlite3.OperationalError as exc:
+        if "no such savepoint" not in str(exc).lower():
+            raise
+
+
 @contextmanager
 def _savepoint(conn: sqlite3.Connection, name: str) -> Iterator[None]:
     conn.execute(f"SAVEPOINT {name}")
     try:
         yield
     except BaseException:
-        conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
-        conn.execute(f"RELEASE SAVEPOINT {name}")
+        _rollback_savepoint(conn, name)
         raise
     else:
         conn.execute(f"RELEASE SAVEPOINT {name}")
@@ -4877,6 +4882,11 @@ def _infer_projection_types(session: DorisSession, statement: str,
         return [None] * len(column_names)
     if tokens[0].kind == "word" and tokens[0].value.upper() == "WITH":
         position = 1
+        with_keyword = "WITH"
+        if (position < len(tokens) and tokens[position].kind == "word"
+                and tokens[position].value.upper() == "RECURSIVE"):
+            with_keyword = "WITH RECURSIVE"
+            position += 1
         definitions = []
         while position < len(tokens):
             definition_start = position
@@ -4915,14 +4925,15 @@ def _infer_projection_types(session: DorisSession, statement: str,
             break
 
         all_definitions = ", ".join(item[4] for item in definitions)
+        with_clause = f"{with_keyword} {all_definitions}"
         outputs = dict(cte_outputs or {})
         columns_by_name = {}
         for name, name_sql, output_names, _, _ in definitions:
             schema_statement = (
-                f"WITH {all_definitions} SELECT * FROM {name_sql} LIMIT 0")
-            for outer_definitions in reversed(cte_scope):
+                f"{with_clause} SELECT * FROM {name_sql} LIMIT 0")
+            for outer_with in reversed(cte_scope):
                 schema_statement = (
-                    f"WITH {outer_definitions} SELECT * FROM ({schema_statement}) LIMIT 0")
+                    f"{outer_with} SELECT * FROM ({schema_statement}) LIMIT 0")
             schema_bindings = sum(
                 token.kind == "symbol" and token.value == "?"
                 for token in _tokens(schema_statement))
@@ -4939,7 +4950,7 @@ def _infer_projection_types(session: DorisSession, statement: str,
             columns_by_name[name] = body_columns
             outputs[name] = [(column, None) for column in columns]
 
-        inner_scope = (*cte_scope, all_definitions)
+        inner_scope = (*cte_scope, with_clause)
         for _ in definitions:
             changed = False
             for name, _, output_names, body, _ in definitions:
@@ -4960,6 +4971,20 @@ def _infer_projection_types(session: DorisSession, statement: str,
             cte_scope=inner_scope)
     if tokens[0].kind != "word" or tokens[0].value.upper() != "SELECT":
         return [None] * len(column_names)
+    depth = 0
+    branch_end_index = None
+    for index, token in enumerate(tokens[1:], 1):
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth -= 1
+        elif (depth == 0 and token.kind == "word"
+              and token.value.upper() in {"UNION", "INTERSECT", "EXCEPT"}):
+            branch_end_index = index
+            break
+    if branch_end_index is not None:
+        statement = statement[:tokens[branch_end_index].start].rstrip()
+        tokens = tokens[:branch_end_index]
     depth = 0
     from_token = None
     for token in tokens[1:]:

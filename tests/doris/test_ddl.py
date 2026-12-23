@@ -91,6 +91,143 @@ class DorisDdlTest(unittest.TestCase):
         self.assertEqual(self.session.execute(
             "SELECT id, optional_value FROM copied").rows, [(1, None)])
 
+    def test_recursive_cte_identity_map_ctas_and_insert_overwrite(self) -> None:
+        self.session.execute(
+            "CREATE TABLE customer_projection ("
+            "source_type VARCHAR(64), source_pk VARCHAR(64)) "
+            "DUPLICATE KEY(source_type)")
+        self.session.execute(
+            "CREATE TABLE customer_matching ("
+            "src_a VARCHAR(64), pk_a VARCHAR(64), "
+            "src_b VARCHAR(64), pk_b VARCHAR(64)) "
+            "DUPLICATE KEY(src_a)")
+        self.session.execute(
+            "INSERT INTO customer_projection VALUES "
+            "('crm', '1'), ('web', 'a'), ('erp', 'x'), ('crm', '2')")
+        # Intentional cycle (crm:1 <-> web:a <-> erp:x) plus an isolated node (crm:2).
+        self.session.execute(
+            "INSERT INTO customer_matching VALUES "
+            "('crm', '1', 'web', 'a'), ('web', 'a', 'erp', 'x')")
+
+        self.session.execute(
+            "CREATE TABLE customer_identity_map "
+            "UNIQUE KEY(source_pk, source_type) AS "
+            "WITH RECURSIVE edges(from_source_type, from_source_pk, to_source_type, to_source_pk) AS ("
+            "  SELECT CAST(src_a AS VARCHAR(256)), CAST(pk_a AS VARCHAR), "
+            "         CAST(src_b AS VARCHAR(256)), CAST(pk_b AS VARCHAR) FROM customer_matching "
+            "  UNION ALL "
+            "  SELECT CAST(src_b AS VARCHAR(256)), CAST(pk_b AS VARCHAR), "
+            "         CAST(src_a AS VARCHAR(256)), CAST(pk_a AS VARCHAR) FROM customer_matching "
+            "), "
+            "nodes AS ("
+            "  SELECT DISTINCT CAST(source_type AS VARCHAR(256)) AS source_type, "
+            "         CAST(source_pk AS VARCHAR) AS source_pk FROM customer_projection "
+            "), "
+            "reachable(node_source_type, node_source_pk, component_source_type, component_source_pk) AS ("
+            "  SELECT source_type, source_pk, source_type, source_pk FROM nodes "
+            "  UNION DISTINCT "
+            "  SELECT r.node_source_type, r.node_source_pk, e.to_source_type, e.to_source_pk "
+            "  FROM reachable r JOIN edges e "
+            "    ON e.from_source_type = r.component_source_type "
+            "   AND e.from_source_pk = r.component_source_pk "
+            "), "
+            "ranked_components AS ("
+            "  SELECT node_source_type, node_source_pk, component_source_type, component_source_pk, "
+            "         ROW_NUMBER() OVER (PARTITION BY node_source_type, node_source_pk "
+            "                            ORDER BY component_source_type, component_source_pk) AS component_rank "
+            "  FROM reachable "
+            "), "
+            "components AS ("
+            "  SELECT node_source_type, node_source_pk, component_source_type, component_source_pk "
+            "  FROM ranked_components WHERE component_rank = 1 "
+            ") "
+            "SELECT node_source_pk AS source_pk, "
+            "       CAST(node_source_type AS VARCHAR(256)) AS source_type, "
+            "       (UNIX_TIMESTAMP(NOW()) * 1000 * 4194304) + "
+            "       DENSE_RANK() OVER (ORDER BY component_source_type, component_source_pk) AS entity_id "
+            "FROM components")
+
+        first = self.session.execute(
+            "SELECT source_type, source_pk, entity_id "
+            "FROM customer_identity_map ORDER BY source_type, source_pk").rows
+        self.assertEqual(len(first), 4)
+        by_node = {(st, pk): eid for st, pk, eid in first}
+        # crm:1, erp:x, web:a share one entity_id; crm:2 has a distinct entity_id.
+        self.assertEqual(by_node[("crm", "1")], by_node[("web", "a")])
+        self.assertEqual(by_node[("crm", "1")], by_node[("erp", "x")])
+        self.assertNotEqual(by_node[("crm", "1")], by_node[("crm", "2")])
+        first_comp_id = by_node[("crm", "1")]
+
+        # Add a new node and execute incremental INSERT OVERWRITE referencing target table itself.
+        self.session.execute("INSERT INTO customer_projection VALUES ('crm', '3')")
+        self.session.execute(
+            "INSERT OVERWRITE customer_identity_map "
+            "WITH RECURSIVE edges(from_source_type, from_source_pk, to_source_type, to_source_pk) AS ("
+            "  SELECT CAST(src_a AS VARCHAR(256)), CAST(pk_a AS VARCHAR), "
+            "         CAST(src_b AS VARCHAR(256)), CAST(pk_b AS VARCHAR) FROM customer_matching "
+            "  UNION ALL "
+            "  SELECT CAST(src_b AS VARCHAR(256)), CAST(pk_b AS VARCHAR), "
+            "         CAST(src_a AS VARCHAR(256)), CAST(pk_a AS VARCHAR) FROM customer_matching "
+            "), "
+            "nodes AS ("
+            "  SELECT DISTINCT CAST(source_type AS VARCHAR(256)) AS source_type, "
+            "         CAST(source_pk AS VARCHAR) AS source_pk FROM customer_projection "
+            "), "
+            "reachable(node_source_type, node_source_pk, component_source_type, component_source_pk) AS ("
+            "  SELECT source_type, source_pk, source_type, source_pk FROM nodes "
+            "  UNION DISTINCT "
+            "  SELECT r.node_source_type, r.node_source_pk, e.to_source_type, e.to_source_pk "
+            "  FROM reachable r JOIN edges e "
+            "    ON e.from_source_type = r.component_source_type "
+            "   AND e.from_source_pk = r.component_source_pk "
+            "), "
+            "ranked_components AS ("
+            "  SELECT node_source_type, node_source_pk, component_source_type, component_source_pk, "
+            "         ROW_NUMBER() OVER (PARTITION BY node_source_type, node_source_pk "
+            "                            ORDER BY component_source_type, component_source_pk) AS component_rank "
+            "  FROM reachable "
+            "), "
+            "components AS ("
+            "  SELECT node_source_type, node_source_pk, component_source_type, component_source_pk "
+            "  FROM ranked_components WHERE component_rank = 1 "
+            "), "
+            "existing_component_ids AS ("
+            "  SELECT c.component_source_type, c.component_source_pk, "
+            "         COUNT(DISTINCT existing.entity_id) AS existing_entity_count, "
+            "         MIN(existing.entity_id) AS inherited_entity_id "
+            "  FROM components c "
+            "  LEFT JOIN customer_identity_map existing "
+            "    ON existing.source_type = c.node_source_type "
+            "   AND existing.source_pk = c.node_source_pk "
+            "  GROUP BY c.component_source_type, c.component_source_pk "
+            "), "
+            "component_ids AS ("
+            "  SELECT component_source_type, component_source_pk, "
+            "         existing_entity_count, inherited_entity_id, "
+            "         DENSE_RANK() OVER (ORDER BY component_source_type, component_source_pk) AS new_component_rank "
+            "  FROM existing_component_ids "
+            ") "
+            "SELECT c.node_source_pk AS source_pk, "
+            "       CAST(c.node_source_type AS VARCHAR(256)) AS source_type, "
+            "       CASE WHEN ci.inherited_entity_id IS NOT NULL THEN ci.inherited_entity_id ELSE "
+            "         (SELECT GREATEST(COALESCE(MAX(entity_id), 0), UNIX_TIMESTAMP(NOW()) * 1000 * 4194304) "
+            "          FROM customer_identity_map) + ci.new_component_rank END AS entity_id "
+            "FROM components c "
+            "JOIN component_ids ci "
+            "  ON ci.component_source_type = c.component_source_type "
+            " AND ci.component_source_pk = c.component_source_pk")
+
+        second = self.session.execute(
+            "SELECT source_type, source_pk, entity_id "
+            "FROM customer_identity_map ORDER BY source_type, source_pk").rows
+        self.assertEqual(len(second), 5)
+        by_node_after = {(st, pk): eid for st, pk, eid in second}
+        self.assertEqual(by_node_after[("crm", "1")], first_comp_id)
+        self.assertEqual(by_node_after[("web", "a")], first_comp_id)
+        self.assertEqual(by_node_after[("erp", "x")], first_comp_id)
+        self.assertEqual(by_node_after[("crm", "2")], by_node[("crm", "2")])
+        self.assertNotIn(by_node_after[("crm", "3")], set(by_node.values()))
+
     def test_unique_ctas_rejects_null_or_duplicate_keys_without_catalog_state(self) -> None:
         for table_name, source in (("null_key", "SELECT NULL AS id"),
                                    ("duplicate_key", "SELECT 1 AS id UNION ALL SELECT 1")):

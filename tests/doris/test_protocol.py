@@ -2030,6 +2030,50 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_recursive_cte_executes_with_bound_parameters(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                statement_id, count = client.prepare(
+                    "WITH RECURSIVE seq(n, label) AS ("
+                    "SELECT ?, 'seed' "
+                    "UNION ALL "
+                    "SELECT n + 1, label || 'x' FROM seq WHERE n < ?) "
+                    "SELECT n, label FROM seq ORDER BY n")
+                self.assertEqual(count, 2)
+                self.assertEqual(
+                    client.prepared_result_metadata,
+                    [("n", wire.MYSQL_TYPE_VAR_STRING),
+                     ("label", wire.MYSQL_TYPE_VAR_STRING)])
+                # Untyped `?` anchor output is reported and encoded as VARCHAR.
+                self.assertEqual(
+                    client.execute(statement_id, [1, 5]).rows,
+                    [["1", "seed"], ["2", "seedx"], ["3", "seedxx"],
+                     ["4", "seedxxx"], ["5", "seedxxxx"]])
+
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE nodes (id INT NOT NULL, parent_id INT) "
+                    "UNIQUE KEY(id)")
+                client.query(
+                    "INSERT INTO nodes VALUES (1, NULL), (2, 1), (3, 2), (4, 1)")
+                tree_id, tree_count = client.prepare(
+                    "WITH RECURSIVE tree(id) AS ("
+                    "SELECT id FROM nodes WHERE id = ? "
+                    "UNION ALL "
+                    "SELECT n.id FROM nodes n JOIN tree t ON n.parent_id = t.id) "
+                    "SELECT id FROM tree ORDER BY id")
+                self.assertEqual(tree_count, 1)
+                self.assertEqual(
+                    client.prepared_result_metadata,
+                    [("id", wire.MYSQL_TYPE_LONG)])
+                self.assertEqual(
+                    client.execute(tree_id, [1]).rows,
+                    [[1], [2], [3], [4]])
+            finally:
+                client.close()
+
     def test_named_unique_constraint_over_mysql_protocol(self) -> None:
         with DorisServer() as server:
             client = server.connect()

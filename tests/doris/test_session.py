@@ -705,33 +705,124 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(limited_bytes.rows, [("12345",)])
         self.assertTrue(limited_bytes.truncated)
 
-    def test_recursive_and_malformed_ctes_are_rejected_without_mutation(self) -> None:
+    def test_malformed_ctes_are_rejected_without_mutation(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
         self.session.execute("USE analytics")
         self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
         statements = (
-            (("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq) "
-              "SELECT n FROM seq"), "递归"),
-            ("SELECT (WITH RECURSIVE seq AS (SELECT 1) SELECT * FROM seq)", "递归"),
-            ("WITH missing_as (SELECT 1) SELECT * FROM missing_as", "CTE"),
-            ("WITH bad AS SELECT 1 SELECT * FROM bad", "CTE"),
-            (("WITH repeated AS (SELECT 1), repeated AS (SELECT 2) "
-              "SELECT * FROM repeated"), "CTE"),
+            "WITH missing_as (SELECT 1) SELECT * FROM missing_as",
+            "WITH bad AS SELECT 1 SELECT * FROM bad",
+            ("WITH repeated AS (SELECT 1), repeated AS (SELECT 2) "
+             "SELECT * FROM repeated"),
+            "WITH RECURSIVE missing_as (SELECT 1) SELECT * FROM missing_as",
+            "WITH RECURSIVE bad AS SELECT 1 SELECT * FROM bad",
+            ("WITH RECURSIVE repeated AS (SELECT 1), repeated AS (SELECT 2) "
+             "SELECT * FROM repeated"),
+            "WITH RECURSIVE empty_cte AS () SELECT * FROM empty_cte",
+            "WITH RECURSIVE",
         )
-        for statement, message in statements:
+        for statement in statements:
             with self.subTest(statement=statement):
                 with self.assertRaises(DorisError) as raised:
                     self.session.execute(statement)
-                self.assertEqual(raised.exception.code, 1235 if "递归" in message else 1064)
-                if "递归" in message:
-                    self.assertIn("递归", raised.exception.message)
-
-        with self.assertRaises(DorisError) as rejected_write:
-            self.session.execute(
-                "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq) "
-                "INSERT INTO events SELECT n FROM seq")
-        self.assertEqual(rejected_write.exception.code, 1235)
+                self.assertEqual(raised.exception.code, 1064)
         self.assertEqual(self.session.execute("SELECT id FROM events").rows, [])
+
+    def test_recursive_cte_series_nesting_qualify_and_unique_insert(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE seq (id INT NOT NULL, label VARCHAR(16)) "
+            "UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO seq VALUES (1, 'seed')")
+
+        series = self.session.execute(
+            "WITH RECURSIVE s(n) AS ("
+            "SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 5) "
+            "SELECT n FROM s ORDER BY n")
+        self.assertEqual(series.rows, [(1,), (2,), (3,), (4,), (5,)])
+
+        nested = self.session.execute(
+            "SELECT n FROM ("
+            "WITH RECURSIVE s(n) AS ("
+            "SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 4) "
+            "SELECT n FROM s"
+            ") AS sub ORDER BY n DESC")
+        self.assertEqual(nested.rows, [(4,), (3,), (2,), (1,)])
+
+        qualified = self.session.execute(
+            "WITH RECURSIVE s(n) AS ("
+            "SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 6) "
+            "SELECT n FROM s "
+            "QUALIFY ROW_NUMBER() OVER (ORDER BY n DESC) <= 2 "
+            "ORDER BY n")
+        self.assertEqual(qualified.rows, [(5,), (6,)])
+
+        # CTE name shadows real table `seq`; `analytics.seq` still reads the base table.
+        shadow = self.session.execute(
+            "WITH RECURSIVE seq(n) AS ("
+            "SELECT id FROM analytics.seq UNION ALL SELECT n + 1 FROM seq WHERE n < 3) "
+            "SELECT n FROM seq ORDER BY n")
+        self.assertEqual(shadow.rows, [(1,), (2,), (3,)])
+
+        # INSERT INTO unique_tbl WITH RECURSIVE ... must upsert via ON CONFLICT.
+        self.session.execute(
+            "INSERT INTO seq WITH RECURSIVE gen(id, label) AS ("
+            "SELECT 1, 'updated' UNION ALL "
+            "SELECT id + 1, 'row' FROM gen WHERE id < 3) "
+            "SELECT id, label FROM gen")
+        self.assertEqual(
+            self.session.execute("SELECT id, label FROM seq ORDER BY id").rows,
+            [(1, "updated"), (2, "row"), (3, "row")])
+
+    def test_recursive_cte_base_table_rewriting_in_anchor_and_recursive_members(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE roots (id INT NOT NULL) DUPLICATE KEY(id)")
+        self.session.execute(
+            "CREATE TABLE edges (src INT NOT NULL, dst INT NOT NULL) DUPLICATE KEY(src)")
+        self.session.execute("INSERT INTO roots VALUES (1)")
+        self.session.execute("INSERT INTO edges VALUES (1, 2), (2, 3), (3, 4)")
+
+        result = self.session.execute(
+            "WITH RECURSIVE walk(id) AS ("
+            "SELECT id FROM roots "
+            "UNION DISTINCT "
+            "SELECT e.dst FROM walk w JOIN edges e ON e.src = w.id) "
+            "SELECT id FROM walk ORDER BY id")
+        self.assertEqual(result.rows, [(1,), (2,), (3,), (4,)])
+
+    def test_recursive_cte_infinite_loop_aborts_with_timeout_without_corruption(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute("CREATE TABLE events (id INT NOT NULL) UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO events VALUES (42)")
+
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute(
+                "WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) "
+                "SELECT n FROM inf",
+                timeout=0.2)
+        self.assertEqual(raised.exception.code, 3024)
+
+        with self.assertRaises(DorisError) as write_raised:
+            self.session.execute(
+                "INSERT OVERWRITE events "
+                "WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) "
+                "SELECT n FROM inf",
+                timeout=0.2)
+        self.assertEqual(write_raised.exception.code, 3024)
+        self.assertEqual(self.session.execute("SELECT id FROM events").rows, [(42,)])
+
+        with self.assertRaises(DorisError) as ctas_raised:
+            self.session.execute(
+                "CREATE TABLE bad_ctas UNIQUE KEY(n) AS "
+                "WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) "
+                "SELECT n FROM inf",
+                timeout=0.2)
+        self.assertEqual(ctas_raised.exception.code, 3024)
+        self.assertIsNone(self.session.catalog.table("analytics", "bad_ctas"))
 
     def test_row_number_order_partition_case_nulls_cte_and_parameters(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
