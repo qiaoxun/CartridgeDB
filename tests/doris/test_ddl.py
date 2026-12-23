@@ -66,7 +66,7 @@ class DorisDdlTest(unittest.TestCase):
             "SELECT id, label FROM copied ORDER BY id").rows,
             [(1, "one"), (2, "two")])
         create_sql = self.session.execute("SHOW CREATE TABLE copied").rows[0][1]
-        self.assertIn("DUPLICATE KEY (`id`)", create_sql)
+        self.assertIn("\nDUPLICATE KEY(`id`)", create_sql)
         self.assertIn("DISTRIBUTED BY HASH(id) BUCKETS 2", create_sql)
         self.assertNotIn("AS SELECT", create_sql.upper())
 
@@ -77,7 +77,7 @@ class DorisDdlTest(unittest.TestCase):
         assert record is not None
         self.assertEqual(record["key_model"], "DUPLICATE")
         self.assertEqual(record["key_columns"], ["id"])
-        self.assertIn("DUPLICATE KEY (`id`)",
+        self.assertIn("\nDUPLICATE KEY(`id`)",
                       self.session.execute("SHOW CREATE TABLE copied").rows[0][1])
 
     def test_unique_ctas_only_marks_key_columns_not_null(self) -> None:
@@ -284,8 +284,10 @@ class DorisDdlTest(unittest.TestCase):
             r"CREATE TABLE analytics.escaped COMMENT 'it\'s a \\ path\nline2\tcol\rend\0x' "
             "PROPERTIES ('replication_num'='1') AS SELECT 1 AS id")
         escaped_create = self.session.execute("SHOW CREATE TABLE analytics.escaped").rows[0][1]
+        self.assertIn("\nDUPLICATE KEY(", escaped_create)
+        comment_and_options = escaped_create.replace("\nDUPLICATE KEY(", " DUPLICATE KEY(", 1)
         for control_char in ("\n", "\r", "\t", "\0"):
-            self.assertNotIn(control_char, escaped_create)
+            self.assertNotIn(control_char, comment_and_options)
         self.assertEqual(self.session.execute(
             "SELECT TABLE_COMMENT FROM information_schema.tables "
             "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='escaped'").rows,
@@ -828,7 +830,9 @@ class DorisDdlTest(unittest.TestCase):
         self.session.execute("ALTER TABLE settings RENAME COLUMN tenant_id TO account_id")
 
         create_sql = self.session.execute("SHOW CREATE TABLE settings").rows[0][1]
-        self.assertIn("UNIQUE KEY (`account_id`, `name`)", create_sql)
+        self.assertIn("\nUNIQUE KEY(`account_id`, `name`)", create_sql)
+        self.assertNotIn("\nDUPLICATE KEY(", create_sql)
+        self.assertNotIn("\nAGGREGATE KEY(", create_sql)
 
     def test_add_named_unique_constraint_matching_unique_key_is_idempotent(self) -> None:
         self.session.execute(
@@ -1254,7 +1258,7 @@ class DorisDdlTest(unittest.TestCase):
         self.assertTrue(any(row[1] == source_constraint["index_name"] and row[2]
                             for row in indexes))
         self.assertTrue(target["columns"][0]["auto_increment"])
-        self.assertIn("UNIQUE KEY (`id`)", self.session.execute(
+        self.assertIn("\nUNIQUE KEY(`id`)", self.session.execute(
             "SHOW CREATE TABLE target").rows[0][1])
         self.assertIn("CONSTRAINT `uq_code` UNIQUE (`code`)",
                       self.session.execute("SHOW CREATE TABLE target").rows[0][1])
@@ -1424,6 +1428,76 @@ class DorisDdlTest(unittest.TestCase):
             "SELECT id, value FROM ontology_dw.target").rows, [(1, "old")])
         self.assertEqual(self.session.execute(
             "SELECT id, value FROM ontology.staging").rows, [(2, "other-db")])
+
+    def test_show_create_table_uses_doris_key_clause_format_and_roundtrips(self) -> None:
+        self.session.execute(
+            "CREATE TABLE unique_model ENGINE=OLAP UNIQUE KEY(id) "
+            "COMMENT 'entity table' DISTRIBUTED BY HASH(id) BUCKETS 2 "
+            "PROPERTIES ('replication_num'='1') AS SELECT 1 AS id, 'a' AS label")
+        unique_sql = self.session.execute("SHOW CREATE TABLE unique_model").rows[0][1]
+        self.assertIn("\nUNIQUE KEY(`id`)", unique_sql)
+        self.assertNotIn("\nDUPLICATE KEY(", unique_sql)
+        self.assertNotIn("\nAGGREGATE KEY(", unique_sql)
+        self.assertNotIn(" \nUNIQUE KEY(", unique_sql)
+
+        self.session.execute("ALTER TABLE unique_model ADD COLUMN note VARCHAR(20)")
+        altered_sql = self.session.execute("SHOW CREATE TABLE unique_model").rows[0][1]
+        self.assertIn("\nUNIQUE KEY(`id`)", altered_sql)
+        self.assertIn("ENGINE=OLAP", altered_sql)
+        self.assertIn("COMMENT 'entity table'", altered_sql)
+        self.assertIn("DISTRIBUTED BY HASH(id) BUCKETS 2", altered_sql)
+        self.assertIn("PROPERTIES ('replication_num'='1')", altered_sql)
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='unique_model'").rows,
+            [("entity table",)])
+
+        self.session.execute(
+            "CREATE TABLE dup_model DUPLICATE KEY(id) AS SELECT 1 AS id")
+        dup_sql = self.session.execute("SHOW CREATE TABLE dup_model").rows[0][1]
+        self.assertIn("\nDUPLICATE KEY(`id`)", dup_sql)
+        self.assertNotIn("\nUNIQUE KEY(", dup_sql)
+
+    def test_plain_create_table_show_create_formats_key_clause_and_roundtrips(self) -> None:
+        self.session.execute(
+            "CREATE TABLE opt (id INT NOT NULL) UNIQUE KEY(id) COMMENT 'hi'")
+        opt_sql = self.session.execute("SHOW CREATE TABLE opt").rows[0][1]
+        self.assertIn("\nUNIQUE KEY(`id`)", opt_sql)
+        self.assertIn("COMMENT 'hi'", opt_sql)
+        self.assertNotIn("\nDUPLICATE KEY(", opt_sql)
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='opt'").rows,
+            [("hi",)])
+
+        self.session.execute("ALTER TABLE opt ADD COLUMN note VARCHAR(20)")
+        altered_opt_sql = self.session.execute("SHOW CREATE TABLE opt").rows[0][1]
+        self.assertIn("\nUNIQUE KEY(`id`)", altered_opt_sql)
+        self.assertIn("COMMENT 'hi'", altered_opt_sql)
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='opt'").rows,
+            [("hi",)])
+
+        self.session.execute(
+            "CREATE TABLE dup_plain (id INT NOT NULL) DUPLICATE KEY(id) COMMENT 'dup'")
+        dup_sql = self.session.execute("SHOW CREATE TABLE dup_plain").rows[0][1]
+        self.assertIn("\nDUPLICATE KEY(`id`)", dup_sql)
+        self.assertIn("COMMENT 'dup'", dup_sql)
+        self.assertNotIn("\nUNIQUE KEY(", dup_sql)
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='dup_plain'").rows,
+            [("dup",)])
+
+        self.session.execute("ALTER TABLE dup_plain ADD COLUMN note VARCHAR(20)")
+        altered_dup_sql = self.session.execute("SHOW CREATE TABLE dup_plain").rows[0][1]
+        self.assertIn("\nDUPLICATE KEY(`id`)", altered_dup_sql)
+        self.assertIn("COMMENT 'dup'", altered_dup_sql)
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_COMMENT FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='dup_plain'").rows,
+            [("dup",)])
 
 
 if __name__ == "__main__":  # pragma: no cover

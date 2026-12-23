@@ -815,6 +815,7 @@ def execute(session: DorisSession, statement: str, *,
             raise DorisError("DorisCompat v1 不支持 INSERT RETURNING",
                              code=1235, sqlstate="42000")
         _reject_sqlite_insert_conflict_syntax(tokens)
+        text = _unwrap_parenthesized_insert_query(text)
         auto_target = _auto_increment_insert_target(session, text)
         session.begin_if_needed(immediate=auto_target is not None)
         return _execute_sqlite(session, text, parameters=parameters)
@@ -1574,10 +1575,14 @@ def _create_table(session: DorisSession, statement: str, *,
     if not session.catalog.has_database(database):
         raise DorisError(f"未知数据库：{database}", code=1049, sqlstate="42000")
 
+    create_options = _create_table_option_segments(statement)
+    create_sql = _render_create_sql(
+        table_name, columns, key_columns, key_model,
+        create_options=create_options)
     session.conn.execute("SAVEPOINT doris_create_table")
     try:
         physical = session.catalog.register_table(
-            database, table_name, columns, key_columns, statement,
+            database, table_name, columns, key_columns, create_sql,
             key_model=key_model, if_not_exists=bool(match.group(1)))
         if physical is None:
             session.conn.execute("RELEASE SAVEPOINT doris_create_table")
@@ -2337,14 +2342,14 @@ def _render_create_sql(table_name: str, columns: list[ColumnMetadata],
     keys = ", ".join(f"`{name.replace('`', '``')}`" for name in key_columns)
     table = table_name.replace("`", "``")
     before_key, after_key = create_options
-    parts = [f"CREATE TABLE `{table}` ({', '.join(declarations)})"]
+    rendered = f"CREATE TABLE `{table}` ({', '.join(declarations)})"
     if before_key:
-        parts.append(before_key)
+        rendered += f" {before_key}"
     if key_columns:
-        parts.append(f"{key_model} KEY ({keys})")
+        rendered += f"\n{key_model} KEY({keys})"
     if after_key:
-        parts.append(after_key)
-    return " ".join(parts)
+        rendered += f" {after_key}"
+    return rendered
 
 
 def _rollback_savepoint(conn: sqlite3.Connection, name: str) -> None:
@@ -3226,6 +3231,7 @@ def _rewrite_mysql_async_server_variables(session: DorisSession, statement: str)
 def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
                               bound_parameters: bool = False) -> str:
     if first_keyword(statement) == "INSERT":
+        statement = _unwrap_parenthesized_insert_query(statement)
         statement = _rewrite_implicit_insert_defaults(session, statement)
     statement = _rewrite_mysql_async_server_variables(session, statement)
     _validate_like_patterns(statement, bound_parameters=bound_parameters)
@@ -3734,6 +3740,80 @@ def _implicit_default_expression(column: ColumnMetadata) -> str:
         f"of type {column['type']}", code=1364, sqlstate="HY000")
 
 
+def _unwrap_parenthesized_insert_query(statement: str) -> str:
+    """Unwrap outer parentheses wrapping an entire INSERT ... (SELECT|WITH ...) query."""
+    tokens = _tokens(statement)
+    if (len(tokens) < 4
+            or tokens[0].kind != "word" or tokens[0].value.upper() != "INSERT"
+            or tokens[1].kind != "word" or tokens[1].value.upper() != "INTO"):
+        return statement
+
+    def matching_close(opening: int, end: int) -> int | None:
+        depth = 0
+        for index in range(opening, end):
+            if tokens[index].kind == "symbol" and tokens[index].value == "(":
+                depth += 1
+            elif tokens[index].kind == "symbol" and tokens[index].value == ")":
+                depth -= 1
+                if depth == 0:
+                    return index
+        return None
+
+    cursor = 2
+    if cursor >= len(tokens) or tokens[cursor].kind not in {"word", "identifier"}:
+        return statement
+    cursor += 1
+    while (cursor + 1 < len(tokens)
+           and tokens[cursor].kind == "symbol" and tokens[cursor].value == "."
+           and tokens[cursor + 1].kind in {"word", "identifier"}):
+        cursor += 2
+    peek = cursor
+    while (peek < len(tokens)
+           and tokens[peek].kind == "symbol" and tokens[peek].value == "("):
+        peek += 1
+    starts_with_query = (
+        peek > cursor and peek < len(tokens)
+        and tokens[peek].kind == "word"
+        and tokens[peek].value.upper() in {"SELECT", "WITH"})
+    if peek > cursor and not starts_with_query:
+        close = matching_close(cursor, len(tokens))
+        if close is None:
+            return statement
+        cursor = close + 1
+
+    end = len(tokens) - 1
+    if end >= cursor and tokens[end].kind == "symbol" and tokens[end].value == ";":
+        end -= 1
+
+    pairs: list[tuple[int, int]] = []
+    start = cursor
+    while (start < end
+           and tokens[start].kind == "symbol" and tokens[start].value == "("
+           and tokens[end].kind == "symbol" and tokens[end].value == ")"):
+        if matching_close(start, end + 1) != end:
+            return statement
+        pairs.append((start, end))
+        inner = tokens[start + 1]
+        if inner.kind == "word" and inner.value.upper() in {"SELECT", "WITH"}:
+            outer_start = tokens[pairs[0][0]].start
+            opening_pad = (
+                " " if outer_start > 0 and not statement[outer_start - 1].isspace()
+                else "")
+            replacements = []
+            for index, (open_idx, close_idx) in enumerate(pairs):
+                replacements.append((
+                    tokens[open_idx].start, tokens[open_idx].end,
+                    opening_pad if index == 0 else ""))
+                replacements.append((tokens[close_idx].start, tokens[close_idx].end, ""))
+            return _apply_replacements(statement, replacements)
+        if inner.kind == "symbol" and inner.value == "(":
+            start += 1
+            end -= 1
+            continue
+        return statement
+    return statement
+
+
 def _rewrite_implicit_insert_defaults(session: DorisSession, statement: str) -> str:
     """Fill omitted local NOT NULL columns for explicit-list INSERT compatibility.
 
@@ -4082,8 +4162,11 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
                     max_rows: int | None = None,
                     max_bytes: int | None = None,
                     parameters: Sequence | None = None) -> Result:
-    auto_target = (_auto_increment_insert_target(session, statement)
-                   if first_keyword(statement) == "INSERT" else None)
+    if first_keyword(statement) == "INSERT":
+        statement = _unwrap_parenthesized_insert_query(statement)
+        auto_target = _auto_increment_insert_target(session, statement)
+    else:
+        auto_target = None
     bindings = tuple(parameters or ())
     if auto_target is not None:
         statement, bindings = _prepare_auto_increment_values(

@@ -2210,6 +2210,43 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_insert_parenthesized_select_with_bindings(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE proto_paren_ins")
+                client.init_db("proto_paren_ins")
+                client.query(
+                    "CREATE TABLE source (id INT NOT NULL, label VARCHAR(32)) "
+                    "DUPLICATE KEY(id)")
+                client.query(
+                    "CREATE TABLE dup_target (id INT NOT NULL, label VARCHAR(32)) "
+                    "DUPLICATE KEY(id)")
+                client.query(
+                    "CREATE TABLE uniq_target (id INT NOT NULL, label VARCHAR(32)) "
+                    "UNIQUE KEY(id)")
+                client.query("INSERT INTO source VALUES (1, 'one'), (2, 'two')")
+                client.query("INSERT INTO uniq_target VALUES (1, 'old'), (3, 'keep')")
+
+                for table in ("dup_target", "uniq_target"):
+                    statement_id, parameter_count = client.prepare(
+                        f"INSERT INTO {table} (id, label)\n"
+                        "(\n"
+                        "  SELECT id, label FROM source WHERE id >= ?\n"
+                        ")"
+                    )
+                    self.assertEqual(parameter_count, 1)
+                    client.execute(statement_id, [1])
+
+                self.assertEqual(
+                    client.query("SELECT id, label FROM dup_target ORDER BY id").rows,
+                    [["1", "one"], ["2", "two"]])
+                self.assertEqual(
+                    client.query("SELECT id, label FROM uniq_target ORDER BY id").rows,
+                    [["1", "one"], ["2", "two"], ["3", "keep"]])
+            finally:
+                client.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

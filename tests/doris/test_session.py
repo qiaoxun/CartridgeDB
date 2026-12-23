@@ -1940,6 +1940,137 @@ class DorisSessionTest(unittest.TestCase):
             self.session.execute("SET @@session.wait_timeout = 1")
         self.assertEqual(assignment.exception.code, 1235)
 
+    def test_insert_parenthesized_select_duplicate_and_unique_upsert(self) -> None:
+        self.session.execute("CREATE DATABASE ontology_dw")
+        self.session.execute("USE ontology_dw")
+        self.session.execute(
+            "CREATE TABLE `customer_matching__dbt_tmp` ("
+            "`pk_a` VARCHAR(20), `src_a` VARCHAR(20), "
+            "`pk_b` VARCHAR(20), `src_b` VARCHAR(20), `confidence` DOUBLE) "
+            "DUPLICATE KEY(pk_a)")
+        self.session.execute(
+            "CREATE TABLE `customer_matching_dup` ("
+            "`pk_a` VARCHAR(20), `src_a` VARCHAR(20), "
+            "`pk_b` VARCHAR(20), `src_b` VARCHAR(20), `confidence` DOUBLE) "
+            "DUPLICATE KEY(pk_a)")
+        self.session.execute(
+            "CREATE TABLE `customer_matching_uniq` ("
+            "`pk_a` VARCHAR(20) NOT NULL, `src_a` VARCHAR(20), "
+            "`pk_b` VARCHAR(20), `src_b` VARCHAR(20), `confidence` DOUBLE) "
+            "UNIQUE KEY(pk_a)")
+        self.session.execute(
+            "INSERT INTO `customer_matching__dbt_tmp` VALUES "
+            "('a1', 'crm', 'b1', 'erp', 0.9), ('a2', 'crm', 'b2', 'erp', 0.5)")
+        self.session.execute(
+            "INSERT INTO `customer_matching_uniq` VALUES "
+            "('a1', 'old', 'b0', 'old', 0.1), ('a3', 'keep', 'b3', 'keep', 1.0)")
+
+        dup_sql = (
+            "insert into `ontology_dw`.`customer_matching_dup` "
+            "(`pk_a`, `src_a`, `pk_b`, `src_b`, `confidence`)\n"
+            "(\n"
+            "   select `pk_a`, `src_a`, `pk_b`, `src_b`, `confidence`\n"
+            "   from `ontology_dw`.`customer_matching__dbt_tmp`\n"
+            ")"
+        )
+        self.session.execute(dup_sql)
+        self.assertEqual(self.session.execute(
+            "SELECT pk_a, confidence FROM customer_matching_dup ORDER BY pk_a").rows,
+            [("a1", 0.9), ("a2", 0.5)])
+
+        uniq_sql = dup_sql.replace("customer_matching_dup", "customer_matching_uniq")
+        self.session.execute(uniq_sql)
+        self.assertEqual(self.session.execute(
+            "SELECT pk_a, src_a, confidence FROM customer_matching_uniq ORDER BY pk_a").rows,
+            [("a1", "crm", 0.9), ("a2", "crm", 0.5), ("a3", "keep", 1.0)])
+
+        # Nested outer parens, no space before "(", and comments/literals containing ")"
+        self.session.execute(
+            "INSERT INTO customer_matching_dup "
+            "(pk_a, src_a, pk_b, src_b, confidence)("
+            "/* ) */ (SELECT /* ) */ 'a4', ')', 'b4', 'erp', 0.8 -- )\n)"
+            ")")
+        self.assertEqual(self.session.execute(
+            "SELECT src_a FROM customer_matching_dup WHERE pk_a = 'a4'").rows,
+            [(")",)])
+
+        # Parenthesized WITH ... SELECT on both DUPLICATE KEY and UNIQUE KEY
+        self.session.execute(
+            "INSERT INTO customer_matching_dup "
+            "(pk_a, src_a, pk_b, src_b, confidence) ("
+            "WITH src AS (SELECT 'a5' AS pk_a, 'w' AS src_a, 'b5' AS pk_b, "
+            "'erp' AS src_b, 0.7 AS confidence) "
+            "SELECT pk_a, src_a, pk_b, src_b, confidence FROM src"
+            ")")
+        self.session.execute(
+            "INSERT INTO customer_matching_uniq "
+            "(pk_a, src_a, pk_b, src_b, confidence) ("
+            "WITH src AS (SELECT 'a1' AS pk_a, 'cte' AS src_a, 'b1' AS pk_b, "
+            "'erp' AS src_b, 0.99 AS confidence) "
+            "SELECT pk_a, src_a, pk_b, src_b, confidence FROM src"
+            ")")
+        self.assertEqual(self.session.execute(
+            "SELECT pk_a, src_a FROM customer_matching_dup WHERE pk_a = 'a5'").rows,
+            [("a5", "w")])
+        self.assertEqual(self.session.execute(
+            "SELECT pk_a, src_a, confidence FROM customer_matching_uniq WHERE pk_a = 'a1'").rows,
+            [("a1", "cte", 0.99)])
+
+        # Normal VALUES remains unaffected
+        self.session.execute(
+            "INSERT INTO customer_matching_dup "
+            "(pk_a, src_a, pk_b, src_b, confidence) VALUES ('a6', 'v', 'b6', 'v', 0.2)")
+        self.assertEqual(self.session.execute(
+            "SELECT src_a FROM customer_matching_dup WHERE pk_a = 'a6'").rows,
+            [("v",)])
+
+        # Implicit NOT NULL default fill and AUTO_INCREMENT allocation also work
+        self.session.execute(
+            "CREATE TABLE req_target (id INT NOT NULL, note VARCHAR(20) NOT NULL) "
+            "DUPLICATE KEY(id)")
+        self.session.execute(
+            "INSERT INTO req_target (id) (SELECT 10)")
+        self.assertEqual(self.session.execute(
+            "SELECT id, note FROM req_target").rows, [(10, "")])
+
+        self.session.execute(
+            "CREATE TABLE auto_target (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "UNIQUE KEY(id)")
+        inserted = self.session.execute(
+            "INSERT INTO auto_target (id, value) (SELECT 0, 42)")
+        self.assertEqual(inserted.last_insert_id, 1)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM auto_target").rows, [(1, 42)])
+
+        self.session.execute(
+            "CREATE TABLE ai (id BIGINT NOT NULL AUTO_INCREMENT, value INT) "
+            "UNIQUE KEY(id)")
+        ai_select = self.session.execute("INSERT INTO ai (SELECT 0, 1)")
+        self.assertEqual(ai_select.last_insert_id, 1)
+        ai_with = self.session.execute(
+            "INSERT INTO ai (WITH c AS (SELECT 0, 2) SELECT * FROM c)")
+        self.assertEqual(ai_with.last_insert_id, 2)
+        self.assertEqual(self.session.execute(
+            "SELECT id, value FROM ai ORDER BY id").rows, [(1, 1), (2, 2)])
+
+        self.session.execute("CREATE TABLE plain (id INT) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO plain ((SELECT 2))")
+        self.session.execute("INSERT INTO plain (/* c */ (SELECT 4))")
+        self.assertEqual(self.session.execute(
+            "SELECT id FROM plain ORDER BY id").rows, [(2,), (4,)])
+
+    def test_insert_parenthesized_union_branches_are_not_unwrapped(self) -> None:
+        from server.doris.sql import _unwrap_parenthesized_insert_query
+
+        cases = (
+            "INSERT INTO t (a) (SELECT 1) UNION (SELECT 2)",
+            "INSERT INTO t (a) ((SELECT 1) UNION (SELECT 2))",
+            "INSERT INTO t (a, b) VALUES (1, 2)",
+        )
+        for sql in cases:
+            with self.subTest(sql=sql):
+                self.assertEqual(_unwrap_parenthesized_insert_query(sql), sql)
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
