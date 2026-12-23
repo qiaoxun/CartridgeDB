@@ -7,6 +7,7 @@ from unittest import mock
 
 from server.doris.session import MAX_SQLITE_VALUE_BYTES, DorisError, DorisSession
 from server.doris.sql import (
+    MAX_RESULT_COLUMNS,
     MAX_SQL_NESTING,
     MAX_SQL_TOKENS,
     _fetch_rows,
@@ -196,28 +197,82 @@ class DorisSQLLimitTest(unittest.TestCase):
         finally:
             session.close()
 
-    def test_computed_projection_column_budget_is_four(self) -> None:
+    def test_result_column_budget_allows_complex_queries_up_to_256(self) -> None:
         connection = sqlite3.connect(":memory:", isolation_level=None)
         session = DorisSession(connection)
         try:
-            allowed = session.execute(
-                "SELECT abs(1), abs(2), abs(3), abs(4)",
-                max_bytes=1024, timeout=None)
-            self.assertEqual(allowed.rows, [(1, 2, 3, 4)])
+            self.assertEqual(MAX_RESULT_COLUMNS, 256)
+            at_limit = session.execute(
+                "SELECT " + ", ".join(f"abs({index})" for index in range(1, 257)),
+                max_bytes=16_384, timeout=None)
+            self.assertEqual(len(at_limit.rows[0]), 256)
+            self.assertEqual(at_limit.rows[0][0], 1)
+            self.assertEqual(at_limit.rows[0][-1], 256)
             with self.assertRaises(DorisError) as raised:
                 session.execute(
-                    "SELECT abs(1), abs(2), abs(3), abs(4), abs(5)",
-                    max_bytes=1024, timeout=None)
+                    "SELECT " + ", ".join(f"abs({index})" for index in range(1, 258)),
+                    max_bytes=16_384, timeout=None)
             self.assertEqual(raised.exception.code, 1235)
-            with self.assertRaises(DorisError) as raised:
-                session.execute(
-                    "SELECT TRUE, FALSE, CURRENT_DATE, CURRENT_TIME, CURRENT_TIMESTAMP",
-                    max_bytes=1024, timeout=None)
-            self.assertEqual(raised.exception.code, 1235)
+            self.assertEqual(raised.exception.sqlstate, "42000")
+
+            session.execute("CREATE DATABASE wide_complex")
+            session.execute("USE wide_complex")
+            session.execute(
+                "CREATE TABLE left_items (id INT, grp VARCHAR(8), v INT) "
+                "DUPLICATE KEY(id)")
+            session.execute(
+                "CREATE TABLE right_items (id INT, label VARCHAR(8), w INT) "
+                "DUPLICATE KEY(id)")
+            session.execute(
+                "INSERT INTO left_items VALUES (1, 'a', 10), (2, 'a', 20)")
+            session.execute(
+                "INSERT INTO right_items VALUES (1, 'x', 3), (2, 'y', 5)")
+
+            join_group = session.execute(
+                "SELECT l.grp, r.label, COUNT(*) AS cnt, SUM(l.v) AS sv, "
+                "SUM(r.w) AS sw, MIN(l.v) AS mv, MAX(r.w) AS mw, "
+                "SUM(l.v) + SUM(r.w) AS total, SUM(l.v) AS dup_sv "
+                "FROM left_items AS l JOIN right_items AS r ON l.id = r.id "
+                "WHERE l.v >= 10 GROUP BY l.grp, r.label "
+                "ORDER BY l.grp, r.label",
+                max_bytes=4096, timeout=None)
+            self.assertEqual(len(join_group.columns), 9)
+            self.assertEqual(join_group.rows, [
+                ("a", "x", 1, 10, 3, 10, 3, 13, 10),
+                ("a", "y", 1, 20, 5, 20, 5, 25, 20),
+            ])
+
+            literals_and_funcs = session.execute(
+                "SELECT TRUE, FALSE, CURRENT_DATE, CURRENT_TIME, "
+                "CURRENT_TIMESTAMP, abs(-1), abs(-2), abs(-3)",
+                max_bytes=4096, timeout=None)
+            self.assertEqual(len(literals_and_funcs.rows[0]), 8)
+
+            cte_query = session.execute(
+                "WITH base AS ("
+                "SELECT id, grp, v, v + 1 AS v1, v + 2 AS v2, v + 3 AS v3 "
+                "FROM left_items) "
+                "SELECT id, grp, v, v1, v2, v3, v1 + v2 AS s, "
+                "ROW_NUMBER() OVER (ORDER BY id) AS rn "
+                "FROM base ORDER BY id",
+                max_bytes=4096, timeout=None)
+            self.assertEqual(cte_query.rows, [
+                (1, "a", 10, 11, 12, 13, 23, 1),
+                (2, "a", 20, 21, 22, 23, 43, 2),
+            ])
+
+            union_query = session.execute(
+                "SELECT 1, 2, 3, 4, 5, 6, 7, 8 UNION ALL "
+                "SELECT 9, 10, 11, 12, 13, 14, 15, 16",
+                max_bytes=4096, timeout=None)
+            self.assertEqual(union_query.rows, [
+                (1, 2, 3, 4, 5, 6, 7, 8),
+                (9, 10, 11, 12, 13, 14, 15, 16),
+            ])
         finally:
             session.close()
 
-    def test_wide_computed_projection_is_rejected_before_evaluation(self) -> None:
+    def test_too_many_computed_columns_are_rejected_before_evaluation(self) -> None:
         connection = sqlite3.connect(":memory:", isolation_level=None)
         session = DorisSession(connection)
         calls = 0
@@ -228,12 +283,25 @@ class DorisSQLLimitTest(unittest.TestCase):
             return bytes(65_536)
 
         connection.create_function("large_value", 0, large_value)
-        query = "SELECT " + ", ".join(["large_value()"] * 9)
+        query = "SELECT " + ", ".join(["large_value()"] * (MAX_RESULT_COLUMNS + 1))
         try:
             with self.assertRaises(DorisError) as raised:
                 session.execute(query, max_bytes=1024, timeout=None)
             self.assertEqual(raised.exception.code, 1235)
+            self.assertEqual(raised.exception.sqlstate, "42000")
             self.assertEqual(calls, 0)
+        finally:
+            session.close()
+
+    def test_wide_computed_row_exceeding_byte_budget_truncates(self) -> None:
+        connection = sqlite3.connect(":memory:", isolation_level=None)
+        session = DorisSession(connection)
+        connection.create_function("large_value", 0, lambda: bytes(65_536))
+        query = "SELECT " + ", ".join(["large_value()"] * 9)
+        try:
+            result = session.execute(query, max_bytes=1024, timeout=None)
+            self.assertEqual(result.rows, [])
+            self.assertTrue(result.truncated)
         finally:
             session.close()
 
@@ -321,18 +389,26 @@ class DorisSQLLimitTest(unittest.TestCase):
             self.assertEqual(result.rows, [])
             self.assertTrue(result.truncated)
             repeated = "SELECT " + ", ".join(["left_value"] * 5)
-            with self.assertRaises(DorisError) as raised:
-                session.execute(
-                    repeated + " FROM wide_values",
-                    max_bytes=1024, timeout=None)
-            self.assertEqual(raised.exception.code, 1235)
+            repeated_result = session.execute(
+                repeated + " FROM wide_values",
+                max_bytes=1024, timeout=None)
+            self.assertEqual(repeated_result.rows, [])
+            self.assertTrue(repeated_result.truncated)
             mixed_qualification = (
                 "SELECT left_value, source.left_value, "
                 "right_value, source.right_value, "
                 "third_value, source.third_value FROM wide_values AS source")
-            with self.assertRaises(DorisError) as raised:
-                session.execute(mixed_qualification, max_bytes=1024, timeout=None)
-            self.assertEqual(raised.exception.code, 1235)
+            mixed_result = session.execute(
+                mixed_qualification, max_bytes=1024, timeout=None)
+            self.assertEqual(mixed_result.rows, [])
+            self.assertTrue(mixed_result.truncated)
+            mixed_small = session.execute(
+                "SELECT third_value, source.third_value, third_value, "
+                "source.third_value, third_value, source.third_value "
+                "FROM wide_values AS source",
+                max_bytes=1024, timeout=None)
+            self.assertEqual(mixed_small.rows, [("z",) * 6])
+            self.assertFalse(mixed_small.truncated)
             self.assertEqual(
                 connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH),
                 MAX_SQLITE_VALUE_BYTES)
@@ -421,6 +497,24 @@ class DorisSQLLimitTest(unittest.TestCase):
         self.assertEqual(rows, [("first",)])
         self.assertTrue(truncated)
         self.assertEqual(cursor.fetched, 2)
+
+    def test_fetch_rows_short_circuits_cell_sizing_when_byte_limit_exceeded(self) -> None:
+        row = tuple("x" * 10 for _ in range(10))
+        cursor = _IncrementalCursor([row])
+        calls = 0
+
+        def counting_value_size(value) -> int:
+            nonlocal calls
+            calls += 1
+            return _value_size(value)
+
+        with mock.patch("server.doris.sql._value_size", side_effect=counting_value_size):
+            # Each cell is 19 bytes; 2 cells = 38 > 30 so sizing must stop at cell 2.
+            rows, truncated = _fetch_rows(cursor, max_rows=10, max_bytes=30)
+
+        self.assertEqual(rows, [])
+        self.assertTrue(truncated)
+        self.assertEqual(calls, 2)
 
 
 if __name__ == "__main__":  # pragma: no cover

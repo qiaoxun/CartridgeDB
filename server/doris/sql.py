@@ -38,7 +38,7 @@ _DECIMAL_LITERAL_PATTERN = re.compile(
 _DECIMAL_LITERAL_CHARS = frozenset("0123456789.eE+-")
 _DECIMAL_ARITHMETIC_OPERATORS = {"+", "-", "*", "/", "%", "&", "|", "^", "~"}
 _UTF8_SIZE_CHUNK_CHARS = 8192
-_MAX_COMPLEX_RESULT_COLUMNS = 4
+MAX_RESULT_COLUMNS = 256
 _SQL_TRIVIA = r"(?:\s|/\*.*?\*/|--[^\r\n]*(?:\r\n|[\r\n]|$)|\#[^\r\n]*(?:\r\n|[\r\n]|$))*"
 
 
@@ -2311,119 +2311,6 @@ def _sqlite_type(type_name: str) -> str:
                      sqlstate="42000")
 
 
-def _simple_identifier(token: _Token) -> bool:
-    return token.kind == "identifier" or (
-        token.kind == "word"
-        and (token.value[0].isalpha() or token.value[0] in "_$")
-        and token.value.upper() not in {
-            "NULL", "TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIME",
-            "CURRENT_TIMESTAMP"})
-
-
-def _simple_result_projection(statement: str) -> bool:
-    tokens = _tokens(statement)
-    if not tokens or tokens[0].value.upper() != "SELECT":
-        return False
-    depth = 0
-    end = len(statement)
-    for token in tokens[1:]:
-        if token.kind == "symbol" and token.value == "(":
-            depth += 1
-        elif token.kind == "symbol" and token.value == ")":
-            depth -= 1
-        elif (depth == 0 and token.kind == "word"
-              and token.value.upper() == "FROM"):
-            end = token.start
-            break
-    projection = statement[tokens[0].end:end].strip()
-    projection = re.sub(r"(?is)^DISTINCT\b", "", projection, count=1).strip()
-    expressions = _split_top_level(projection)
-    if len(expressions) > 1 and any(
-            expression.strip() == "*" or expression.strip().endswith(".*")
-            for expression in expressions):
-        return False
-    seen: set[tuple[tuple[str, str], ...]] = set()
-    has_unqualified_reference = False
-    has_qualified_reference = False
-    for expression in expressions:
-        parts = _tokens(expression)
-        if (len(expressions) > 1 and any(
-                part.kind == "symbol" and part.value == "*" for part in parts)):
-            return False
-        depth = 0
-        alias_start = None
-        for index, part in enumerate(parts):
-            if part.kind == "symbol" and part.value == "(":
-                depth += 1
-            elif part.kind == "symbol" and part.value == ")":
-                depth -= 1
-            elif (depth == 0 and part.kind == "word"
-                  and part.value.upper() == "AS"):
-                alias_start = index
-                break
-        if alias_start is not None:
-            parts = parts[:alias_start]
-        elif (len(parts) == 2 and all(
-                part.kind in {"word", "identifier"} for part in parts)):
-            parts = parts[:1]
-        elif (len(parts) == 4 and parts[1].value == "."
-              and parts[0].kind in {"word", "identifier"}
-              and parts[2].kind in {"word", "identifier"}
-              and parts[3].kind in {"word", "identifier"}):
-            parts = parts[:3]
-        is_simple = (
-            len(parts) == 1 and (
-                _simple_identifier(parts[0])
-                or parts[0].kind == "symbol" and parts[0].value == "*")
-            or len(parts) == 3 and _simple_identifier(parts[0])
-            and parts[1].kind == "symbol" and parts[1].value == "."
-            and (_simple_identifier(parts[2])
-                 or parts[2].kind == "symbol" and parts[2].value == "*"))
-        if not is_simple:
-            return False
-        if len(parts) == 1 and parts[0].kind in {"word", "identifier"}:
-            has_unqualified_reference = True
-        elif len(parts) == 3 and parts[2].kind in {"word", "identifier"}:
-            has_qualified_reference = True
-        if has_unqualified_reference and has_qualified_reference:
-            return False
-        key = tuple((
-            "identifier" if part.kind in {"word", "identifier"} else part.kind,
-            part.value.casefold()) for part in parts)
-        if key in seen:
-            return False
-        seen.add(key)
-    return True
-
-
-def _has_complex_result_query(statement: str) -> bool:
-    tokens = _tokens(statement)
-    depth = 0
-    in_from = False
-    for index, token in enumerate(tokens):
-        if token.kind == "symbol" and token.value == "(":
-            depth += 1
-        elif token.kind == "symbol" and token.value == ")":
-            depth -= 1
-        elif token.kind == "symbol" and token.value == "," and in_from and depth == 0:
-            return True
-        if token.kind == "word":
-            keyword = token.value.upper()
-            if depth == 0 and keyword == "FROM":
-                in_from = True
-            if keyword in {
-                    "WHERE", "JOIN", "ON", "GROUP", "HAVING", "ORDER",
-                    "IN", "BETWEEN", "VALUES", "DISTINCT", "CASE"}:
-                return True
-            if (index + 1 < len(tokens) and tokens[index + 1].value == "("
-                    and keyword not in {"IN", "VALUES"}):
-                return True
-        if (token.value == "|" and index + 1 < len(tokens)
-                and tokens[index + 1].value == "|"):
-            return True
-    return False
-
-
 def _sqlite_value_too_big(error: sqlite3.Error) -> bool:
     message = str(error).lower()
     return "too big" in message or "too large" in message
@@ -3521,11 +3408,9 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
                 f"SELECT * FROM ({rewritten}) LIMIT 0", bindings)
             column_count = len(probe.description or ())
             probe.close()
-            if (column_count > _MAX_COMPLEX_RESULT_COLUMNS
-                    and (not _simple_result_projection(rewritten)
-                         or _has_complex_result_query(rewritten))):
+            if column_count > MAX_RESULT_COLUMNS:
                 raise DorisError(
-                    "包含筛选、连接、分组、排序或计算表达式的查询最多返回 4 列",
+                    f"查询结果最多返回 {MAX_RESULT_COLUMNS} 列",
                     code=1235, sqlstate="42000")
         cursor = session.conn.execute(rewritten, bindings)
         if cursor.description is not None:
@@ -3570,11 +3455,14 @@ def _fetch_rows(cursor, max_rows: int | None, max_bytes: int | None):
     rows: list[tuple] = []
     size = 0
     while (raw := cursor.fetchone()) is not None:
-        row = tuple(raw)
-        row_size = sum(_value_size(value) for value in row)
-        if ((max_rows is not None and len(rows) >= max_rows)
-                or (max_bytes is not None and size + row_size > max_bytes)):
+        if max_rows is not None and len(rows) >= max_rows:
             return rows, True
+        row = tuple(raw)
+        row_size = 0
+        for value in row:
+            row_size += _value_size(value)
+            if max_bytes is not None and size + row_size > max_bytes:
+                return rows, True
         rows.append(row)
         size += row_size
     return rows, False

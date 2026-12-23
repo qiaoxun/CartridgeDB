@@ -2044,6 +2044,41 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_wide_complex_query_crosses_null_bitmap_boundary(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE wide_proto")
+                client.init_db("wide_proto")
+                client.query(
+                    "CREATE TABLE items (id INT, grp VARCHAR(8), v INT) "
+                    "DUPLICATE KEY(id)")
+                client.query("INSERT INTO items VALUES (1, 'a', 10), (2, 'b', 20)")
+                # 18 columns crosses the 2-byte -> 3-byte binary NULL bitmap boundary
+                # (position = col_index + 2: col 13 -> byte 1 bit 7, col 14 -> byte 2 bit 0).
+                sql = (
+                    "SELECT "
+                    "NULL AS c0, id AS c1, grp AS c2, v AS c3, v + 1 AS c4, "
+                    "NULL AS c5, NULL AS c6, abs(v) AS c7, v + 2 AS c8, "
+                    "v + 3 AS c9, v + 4 AS c10, v + 5 AS c11, v + 6 AS c12, "
+                    "NULL AS c13, NULL AS c14, v + 7 AS c15, v + 8 AS c16, "
+                    "NULL AS c17 "
+                    "FROM items WHERE id >= ? GROUP BY id, grp, v ORDER BY id"
+                )
+                statement_id, parameter_count = client.prepare(sql)
+                self.assertEqual(parameter_count, 1)
+                self.assertEqual(len(client.prepared_result_metadata), 18)
+                result = client.execute(statement_id, [1])
+                self.assertEqual(len(result.columns), 18)
+                self.assertEqual(result.rows, [
+                    [None, 1, "a", 10, 11, None, None, 10, 12,
+                     13, 14, 15, 16, None, None, 17, 18, None],
+                    [None, 2, "b", 20, 21, None, None, 20, 22,
+                     23, 24, 25, 26, None, None, 27, 28, None],
+                ])
+            finally:
+                client.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
