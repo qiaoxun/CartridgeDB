@@ -211,10 +211,14 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 5.1 Expand metadata surfaces
 
-- [ ] Add required `information_schema` tables/columns for dbt-doris and mysql_async metadata discovery.
-- [ ] Add keys, constraints, indexes, auto-increment, schemas, catalogs, views, and functions metadata.
-- [ ] Support required `SHOW` variants and filters with deterministic ordering.
-- [ ] Keep metadata synchronized after ALTER, CTAS, rename, and drop.
+- [ ] Add remaining dbt-doris/mysql_async metadata tables and columns (views, functions, catalogs, and broader SHOW filters are not in this first slice).
+- [x] Add the bounded local `information_schema.schemata`, `statistics`, `table_constraints`, and `key_column_usage` subset from logical databases/tables/columns, UNIQUE KEY models, named local UNIQUE constraints, and representable SQLite indexes.
+- [x] Add `SHOW INDEX/INDEXES/KEYS FROM [database.]table` with deterministic local index ordering; omit SQLite expression/partial indexes and private catalog objects.
+- [x] Keep the metadata snapshot within existing 100,000-row / 64-MiB limits, report uncounted `TABLE_ROWS` as NULL, and refresh after schema/table create, rename, constraint change, and drop.
+- [ ] Add remaining required `SHOW` variants and filters with deterministic ordering.
+- [ ] Keep all other metadata synchronized after ALTER, CTAS, rename, and drop.
+
+**First-slice boundary:** `DUPLICATE KEY` is not presented as a unique index. Doris `UNIQUE KEY` is represented as a local `PRIMARY` metadata key, not as a claim about Doris physical indexes or distributed behavior. Snapshot tests cover local catalog changes only; broader dbt metadata discovery remains open.
 
 ### 5.2 dbt-doris adapter compatibility
 

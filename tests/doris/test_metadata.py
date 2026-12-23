@@ -89,6 +89,166 @@ class DorisMetadataTest(unittest.TestCase):
         with self.assertRaises(DorisError):
             self.session.execute("DROP DATABASE information_schema")
 
+    def test_information_schema_catalog_views_describe_local_keys_and_indexes(self) -> None:
+        self.session.execute(
+            "CREATE TABLE settings (tenant_id INT NOT NULL, name VARCHAR(20) NOT NULL, "
+            "email VARCHAR(100)) UNIQUE KEY(tenant_id, name)")
+        self.session.execute(
+            "ALTER TABLE settings ADD CONSTRAINT uq_email UNIQUE (email)")
+        settings = self.session.catalog.table("analytics", "settings")
+        assert settings is not None
+        self.conn.execute(
+            f'CREATE INDEX "idx_settings_name" ON "{settings["physical"]}" ("name")')
+
+        schemas = self.session.execute(
+            "SELECT SCHEMA_NAME FROM information_schema.schemata "
+            "WHERE SCHEMA_NAME = 'ANALYTICS'")
+        self.assertEqual(schemas.rows, [("analytics",)])
+        statistics = self.session.execute(
+            "SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME "
+            "FROM information_schema.statistics WHERE TABLE_SCHEMA = 'ANALYTICS' "
+            "AND TABLE_NAME = 'SETTINGS' ORDER BY INDEX_NAME, SEQ_IN_INDEX")
+        self.assertEqual(statistics.rows, [
+            ("PRIMARY", 0, 1, "tenant_id"),
+            ("PRIMARY", 0, 2, "name"),
+            ("idx_settings_name", 1, 1, "name"),
+            ("uq_email", 0, 1, "email"),
+        ])
+        constraints = self.session.execute(
+            "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM "
+            "information_schema.table_constraints WHERE TABLE_SCHEMA = 'ANALYTICS' "
+            "AND TABLE_NAME = 'SETTINGS' ORDER BY CONSTRAINT_NAME")
+        self.assertEqual(constraints.rows, [
+            ("PRIMARY", "PRIMARY KEY"), ("uq_email", "UNIQUE")])
+        key_columns = self.session.execute(
+            "SELECT CONSTRAINT_NAME, COLUMN_NAME, ORDINAL_POSITION "
+            "FROM information_schema.key_column_usage "
+            "WHERE TABLE_SCHEMA = 'analytics' AND TABLE_NAME = 'settings' "
+            "ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION")
+        self.assertEqual(key_columns.rows, [
+            ("PRIMARY", "tenant_id", 1), ("PRIMARY", "name", 2),
+            ("uq_email", "email", 1)])
+
+    def test_information_schema_table_and_column_rows_keep_unknown_table_counts_null(self) -> None:
+        table = self.session.execute(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_ROWS FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA = 'ANALYTICS' AND TABLE_NAME = 'EVENTS'")
+        self.assertEqual(table.rows, [("analytics", "events", None)])
+        columns = self.session.execute(
+            "SELECT COLUMN_NAME, ORDINAL_POSITION, DATA_TYPE FROM "
+            "information_schema.columns WHERE TABLE_SCHEMA = 'ANALYTICS' "
+            "AND TABLE_NAME = 'EVENTS' ORDER BY ORDINAL_POSITION")
+        self.assertEqual(columns.rows, [
+            ("id", 1, "BIGINT"), ("title", 2, "VARCHAR"), ("score", 3, "DECIMAL")])
+
+    def test_show_index_aliases_include_keys_and_named_constraints(self) -> None:
+        self.session.execute(
+            "CREATE TABLE settings (id INT NOT NULL, email VARCHAR(100)) "
+            "UNIQUE KEY(id)")
+        self.session.execute(
+            "ALTER TABLE settings ADD CONSTRAINT uq_email UNIQUE (email)")
+        expected_columns = [
+            "Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name",
+            "Collation", "Cardinality", "Sub_part", "Packed", "Null",
+            "Index_type", "Comment", "Index_comment", "Visible", "Expression"]
+        for command in ("SHOW INDEX FROM analytics.settings",
+                        "SHOW INDEXES FROM settings", "SHOW KEYS FROM settings"):
+            with self.subTest(command=command):
+                result = self.session.execute(command)
+                self.assertEqual(result.columns, expected_columns)
+                self.assertEqual(result.rows, [
+                    ("settings", 0, "PRIMARY", 1, "id", "A", None, None, None,
+                     "", "BTREE", "", "", "YES", None),
+                    ("settings", 0, "uq_email", 1, "email", "A", None, None, None,
+                     "YES", "BTREE", "", "", "YES", None),
+                ])
+
+    def test_metadata_refresh_tracks_create_rename_and_drop(self) -> None:
+        self.session.execute(
+            "CREATE TABLE before_name (id INT NOT NULL) UNIQUE KEY(id)")
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_NAME FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA = 'analytics' AND TABLE_NAME = 'before_name'").rows,
+            [("before_name",)])
+        self.session.execute("ALTER TABLE before_name RENAME TO after_name")
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_NAME FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA = 'analytics' AND TABLE_NAME = 'after_name'").rows,
+            [("after_name",)])
+        self.session.execute("DROP TABLE after_name")
+        self.assertEqual(self.session.execute(
+            "SELECT TABLE_NAME FROM information_schema.tables "
+            "WHERE TABLE_SCHEMA = 'analytics' AND TABLE_NAME = 'after_name'").rows, [])
+
+    def test_metadata_snapshots_enforce_existing_row_and_byte_caps(self) -> None:
+        from server.doris import session as doris_session
+
+        with (mock.patch.object(doris_session, "MAX_INFORMATION_SCHEMA_ROWS", 2),
+              self.assertRaises(DorisError)):
+            self.session.execute("SELECT TABLE_NAME FROM information_schema.tables")
+        with (mock.patch.object(doris_session, "MAX_INFORMATION_SCHEMA_BYTES", 1),
+              self.assertRaises(DorisError)):
+            self.session.execute("SELECT SCHEMA_NAME FROM information_schema.schemata")
+
+        bounded = self.session.execute(
+            "SELECT TABLE_NAME FROM information_schema.tables ORDER BY TABLE_NAME",
+            max_rows=1)
+        self.assertEqual(len(bounded.rows), 1)
+        self.assertTrue(bounded.truncated)
+        byte_bounded = self.session.execute(
+            "SELECT TABLE_NAME FROM information_schema.tables ORDER BY TABLE_NAME",
+            max_bytes=1)
+        self.assertEqual(byte_bounded.rows, [])
+        self.assertTrue(byte_bounded.truncated)
+
+    def test_duplicate_key_is_not_reported_as_unique_index_or_constraint(self) -> None:
+        result = self.session.execute(
+            "SELECT INDEX_NAME FROM information_schema.statistics "
+            "WHERE TABLE_SCHEMA = 'analytics' AND TABLE_NAME = 'events'")
+        self.assertEqual(result.rows, [])
+        constraints = self.session.execute(
+            "SELECT CONSTRAINT_NAME FROM information_schema.table_constraints "
+            "WHERE TABLE_SCHEMA = 'analytics' AND TABLE_NAME = 'events'")
+        self.assertEqual(constraints.rows, [])
+
+    def test_show_index_limits_errors_and_unrepresentable_sqlite_indexes(self) -> None:
+        self.session.execute(
+            "CREATE TABLE indexed (id INT NOT NULL, label VARCHAR(30)) "
+            "DUPLICATE KEY(id)")
+        record = self.session.catalog.table("analytics", "indexed")
+        assert record is not None
+        physical = record["physical"].replace('"', '""')
+        self.conn.execute(f'CREATE INDEX "idx_label" ON "{physical}" ("label")')
+        self.conn.execute(
+            f'CREATE INDEX "idx_expression" ON "{physical}" (lower("label"))')
+        self.conn.execute(
+            f'CREATE INDEX "idx_partial" ON "{physical}" ("id") WHERE "id" > 0')
+
+        listed = self.session.execute("SHOW INDEX FROM indexed")
+        self.assertEqual([row[2] for row in listed.rows], ["idx_label"])
+        bounded = self.session.execute("SHOW INDEX FROM indexed", max_rows=0)
+        self.assertEqual(bounded.rows, [])
+        self.assertTrue(bounded.truncated)
+        byte_bounded = self.session.execute("SHOW INDEX FROM indexed", max_bytes=1)
+        self.assertEqual(byte_bounded.rows, [])
+        self.assertTrue(byte_bounded.truncated)
+        with self.assertRaises(DorisError) as missing:
+            self.session.execute("SHOW INDEX FROM missing")
+        self.assertEqual(missing.exception.code, 1146)
+        with self.assertRaises(DorisError) as unknown_database:
+            self.session.execute("SHOW INDEX FROM absent.indexed")
+        self.assertEqual(unknown_database.exception.code, 1049)
+
+    def test_schema_snapshot_refreshes_after_database_create_and_drop(self) -> None:
+        self.session.execute("CREATE DATABASE archive")
+        self.assertEqual(self.session.execute(
+            "SELECT SCHEMA_NAME FROM information_schema.schemata "
+            "WHERE SCHEMA_NAME = 'ARCHIVE'").rows, [("archive",)])
+        self.session.execute("DROP DATABASE archive")
+        self.assertEqual(self.session.execute(
+            "SELECT SCHEMA_NAME FROM information_schema.schemata "
+            "WHERE SCHEMA_NAME = 'archive'").rows, [])
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

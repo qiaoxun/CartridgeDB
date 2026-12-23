@@ -161,12 +161,14 @@ class Catalog:
         return self._decode_table(row) if row is not None else None
 
     def constraints(self, database: str, table: str) -> list[dict[str, object]]:
-        rows = self.conn.execute(
+        return list(self.iter_constraints(database, table))
+
+    def iter_constraints(self, database: str, table: str) -> Iterator[dict[str, object]]:
+        cursor = self.conn.execute(
             "SELECT name, constraint_type, columns_json, index_name "
             "FROM _doris_catalog_constraints WHERE database_name = ? "
-            "AND table_name = ? ORDER BY name", (database, table)).fetchall()
-        result = []
-        for row in rows:
+            "AND table_name = ? ORDER BY name", (database, table))
+        for row in cursor:
             try:
                 columns = json.loads(row[2])
             except (TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -176,13 +178,12 @@ class Catalog:
                     or row[1] != "UNIQUE"
                     or (row[3] is not None and not isinstance(row[3], str))):
                 raise CatalogError("约束目录元数据损坏：约束定义错误")
-            result.append({
+            yield {
                 "name": str(row[0]),
                 "constraint_type": str(row[1]),
                 "columns": columns,
                 "index_name": row[3],
-            })
-        return result
+            }
 
     def add_constraint(self, database: str, table: str, name: str,
                        constraint_type: str, columns: list[str],

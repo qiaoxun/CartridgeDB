@@ -379,6 +379,9 @@ def execute(session: DorisSession, statement: str, *,
         if re.match(r"(?is)^SHOW\s+TABLES\b", text):
             return _show_tables(session, text, max_rows=max_rows,
                                 max_bytes=max_bytes)
+        if re.match(r"(?is)^SHOW\s+(?:INDEX|INDEXES|KEYS)\b", text):
+            return _show_indexes(session, text, max_rows=max_rows,
+                                 max_bytes=max_bytes)
         if re.match(r"(?is)^SHOW\s+(?:COLUMNS|FIELDS)\b", text):
             return _show_columns(session, text)
         if re.match(r"(?is)^SHOW\s+CREATE\s+TABLE\b", text):
@@ -615,6 +618,52 @@ def _show_columns(session: DorisSession, statement: str) -> Result:
                 "auto_increment" if column.get("auto_increment") else "",
                 column.get("comment", "")))
     return Result(["Field", "Type", "Null", "Key", "Default", "Extra", "Comment"], rows)
+
+
+def _show_indexes(session: DorisSession, statement: str, *,
+                  max_rows: int | None = None,
+                  max_bytes: int | None = None) -> Result:
+    match = re.match(r"(?is)^SHOW\s+(?:INDEX|INDEXES|KEYS)\s+FROM\s+", statement)
+    if match is None:
+        raise DorisError("SHOW INDEX 语法错误", code=1064, sqlstate="42000")
+    database, table_name, end = _read_qualified_identifier(statement, match.end())
+    if statement[end:].strip():
+        raise DorisError("SHOW INDEX 后有不支持的选项", code=1235,
+                         sqlstate="42000")
+    database = _selected_database(session, database)
+    if (database.casefold() != INFORMATION_SCHEMA
+            and not session.catalog.has_database(database)):
+        raise DorisError(f"未知数据库：{database}", code=1049, sqlstate="42000")
+    if session.table_record(database, table_name) is None:
+        raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                         sqlstate="42S02")
+    try:
+        session.refresh_information_schema()
+        cursor = session.conn.execute(
+            "SELECT TABLE_NAME, NON_UNIQUE, INDEX_NAME, SEQ_IN_INDEX, COLUMN_NAME, "
+            "COLLATION, CARDINALITY, SUB_PART, PACKED, NULLABLE, INDEX_TYPE, "
+            "COMMENT, INDEX_COMMENT, IS_VISIBLE, EXPRESSION "
+            "FROM temp._doris_info_statistics "
+            "WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? "
+            "ORDER BY INDEX_NAME, SEQ_IN_INDEX", (database, table_name))
+        rows, truncated = _fetch_rows(cursor, max_rows, max_bytes)
+        cursor.close()
+    except DorisError:
+        raise
+    except sqlite3.Error as exc:
+        if "interrupted" in str(exc).lower():
+            raise DorisError("查询超过时间限制", code=3024) from None
+        raise DorisError(str(exc), code=1105) from None
+
+    formatted = [(
+        row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8],
+        "YES" if row[9] == "YES" else "", row[10], row[11], row[12], row[13], row[14])
+        for row in rows]
+    return Result(
+        ["Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name",
+         "Collation", "Cardinality", "Sub_part", "Packed", "Null", "Index_type",
+         "Comment", "Index_comment", "Visible", "Expression"],
+        formatted, truncated=truncated)
 
 
 def _show_create_table(session: DorisSession, statement: str) -> Result:

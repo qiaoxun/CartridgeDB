@@ -278,7 +278,56 @@ _SYSTEM_TABLES: dict[str, TableMetadata] = {
         "key_columns": [],
         "create_sql": "",
     },
+    "schemata": {
+        "name": "SCHEMATA",
+        "physical": "_doris_info_schemata",
+        "columns": [_system_column(name, kind) for name, kind in (
+            ("CATALOG_NAME", "VARCHAR(64)"), ("SCHEMA_NAME", "VARCHAR(128)"),
+            ("DEFAULT_CHARACTER_SET_NAME", "VARCHAR(32)"),
+            ("DEFAULT_COLLATION_NAME", "VARCHAR(32)"), ("SQL_PATH", "VARCHAR(1024)"))],
+        "key_columns": [], "create_sql": "",
+    },
+    "statistics": {
+        "name": "STATISTICS",
+        "physical": "_doris_info_statistics",
+        "columns": [_system_column(name, kind) for name, kind in (
+            ("TABLE_SCHEMA", "VARCHAR(128)"), ("TABLE_NAME", "VARCHAR(128)"),
+            ("NON_UNIQUE", "INT"), ("INDEX_SCHEMA", "VARCHAR(128)"),
+            ("INDEX_NAME", "VARCHAR(128)"), ("SEQ_IN_INDEX", "INT"),
+            ("COLUMN_NAME", "VARCHAR(128)"), ("COLLATION", "VARCHAR(1)"),
+            ("CARDINALITY", "BIGINT"), ("SUB_PART", "BIGINT"),
+            ("PACKED", "VARCHAR(10)"), ("NULLABLE", "VARCHAR(3)"),
+            ("INDEX_TYPE", "VARCHAR(16)"), ("COMMENT", "VARCHAR(16)"),
+            ("INDEX_COMMENT", "VARCHAR(1024)"), ("IS_VISIBLE", "VARCHAR(3)"),
+            ("EXPRESSION", "VARCHAR(1024)"))],
+        "key_columns": [], "create_sql": "",
+    },
+    "table_constraints": {
+        "name": "TABLE_CONSTRAINTS",
+        "physical": "_doris_info_table_constraints",
+        "columns": [_system_column(name, kind) for name, kind in (
+            ("CONSTRAINT_CATALOG", "VARCHAR(64)"), ("CONSTRAINT_SCHEMA", "VARCHAR(128)"),
+            ("CONSTRAINT_NAME", "VARCHAR(128)"), ("TABLE_SCHEMA", "VARCHAR(128)"),
+            ("TABLE_NAME", "VARCHAR(128)"), ("CONSTRAINT_TYPE", "VARCHAR(32)"))],
+        "key_columns": [], "create_sql": "",
+    },
+    "key_column_usage": {
+        "name": "KEY_COLUMN_USAGE",
+        "physical": "_doris_info_key_column_usage",
+        "columns": [_system_column(name, kind) for name, kind in (
+            ("CONSTRAINT_CATALOG", "VARCHAR(64)"), ("CONSTRAINT_SCHEMA", "VARCHAR(128)"),
+            ("CONSTRAINT_NAME", "VARCHAR(128)"), ("TABLE_CATALOG", "VARCHAR(64)"),
+            ("TABLE_SCHEMA", "VARCHAR(128)"), ("TABLE_NAME", "VARCHAR(128)"),
+            ("COLUMN_NAME", "VARCHAR(128)"), ("ORDINAL_POSITION", "INT"),
+            ("POSITION_IN_UNIQUE_CONSTRAINT", "INT"),
+            ("REFERENCED_TABLE_SCHEMA", "VARCHAR(128)"),
+            ("REFERENCED_TABLE_NAME", "VARCHAR(128)"),
+            ("REFERENCED_COLUMN_NAME", "VARCHAR(128)"))],
+        "key_columns": [], "create_sql": "",
+    },
 }
+
+_SCHEMA_CATALOG = "def"
 
 
 class DorisSession:
@@ -334,14 +383,20 @@ class DorisSession:
         conn.create_collation("DORIS_LARGEINT", _largeint_compare)
         conn.create_function("DORIS_LARGEINT_VALID", 1, _largeint_valid,
                              deterministic=True)
-        conn.execute(
-            "CREATE TEMP TABLE IF NOT EXISTS _doris_info_tables ("
-            "TABLE_SCHEMA TEXT, TABLE_NAME TEXT, TABLE_TYPE TEXT, ENGINE TEXT, TABLE_ROWS INTEGER)")
-        conn.execute(
-            "CREATE TEMP TABLE IF NOT EXISTS _doris_info_columns ("
-            "TABLE_SCHEMA TEXT, TABLE_NAME TEXT, COLUMN_NAME TEXT, ORDINAL_POSITION INTEGER, "
-            "COLUMN_DEFAULT TEXT, IS_NULLABLE TEXT, DATA_TYPE TEXT, COLUMN_TYPE TEXT, "
-            "COLUMN_COMMENT TEXT, EXTRA TEXT)")
+        collations = {
+            "TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "SCHEMA_NAME",
+            "INDEX_SCHEMA", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME",
+        }
+        for table in _SYSTEM_TABLES.values():
+            definitions = []
+            for column in table["columns"]:
+                name = column["name"]
+                kind = "INTEGER" if column["type"] in {"INT", "BIGINT"} else "TEXT"
+                collation = " COLLATE NOCASE" if name in collations else ""
+                definitions.append(f'"{name}" {kind}{collation}')
+            conn.execute(
+                f'CREATE TEMP TABLE IF NOT EXISTS "{table["physical"]}" '
+                f'({", ".join(definitions)})')
 
     def list_databases(self, limit: int | None = None) -> list[str]:
         if limit is not None:
@@ -397,60 +452,143 @@ class DorisSession:
             self.database = name
 
     def refresh_information_schema(self) -> None:
-        self.conn.execute("DELETE FROM temp._doris_info_tables")
-        self.conn.execute("DELETE FROM temp._doris_info_columns")
-        table_rows = []
-        column_rows = []
-        column_batch_bytes = 0
+        batches: dict[str, list[tuple]] = {key: [] for key in _SYSTEM_TABLES}
+        batch_bytes = {key: 0 for key in _SYSTEM_TABLES}
         total_rows = 0
         total_bytes = 0
+
+        for table in _SYSTEM_TABLES.values():
+            self.conn.execute(f'DELETE FROM temp."{table["physical"]}"')
+
+        def append(view: str, row: tuple) -> None:
+            nonlocal total_rows, total_bytes
+            size = sum(_value_size(value) for value in row)
+            total_rows += 1
+            total_bytes += size
+            if (total_rows > MAX_INFORMATION_SCHEMA_ROWS
+                    or total_bytes > MAX_INFORMATION_SCHEMA_BYTES):
+                raise DorisError("information_schema 超过 DorisCompat v1 元数据上限",
+                                 code=1235, sqlstate="42000")
+            batches[view].append(row)
+            batch_bytes[view] += size
+            if len(batches[view]) >= 128 or batch_bytes[view] >= 1024 * 1024:
+                flush(view)
+
+        def flush(view: str) -> None:
+            rows = batches[view]
+            if rows:
+                physical = _SYSTEM_TABLES[view]["physical"]
+                placeholders = ", ".join("?" for _ in rows[0])
+                self.conn.executemany(
+                    f'INSERT INTO temp."{physical}" VALUES ({placeholders})', rows)
+                rows.clear()
+                batch_bytes[view] = 0
+
+        append("schemata", (_SCHEMA_CATALOG, INFORMATION_SCHEMA,
+                            "utf8mb4", "utf8mb4_general_ci", None))
+        for database in self.catalog.iter_databases():
+            append("schemata", (
+                _SCHEMA_CATALOG, database, "utf8mb4", "utf8mb4_general_ci", None))
+
+        for system in _SYSTEM_TABLES.values():
+            append("tables", (INFORMATION_SCHEMA, system["name"], "SYSTEM VIEW", None, None))
+            for ordinal, column in enumerate(system["columns"], 1):
+                type_name = column["type"]
+                data_type = re.split(r"[<(]", type_name, maxsplit=1)[0].strip()
+                append("columns", (
+                    INFORMATION_SCHEMA, system["name"], column["name"], ordinal,
+                    column["default"], "YES" if column["nullable"] else "NO",
+                    data_type, type_name, column.get("comment", ""), ""))
+
         for database in self.catalog.iter_databases():
             for table in self.catalog.iter_tables(database):
-                table_row = (database, table["name"], "BASE TABLE", "OLAP", None)
-                table_rows.append(table_row)
-                total_rows += 1
-                total_bytes += sum(_value_size(value) for value in table_row)
-                if total_rows > MAX_INFORMATION_SCHEMA_ROWS \
-                        or total_bytes > MAX_INFORMATION_SCHEMA_BYTES:
-                    raise DorisError("information_schema 超过 DorisCompat v1 元数据上限",
-                                     code=1235, sqlstate="42000")
-                if len(table_rows) >= 128:
-                    self.conn.executemany(
-                        "INSERT INTO temp._doris_info_tables VALUES (?, ?, ?, ?, ?)",
-                        table_rows)
-                    table_rows.clear()
+                append("tables", (database, table["name"], "BASE TABLE", "OLAP", None))
                 for ordinal, column in enumerate(table["columns"], 1):
                     type_name = column["type"]
                     data_type = re.split(r"[<(]", type_name, maxsplit=1)[0].strip()
-                    column_row = (
+                    append("columns", (
                         database, table["name"], column["name"], ordinal,
                         column["default"], "YES" if column["nullable"] else "NO",
                         data_type, type_name, column.get("comment", ""),
-                        "auto_increment" if column.get("auto_increment") else "")
-                    column_rows.append(column_row)
-                    column_bytes = sum(_value_size(value) for value in column_row)
-                    column_batch_bytes += column_bytes
-                    total_rows += 1
-                    total_bytes += column_bytes
-                    if total_rows > MAX_INFORMATION_SCHEMA_ROWS \
-                            or total_bytes > MAX_INFORMATION_SCHEMA_BYTES:
-                        raise DorisError(
-                            "information_schema 超过 DorisCompat v1 元数据上限",
-                            code=1235, sqlstate="42000")
-                    if len(column_rows) >= 128 or column_batch_bytes >= 1024 * 1024:
-                        self.conn.executemany(
-                            "INSERT INTO temp._doris_info_columns "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", column_rows)
-                        column_rows.clear()
-                        column_batch_bytes = 0
-        if table_rows:
-            self.conn.executemany(
-                "INSERT INTO temp._doris_info_tables VALUES (?, ?, ?, ?, ?)",
-                table_rows)
-        if column_rows:
-            self.conn.executemany(
-                "INSERT INTO temp._doris_info_columns "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", column_rows)
+                        "auto_increment" if column.get("auto_increment") else ""))
+
+                if table["key_model"] == "UNIQUE":
+                    index_name = "PRIMARY"
+                    append("table_constraints", (
+                        _SCHEMA_CATALOG, database, index_name, database, table["name"], "PRIMARY KEY"))
+                    for position, column_name in enumerate(table["key_columns"], 1):
+                        append("key_column_usage", (
+                            _SCHEMA_CATALOG, database, index_name, _SCHEMA_CATALOG,
+                            database, table["name"],
+                            column_name, position, None, None, None, None))
+                        column = next((item for item in table["columns"]
+                                       if item["name"].casefold() == column_name.casefold()), None)
+                        append("statistics", self._statistics_row(
+                            database, table["name"], 0, index_name, position, column_name,
+                            "A", column))
+
+                constraints = self.catalog.iter_constraints(database, table["name"])
+                represented_index_names = set()
+                for constraint in constraints:
+                    constraint_name = str(constraint["name"])
+                    physical_index = constraint.get("index_name")
+                    if isinstance(physical_index, str):
+                        represented_index_names.add(physical_index)
+                    append("table_constraints", (
+                        _SCHEMA_CATALOG, database, constraint_name, database,
+                        table["name"], "UNIQUE"))
+                    for position, column_name in enumerate(constraint["columns"], 1):
+                        append("key_column_usage", (
+                            _SCHEMA_CATALOG, database, constraint_name, _SCHEMA_CATALOG,
+                            database, table["name"], column_name, position,
+                            None, None, None, None))
+                        column = next((item for item in table["columns"]
+                                       if item["name"].casefold() == str(column_name).casefold()), None)
+                        append("statistics", self._statistics_row(
+                            database, table["name"], 0, constraint_name, position,
+                            str(column_name), "A", column))
+
+                index_list = self.conn.execute(
+                    f'PRAGMA index_list("{table["physical"].replace(chr(34), chr(34) * 2)}")')
+                for index_row in index_list:
+                    _sequence, index_name, unique = int(index_row[0]), str(index_row[1]), int(index_row[2])
+                    origin = str(index_row[3]) if len(index_row) > 3 else "c"
+                    partial = int(index_row[4]) if len(index_row) > 4 else 0
+                    if (origin != "c" or partial or index_name.startswith("sqlite_autoindex_")
+                            or index_name in represented_index_names):
+                        continue
+                    xinfo = self.conn.execute(
+                        f'PRAGMA index_xinfo("{index_name.replace(chr(34), chr(34) * 2)}")')
+                    columns = []
+                    for info in xinfo:
+                        if len(info) > 5 and not int(info[5]):
+                            continue
+                        if int(info[1]) < 0 or info[2] is None:
+                            columns = []
+                            break
+                        columns.append((int(info[0]) + 1, str(info[2]),
+                                       "D" if int(info[3]) else "A"))
+                    if not columns:
+                        continue
+                    for position, column_name, direction in columns:
+                        column = next((item for item in table["columns"]
+                                       if item["name"].casefold() == column_name.casefold()), None)
+                        append("statistics", self._statistics_row(
+                            database, table["name"], 0 if unique else 1,
+                            index_name, position, column_name, direction, column))
+
+        for key in _SYSTEM_TABLES:
+            flush(key)
+
+    @staticmethod
+    def _statistics_row(database: str, table: str, non_unique: int,
+                        index: str, position: int, column_name: str,
+                        direction: str, column: ColumnMetadata | None) -> tuple:
+        return (
+            database, table, non_unique, database, index, position, column_name,
+            direction, None, None, None,
+            "YES" if column is None or column["nullable"] else "NO",
+            "BTREE", "", "", "YES", None)
 
     def _current_timestamp(self) -> str:
         moment = self._statement_now or _utc_now().astimezone(self._timezone)
