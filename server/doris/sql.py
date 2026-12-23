@@ -7,6 +7,7 @@ import sqlite3
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -40,6 +41,27 @@ MAX_IDENTIFIER_BYTES = 256
 MAX_SQL_NESTING = 32
 MAX_SQL_TOKENS = 4096
 MAX_DECIMAL_REWRITE_WORK_CHARS = 4 * 1024 * 1024
+_ACTIVE_SQL_LIMITS: ContextVar[tuple[int, int]] = ContextVar(
+    "_ACTIVE_SQL_LIMITS", default=(MAX_SQL_TOKENS, MAX_SQL_NESTING)
+)
+
+
+@contextmanager
+def with_sql_limits(max_tokens: int, max_nesting: int):
+    token = _ACTIVE_SQL_LIMITS.set((int(max_tokens), int(max_nesting)))
+    try:
+        yield
+    finally:
+        _ACTIVE_SQL_LIMITS.reset(token)
+
+
+def is_sqlite_busy_error(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return (
+        "database is locked" in message
+        or "database is busy" in message
+        or "table is locked" in message
+    )
 _DECIMAL_TYPES = {
     "DECIMAL", "DECIMALV2", "DECIMALV3", "DECIMAL32", "DECIMAL64",
     "DECIMAL128", "DECIMAL256", "NUMERIC",
@@ -3965,17 +3987,26 @@ def describe_select(session: DorisSession, statement: str,
                     cte_outputs: dict[str, list[tuple[str, str | None]]] | None = None) -> Result:
     """Return SELECT metadata without fetching rows or starting a transaction."""
     text = statement.strip().removesuffix(";").rstrip()
-    tokens = _tokens(text)
-    _validate_select_subset(first_keyword(text), tokens, text)
-    rewritten = _rewrite_sqlite_statement(
-        session, text, bound_parameters=True)
+    with with_sql_limits(session.max_sql_tokens, session.max_sql_nesting):
+        tokens = _tokens(text)
+        _validate_select_subset(first_keyword(text), tokens, text)
+        rewritten = _rewrite_sqlite_statement(
+            session, text, bound_parameters=True)
     try:
         cursor = session.conn.execute(
             f"SELECT * FROM ({rewritten}) LIMIT 0", (0,) * parameter_count)
         columns = [str(column[0]) for column in cursor.description or ()]
         cursor.close()
     except sqlite3.Error as exc:
+        if is_sqlite_busy_error(exc):
+            raise DorisError("Lock wait timeout exceeded; try restarting transaction",
+                             code=1205, sqlstate="HY000") from None
         raise DorisError(str(exc), code=1064, sqlstate="42000") from None
+    column_limit = session.max_result_columns
+    if len(columns) > column_limit:
+        raise DorisError(
+            f"查询结果最多返回 {column_limit} 列",
+            code=1235, sqlstate="42000")
     return Result(columns, [], column_types=(
         [None] * len(columns) if "_doris_memory_block" in rewritten
         else _infer_projection_types(
@@ -4515,9 +4546,10 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
                 f"SELECT * FROM ({rewritten}) LIMIT 0", bindings)
             column_count = len(probe.description or ())
             probe.close()
-            if column_count > MAX_RESULT_COLUMNS:
+            column_limit = session.max_result_columns
+            if column_count > column_limit:
                 raise DorisError(
-                    f"查询结果最多返回 {MAX_RESULT_COLUMNS} 列",
+                    f"查询结果最多返回 {column_limit} 列",
                     code=1235, sqlstate="42000")
         cursor = session.conn.execute(rewritten, bindings)
         if cursor.description is not None:
@@ -4550,6 +4582,9 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
                              sqlstate="HY000") from None
         if "interrupted" in message.lower():
             raise DorisError("查询超过时间限制", code=3024) from None
+        if is_sqlite_busy_error(exc):
+            raise DorisError("Lock wait timeout exceeded; try restarting transaction",
+                             code=1205, sqlstate="HY000") from None
         if _sqlite_value_too_big(exc):
             raise DorisError("单个 SQLite 值超过 DorisCompat v1 的 8 MiB 限制",
                              code=1406, sqlstate="22001") from None
@@ -6329,6 +6364,7 @@ def _quote(identifier: str) -> str:
 
 
 def _tokens(text: str) -> list[_Token]:
+    max_tokens, max_nesting = _ACTIVE_SQL_LIMITS.get()
     tokens: list[_Token] = []
     index = 0
     depth = 0
@@ -6350,9 +6386,9 @@ def _tokens(text: str) -> list[_Token]:
                 raise DorisError("块注释未闭合", code=1064, sqlstate="42000")
             index = end + 2
             continue
-        if len(tokens) >= MAX_SQL_TOKENS:
+        if len(tokens) >= max_tokens:
             raise DorisError(
-                f"SQL 词法单元数不能超过 {MAX_SQL_TOKENS}",
+                f"SQL 词法单元数不能超过 {max_tokens}",
                 code=1235, sqlstate="42000")
         if char in "'\"`":
             start = index
@@ -6375,9 +6411,9 @@ def _tokens(text: str) -> list[_Token]:
             continue
         if char == "(":
             depth += 1
-            if depth > MAX_SQL_NESTING:
+            if depth > max_nesting:
                 raise DorisError(
-                    f"SQL 嵌套层数不能超过 {MAX_SQL_NESTING}",
+                    f"SQL 嵌套层数不能超过 {max_nesting}",
                     code=1235, sqlstate="42000")
         elif char == ")":
             depth = max(0, depth - 1)

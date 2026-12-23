@@ -281,7 +281,9 @@ class PacketIO:
                 timeout = deadline - time.monotonic()
                 if timeout <= 0:
                     raise TimeoutError("MySQL 包接收超时")
-                if callable(getattr(self.sock, "fileno", None)):
+                if (callable(getattr(self.sock, "fileno", None))
+                        and not (callable(getattr(self.sock, "pending", None))
+                                 and self.sock.pending() > 0)):
                     readable, _, _ = select.select([self.sock], [], [], timeout)
                     if not readable:
                         raise TimeoutError("MySQL 包接收超时")

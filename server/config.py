@@ -61,7 +61,11 @@ SECTIONS = {
     "mysql80": ("auth", "version", "database", "auth_plugin"),
     "doris": ("auth", "timezone_offset", "snapshot_import_root", "snapshot_manifest",
               "memory_block_port", "memory_block_auth_token", "fe_http_port", "backend_port",
-              "allowed_pg_hosts"),
+              "allowed_pg_hosts", "tls_cert", "tls_key",
+              "max_protocol_rows", "max_response_bytes", "max_query_bytes",
+              "query_timeout_seconds", "max_result_columns", "max_sql_tokens",
+              "max_sql_nesting", "max_prepared_statements", "sqlite_busy_timeout_ms",
+              "max_concurrent_writers", "writer_wait_timeout_seconds"),
     "vector": (),
     "s3": ("access_key", "secret_key", "region", "anonymous"),
     "kafka": ("auto_create_topics", "default_partitions", "retention_ms"),
@@ -111,7 +115,13 @@ SERVICE_DEFAULTS = {
     "doris": {"auth": None, "timezone_offset": "+08:00", "snapshot_import_root": None,
               "snapshot_manifest": None, "memory_block_port": None,
               "memory_block_auth_token": None, "fe_http_port": None, "backend_port": 9050,
-              "allowed_pg_hosts": None},
+              "allowed_pg_hosts": None, "tls_cert": None, "tls_key": None,
+              "max_protocol_rows": 100_000, "max_response_bytes": 16 * 1024 * 1024 - 1024,
+              "max_query_bytes": 1024 * 1024, "query_timeout_seconds": 30.0,
+              "max_result_columns": 256, "max_sql_tokens": 4096,
+              "max_sql_nesting": 32, "max_prepared_statements": 256,
+              "sqlite_busy_timeout_ms": 5000, "max_concurrent_writers": 1,
+              "writer_wait_timeout_seconds": 5.0},
     "vector": {},
     "s3": {"access_key": "sqliteany", "secret_key": "sqliteany-secret",
            "region": "us-east-1", "anonymous": False},
@@ -125,8 +135,11 @@ SERVICE_DEFAULTS = {
 #: 需要按布尔/整数/浮点解析的键
 _BOOL_KEYS = {"anonymous", "auto_create_topics"}
 _INT_KEYS = {"dbs", "default_partitions", "retention_ms", "memory_block_port",
-             "fe_http_port", "backend_port", "heartbeat_interval", "heartbeat_timeout", "ip_delete_timeout"}
-_FLOAT_KEYS = {"listener_min_timeout"}
+             "fe_http_port", "backend_port", "heartbeat_interval", "heartbeat_timeout", "ip_delete_timeout",
+             "max_protocol_rows", "max_response_bytes", "max_query_bytes",
+             "max_result_columns", "max_sql_tokens", "max_sql_nesting",
+             "max_prepared_statements", "sqlite_busy_timeout_ms", "max_concurrent_writers"}
+_FLOAT_KEYS = {"listener_min_timeout", "query_timeout_seconds", "writer_wait_timeout_seconds"}
 
 _HEADER = (
     "// SQLiteAnything 配置（JSONC：支持 //、/* */ 注释与尾逗号）\n"

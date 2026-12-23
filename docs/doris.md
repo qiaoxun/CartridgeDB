@@ -112,7 +112,13 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 
 `timezone_offset` 是 `±HH:MM` 格式的固定 UTC 偏移，范围不超过 `±14:00`，默认 `+08:00`。DorisCompat 不读取 `DORIS_TIMEZONE_OFFSET` 环境变量或主机时区。无时区的输入按此偏移对应的墙上时间解释，生成的 DATETIME 结果仍是不带时区后缀的字符串。
 
-服务仅支持 `mysql_native_password` 风格的单用户鉴权，不提供用户/角色/GRANT、TLS 或压缩。控制台没有登录鉴权，也应保持本机监听。不要把协议端口或控制台暴露到不可信网络。数据库、表和列标识符上限为 256 UTF-8 字节。
+服务仅支持 `mysql_native_password` 风格的单用户鉴权（与 USL/dbt 均使用单一 `root` 账号一致），不提供多用户/角色/GRANT 或压缩、LDAP、Kerberos、分布式 RBAC。支持通过 `tls_cert` 与 `tls_key` 启用可选的 MySQL `CLIENT_SSL`（TLSv1.2+，基于 Python 标准库 `ssl`）；未配置证书时不宣称安全用于不可信网络。控制台没有登录鉴权，也应保持本机监听。数据库、表和列标识符上限为 256 UTF-8 字节。
+
+### 可配置限制与单写者并发（Milestone 8）
+
+Doris 服务在 `services.doris` 中支持以下可选限制（默认值与原有上限一致）：`max_protocol_rows`（100,000）、`max_response_bytes`（16 MiB − 1 KiB）、`max_query_bytes`（1 MiB）、`query_timeout_seconds`（30.0）、`max_result_columns`（256，在 `COM_QUERY` 与 `COM_STMT_PREPARE`/`describe_select` 两侧均强制执行）、`max_sql_tokens`（4,096）、`max_sql_nesting`（32）、`max_prepared_statements`（256）、`sqlite_busy_timeout_ms`（5,000）、`max_concurrent_writers`（1，范围 1–64）和 `writer_wait_timeout_seconds`（5.0）。实测 USL `dw/dbt_ontology/target/compiled` 280 份 SQL 最大为 5,152 字节、596 token、6 层嵌套、约 96 列，默认值均保留充足余量。
+
+并发写入采用 SQLite WAL + 每实例有界写入准入信号量（默认 1 个并发写语句，`COMMIT`/`ROLLBACK` 不占写锁避免自死锁）。排队超时或 SQLite `database is locked`/`busy` 统一映射为 MySQL 错误 `1205`（`HY000`）。SQLite 单文件写入仅提供本地单写者吞吐，不承诺 Doris FE/BE 分布式并发或横向扩展能力。
 
 ## 3. 本地快照外部目录（Task 5.3）
 

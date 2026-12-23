@@ -6,6 +6,7 @@ import itertools
 import os
 import re
 import sqlite3
+import ssl
 import struct
 import threading
 import time
@@ -32,12 +33,16 @@ from .session import (
     _parse_timezone_offset,
 )
 from .sql import (
+    MAX_RESULT_COLUMNS,
+    MAX_SQL_NESTING,
+    MAX_SQL_TOKENS,
     describe_select,
     first_keyword,
     normalize_statement,
     validate_prepared_delete,
     validate_prepared_insert,
     validate_prepared_update,
+    with_sql_limits,
 )
 
 SERVER_VERSION = f"5.7.99-DorisCompat-v1-SQLiteAnything-{__version__}"
@@ -88,6 +93,30 @@ class DorisMiddleware(Middleware):
         self.connections = 0
         self._ids = itertools.count(1)
         self._lock = threading.Lock()
+        self._custom_max_protocol_rows = _optional_bounded_int(
+            config, "max_protocol_rows", 1, 1_000_000)
+        self._custom_max_response_bytes = _optional_bounded_int(
+            config, "max_response_bytes", 1024, 64 * 1024 * 1024)
+        self._custom_max_query_bytes = _optional_bounded_int(
+            config, "max_query_bytes", 64, 16 * 1024 * 1024)
+        self.query_timeout_seconds = _bounded_float(
+            config, "query_timeout_seconds", PROTOCOL_QUERY_TIMEOUT, 0.05, 300.0)
+        self.max_result_columns = _bounded_int(
+            config, "max_result_columns", MAX_RESULT_COLUMNS, 1, 4096)
+        self.max_sql_tokens = _bounded_int(
+            config, "max_sql_tokens", MAX_SQL_TOKENS, 16, 65_536)
+        self.max_sql_nesting = _bounded_int(
+            config, "max_sql_nesting", MAX_SQL_NESTING, 1, 128)
+        self._custom_max_prepared_statements = _optional_bounded_int(
+            config, "max_prepared_statements", 1, 4096)
+        self.sqlite_busy_timeout_ms = _bounded_int(
+            config, "sqlite_busy_timeout_ms", 5000, 1, 60_000)
+        self.max_concurrent_writers = _bounded_int(
+            config, "max_concurrent_writers", 1, 1, 64)
+        self.writer_wait_timeout_seconds = _bounded_float(
+            config, "writer_wait_timeout_seconds", 5.0, 0.05, 120.0)
+        self._writer_semaphore = threading.BoundedSemaphore(self.max_concurrent_writers)
+        self.ssl_context = _build_ssl_context(config.get("tls_cert"), config.get("tls_key"))
         self._init_db()
         self.memory_store = MemoryBlockStore(self.path, reset=True)
         raw_memory_port = config.get("memory_block_port")
@@ -141,12 +170,32 @@ class DorisMiddleware(Middleware):
             except ExternalCatalogError as exc:
                 raise ValueError(f"doris 快照导入失败：{exc}") from None
 
+    @property
+    def max_protocol_rows(self) -> int:
+        return (MAX_PROTOCOL_ROWS if self._custom_max_protocol_rows is None
+                else self._custom_max_protocol_rows)
+
+    @property
+    def max_response_bytes(self) -> int:
+        return (MAX_RESPONSE_BYTES if self._custom_max_response_bytes is None
+                else self._custom_max_response_bytes)
+
+    @property
+    def max_query_bytes(self) -> int:
+        return (MAX_PROTOCOL_QUERY_BYTES if self._custom_max_query_bytes is None
+                else self._custom_max_query_bytes)
+
+    @property
+    def max_prepared_statements(self) -> int:
+        return (MAX_PREPARED_STATEMENTS if self._custom_max_prepared_statements is None
+                else self._custom_max_prepared_statements)
+
     def _init_db(self) -> None:
         conn = sqlite3.connect(self.path, isolation_level=None, timeout=30.0)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute(f"PRAGMA busy_timeout={self.sqlite_busy_timeout_ms}")
             Catalog(conn)
         finally:
             conn.close()
@@ -183,6 +232,46 @@ def _is_loopback_bind(bind: str) -> bool:
         return ipaddress.ip_address(text.strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+def _optional_bounded_int(config: dict, key: str,
+                          minimum: int, maximum: int) -> int | None:
+    raw = config.get(key)
+    if raw is None:
+        return None
+    value = int(raw)
+    if not minimum <= value <= maximum:
+        raise ValueError(f"doris {key} must be between {minimum} and {maximum}")
+    return value
+
+
+def _bounded_int(config: dict, key: str, default: int,
+                 minimum: int, maximum: int) -> int:
+    raw = config.get(key)
+    value = default if raw is None else int(raw)
+    if not minimum <= value <= maximum:
+        raise ValueError(f"doris {key} must be between {minimum} and {maximum}")
+    return value
+
+
+def _bounded_float(config: dict, key: str, default: float,
+                   minimum: float, maximum: float) -> float:
+    raw = config.get(key)
+    value = default if raw is None else float(raw)
+    if not minimum <= value <= maximum:
+        raise ValueError(f"doris {key} must be between {minimum} and {maximum}")
+    return value
+
+
+def _build_ssl_context(cert_path, key_path) -> ssl.SSLContext | None:
+    if bool(cert_path) != bool(key_path):
+        raise ValueError("doris tls_cert 和 tls_key 必须同时配置")
+    if not cert_path:
+        return None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    return context
 
 
 def _parse_auth(raw) -> tuple[str, str] | None:
@@ -231,24 +320,38 @@ class DorisHandler(Handler):
 
     def _handshake(self) -> bool:
         self.io.reset()
+        capabilities = SERVER_CAPABILITIES
+        if self.mw.ssl_context is not None:
+            capabilities |= wire.CLIENT_SSL
         self._write(wire.build_handshake(
             server_version=self.mw.server_version,
             connection_id=self.connection_id,
             scramble=self.scramble,
             auth_plugin=AUTH_PLUGIN,
-            capabilities=SERVER_CAPABILITIES,
+            capabilities=capabilities,
         ))
         try:
-            response = wire.parse_handshake_response(
-                self.io.read_packet(max_size=MAX_HANDSHAKE_PACKET_BYTES,
-                                    timeout=HANDSHAKE_TIMEOUT_SECONDS))
-        except (EOFError, ValueError) as exc:
-            self._send_error(wire.ER_UNKNOWN_ERROR, f"握手失败：{exc}")
+            raw_response = self.io.read_packet(
+                max_size=MAX_HANDSHAKE_PACKET_BYTES,
+                timeout=HANDSHAKE_TIMEOUT_SECONDS)
+            if (self.mw.ssl_context is not None
+                    and len(raw_response) == 32
+                    and struct.unpack_from("<I", raw_response, 0)[0] & wire.CLIENT_SSL):
+                self.sock = self.mw.ssl_context.wrap_socket(
+                    self.sock, server_side=True)
+                self.io.sock = self.sock
+                raw_response = self.io.read_packet(
+                    max_size=MAX_HANDSHAKE_PACKET_BYTES,
+                    timeout=HANDSHAKE_TIMEOUT_SECONDS)
+            response = wire.parse_handshake_response(raw_response)
+        except (EOFError, ValueError, ssl.SSLError, OSError) as exc:
+            if not isinstance(exc, ssl.SSLError):
+                self._send_error(wire.ER_UNKNOWN_ERROR, f"握手失败：{exc}")
             return False
         if not response["capabilities"] & wire.CLIENT_PROTOCOL_41:
             self._send_error(wire.ER_NOT_SUPPORTED_YET, "只支持 MySQL 4.1+ 协议")
             return False
-        self.capabilities = response["capabilities"] & SERVER_CAPABILITIES
+        self.capabilities = response["capabilities"] & capabilities
         user = str(response["user"] or "")
         token = response["auth_response"]
         plugin = response["plugin"] or AUTH_PLUGIN
@@ -291,13 +394,18 @@ class DorisHandler(Handler):
     def _open_session(self) -> DorisSession:
         conn = sqlite3.connect(self.mw.path, isolation_level=None,
                                timeout=30.0, check_same_thread=False)
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute(f"PRAGMA busy_timeout={self.mw.sqlite_busy_timeout_ms}")
         return DorisSession(conn, timezone_offset=self.mw.timezone_offset,
                             local_backend=self.mw.local_backend,
-                            mysql_max_allowed_packet=MAX_RESPONSE_BYTES,
+                            mysql_max_allowed_packet=self.mw.max_response_bytes,
                             mysql_wait_timeout=IDLE_COMMAND_TIMEOUT_SECONDS,
                             allowed_pg_hosts=self.mw.allowed_pg_hosts,
-                            catalog_secrets=self.mw.catalog_secrets)
+                            catalog_secrets=self.mw.catalog_secrets,
+                            max_result_columns=self.mw.max_result_columns,
+                            max_sql_tokens=self.mw.max_sql_tokens,
+                            max_sql_nesting=self.mw.max_sql_nesting,
+                            writer_semaphore=self.mw._writer_semaphore,
+                            writer_wait_timeout=self.mw.writer_wait_timeout_seconds)
 
     def _authenticate(self, user: str, token: bytes) -> bool:
         expected = self.mw.auth
@@ -313,8 +421,10 @@ class DorisHandler(Handler):
     def _command_loop(self) -> None:
         while not self.closed:
             try:
+                max_query = self.mw.max_query_bytes
+                query_limit = max_query if isinstance(max_query, int) else MAX_PROTOCOL_QUERY_BYTES
                 payload = self.io.read_packet(
-                    max_size=MAX_PROTOCOL_QUERY_BYTES + 1,
+                    max_size=query_limit + 1,
                     timeout=COMMAND_PACKET_TIMEOUT_SECONDS,
                     timeout_after_first_byte=True,
                     idle_timeout=IDLE_COMMAND_TIMEOUT_SECONDS)
@@ -378,24 +488,24 @@ class DorisHandler(Handler):
                 exc.sqlstate if isinstance(exc, DorisError) else "42000")
 
     def _query(self, payload: bytes) -> None:
-        if len(payload) > MAX_PROTOCOL_QUERY_BYTES:
+        if len(payload) > self.mw.max_query_bytes:
             self._send_error(wire.ER_DATA_TOO_LONG,
-                             "SQL 超过 DorisCompat v1 的 1 MiB 限制", "22001")
+                             f"SQL 超过 DorisCompat v1 的 {self.mw.max_query_bytes} 字节限制", "22001")
             return
         try:
             if self.session is None:
                 raise DorisError("连接会话未初始化")
             statement = payload.decode("utf-8")
             result = self.session.execute(
-                statement, max_rows=MAX_PROTOCOL_ROWS,
-                max_bytes=MAX_RESPONSE_BYTES, timeout=PROTOCOL_QUERY_TIMEOUT)
+                statement, max_rows=self.mw.max_protocol_rows,
+                max_bytes=self.mw.max_response_bytes, timeout=self.mw.query_timeout_seconds)
         except UnicodeDecodeError:
             self._send_error(wire.ER_PARSE_ERROR, "SQL 不是 UTF-8", "42000")
             return
         except DorisError as exc:
             self._send_error(exc.code, exc.message, exc.sqlstate)
             return
-        if result.truncated or len(result.rows) > MAX_PROTOCOL_ROWS:
+        if result.truncated or len(result.rows) > self.mw.max_protocol_rows:
             self._send_error(wire.ER_DATA_TOO_LONG,
                              "查询结果超过 DorisCompat v1 的行数或字节上限", "22001")
             return
@@ -405,19 +515,20 @@ class DorisHandler(Handler):
         try:
             if self.session is None:
                 raise DorisError("连接会话未初始化")
-            statement = normalize_statement(payload.decode("utf-8"))
-            statement_bytes = len(payload)
-            if (len(self.prepared) >= MAX_PREPARED_STATEMENTS
-                    or self._prepared_sql_bytes + statement_bytes
-                    > MAX_PREPARED_SQL_BYTES):
-                raise DorisError("prepared statement 连接内存上限已达到",
-                                 code=1461, sqlstate="42000")
-            head = first_keyword(statement)
-            if head not in {"SELECT", "INSERT", "UPDATE", "DELETE"}:
-                raise DorisError(
-                    "DorisCompat v1 预处理仅支持 SELECT、INSERT、UPDATE 和 DELETE",
-                    code=1235, sqlstate="42000")
-            parameter_count = count_parameters(statement)
+            with with_sql_limits(self.mw.max_sql_tokens, self.mw.max_sql_nesting):
+                statement = normalize_statement(payload.decode("utf-8"))
+                statement_bytes = len(payload)
+                if (len(self.prepared) >= self.mw.max_prepared_statements
+                        or self._prepared_sql_bytes + statement_bytes
+                        > MAX_PREPARED_SQL_BYTES):
+                    raise DorisError("prepared statement 连接内存上限已达到",
+                                     code=1461, sqlstate="42000")
+                head = first_keyword(statement)
+                if head not in {"SELECT", "INSERT", "UPDATE", "DELETE"}:
+                    raise DorisError(
+                        "DorisCompat v1 预处理仅支持 SELECT、INSERT、UPDATE 和 DELETE",
+                        code=1235, sqlstate="42000")
+                parameter_count = count_parameters(statement)
             if head == "SELECT":
                 result = describe_select(self.session, statement, parameter_count)
             else:
@@ -566,8 +677,8 @@ class DorisHandler(Handler):
             if self.session is None:
                 raise DorisError("连接会话未初始化")
             result = self.session.execute(
-                statement.sql, parameters=values, max_rows=MAX_PROTOCOL_ROWS,
-                max_bytes=MAX_RESPONSE_BYTES, timeout=PROTOCOL_QUERY_TIMEOUT)
+                statement.sql, parameters=values, max_rows=self.mw.max_protocol_rows,
+                max_bytes=self.mw.max_response_bytes, timeout=self.mw.query_timeout_seconds)
             if result.truncated:
                 raise DorisError(
                     "查询结果超过 DorisCompat v1 的行数或字节上限",
@@ -669,12 +780,12 @@ class DorisHandler(Handler):
             packet = (wire.build_binary_row(row, type_codes) if binary
                       else wire.build_text_row(row))
             response_bytes += len(packet) + 4
-            if len(packet) >= 0xFFFFFF or response_bytes > MAX_RESPONSE_BYTES:
+            if len(packet) >= 0xFFFFFF or response_bytes > self.mw.max_response_bytes:
                 self._send_error(wire.ER_DATA_TOO_LONG,
                                  "单次查询响应超过 DorisCompat v1 的字节上限", "22001")
                 return
             row_packets.append(packet)
-        if response_bytes > MAX_RESPONSE_BYTES:
+        if response_bytes > self.mw.max_response_bytes:
             self._send_error(wire.ER_DATA_TOO_LONG,
                              "单次查询响应超过 DorisCompat v1 的字节上限", "22001")
             return

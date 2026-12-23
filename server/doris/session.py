@@ -8,6 +8,7 @@ import json
 import math
 import re
 import sqlite3
+import threading
 import time
 from decimal import Decimal, InvalidOperation, localcontext
 
@@ -40,7 +41,23 @@ from .pg_client import (
     redact_secrets,
     sqlite_type_for_doris,
 )
-from .sql import DorisError, Result, _table_comment, _value_size, execute
+from .sql import (
+    MAX_RESULT_COLUMNS,
+    MAX_SQL_NESTING,
+    MAX_SQL_TOKENS,
+    DorisError,
+    Result,
+    _table_comment,
+    _value_size,
+    execute,
+    first_keyword,
+    is_sqlite_busy_error,
+    with_sql_limits,
+)
+
+_WRITE_KEYWORDS = frozenset({
+    "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "TRUNCATE", "REFRESH",
+})
 
 INFORMATION_SCHEMA = "information_schema"
 MAX_SQLITE_VALUE_BYTES = 8 * 1024 * 1024
@@ -464,7 +481,12 @@ class DorisSession:
                  mysql_max_allowed_packet: int = 16 * 1024 * 1024 - 1024,
                  mysql_wait_timeout: int = 8 * 60 * 60,
                  allowed_pg_hosts: frozenset[str] | None = None,
-                 catalog_secrets: ExternalCatalogSecrets | None = None) -> None:
+                 catalog_secrets: ExternalCatalogSecrets | None = None,
+                 max_result_columns: int = MAX_RESULT_COLUMNS,
+                 max_sql_tokens: int = MAX_SQL_TOKENS,
+                 max_sql_nesting: int = MAX_SQL_NESTING,
+                 writer_semaphore: threading.BoundedSemaphore | None = None,
+                 writer_wait_timeout: float = 5.0) -> None:
         if mysql_max_allowed_packet < 1 or mysql_wait_timeout < 1:
             raise ValueError("MySQL compatibility limits must be positive")
         self.conn = conn
@@ -472,6 +494,11 @@ class DorisSession:
         self.local_backend = local_backend
         self.mysql_max_allowed_packet = mysql_max_allowed_packet
         self.mysql_wait_timeout = mysql_wait_timeout
+        self.max_result_columns = int(max_result_columns)
+        self.max_sql_tokens = int(max_sql_tokens)
+        self.max_sql_nesting = int(max_sql_nesting)
+        self._writer_semaphore = writer_semaphore
+        self._writer_wait_timeout = float(writer_wait_timeout)
         self.allowed_pg_hosts = (
             normalize_allowed_pg_hosts(None)
             if allowed_pg_hosts is None
@@ -924,6 +951,9 @@ class DorisSession:
         try:
             self.conn.execute(command)
         except sqlite3.Error as exc:
+            if is_sqlite_busy_error(exc):
+                raise DorisError("Lock wait timeout exceeded; try restarting transaction",
+                                 code=1205, sqlstate="HY000") from None
             raise DorisError(str(exc), code=1105) from None
 
     def execute(self, statement: str, *, max_rows: int | None = None,
@@ -934,11 +964,33 @@ class DorisSession:
             deadline = time.monotonic() + max(0.0, timeout)
             self.conn.set_progress_handler(
                 lambda: int(time.monotonic() >= deadline), 1000)
+        head = first_keyword(statement) if isinstance(statement, str) else ""
+        acquire_writer = (
+            self._writer_semaphore is not None and head in _WRITE_KEYWORDS
+        )
+        acquired = False
         try:
-            result = execute(self, statement, max_rows=max_rows, max_bytes=max_bytes,
-                             parameters=parameters)
+            if acquire_writer:
+                assert self._writer_semaphore is not None
+                acquired = self._writer_semaphore.acquire(
+                    timeout=self._writer_wait_timeout
+                )
+                if not acquired:
+                    raise DorisError(
+                        "Lock wait timeout exceeded; try restarting transaction",
+                        code=1205, sqlstate="HY000")
+            with with_sql_limits(self.max_sql_tokens, self.max_sql_nesting):
+                result = execute(self, statement, max_rows=max_rows, max_bytes=max_bytes,
+                                 parameters=parameters)
             return _bound_result(result, max_rows, max_bytes)
+        except sqlite3.Error as exc:
+            if is_sqlite_busy_error(exc):
+                raise DorisError("Lock wait timeout exceeded; try restarting transaction",
+                                 code=1205, sqlstate="HY000") from None
+            raise DorisError(str(exc), code=1105) from None
         finally:
+            if acquired and self._writer_semaphore is not None:
+                self._writer_semaphore.release()
             self._statement_now = None
             if timeout is not None:
                 self.conn.set_progress_handler(None, 0)

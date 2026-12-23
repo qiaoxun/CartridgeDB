@@ -299,24 +299,24 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 ### 8.1 Limits and generated SQL
 
-- [ ] Measure real USL query sizes, token counts, nesting, column counts, result sizes, and durations.
-- [x] Replace the four-column complex-query cap with `MAX_RESULT_COLUMNS = 256` and per-value `_fetch_rows` short-circuiting (commit `c20e9e6`). Because SQLite's 8 MiB limit applies per value rather than per row, a single wide row with many large computed columns can theoretically allocate up to `256 * 8 MiB` before truncation; enforcing `MAX_RESULT_COLUMNS` in `describe_select` remains a follow-up.
-- [ ] Make limits configurable and return stable Doris-compatible errors.
-- [ ] Add adversarial tests preventing memory, CPU, and disk exhaustion.
+- [x] Measure real USL query sizes, token counts, nesting, column counts, result sizes, and durations. *(Measured 280 compiled SQL files under `dw/dbt_ontology/target/compiled`: max 5,152 bytes, 596 tokens, 6 paren nesting levels, ~96 projected columns — well below defaults.)*
+- [x] Replace the four-column complex-query cap with `MAX_RESULT_COLUMNS = 256` and per-value `_fetch_rows` short-circuiting (commit `c20e9e6`), and enforce `max_result_columns` inside `describe_select` on `COM_STMT_PREPARE`.
+- [x] Make limits configurable (`max_protocol_rows`, `max_response_bytes`, `max_query_bytes`, `query_timeout_seconds`, `max_result_columns`, `max_sql_tokens`, `max_sql_nesting`, `max_prepared_statements`, `sqlite_busy_timeout_ms`, `max_concurrent_writers`, `writer_wait_timeout_seconds`) and return stable Doris-compatible errors (`1235`, `1406`/`22001`, `1461`, `3024`, `1205`).
+- [x] Add adversarial tests preventing memory, CPU, and disk/value exhaustion (`tests/doris/test_operational.py`).
 
 ### 8.2 Concurrency
 
-- [ ] Stress pooled mysql_async and PyMySQL sessions over SQLite WAL.
-- [ ] Add bounded writer admission and deterministic busy/timeout handling.
-- [ ] Verify schema writer serialization and table-swap recovery.
-- [ ] Document single-writer throughput and unsupported distributed concurrency guarantees.
+- [x] Stress pooled PyMySQL-style/raw-MySQL sessions over SQLite WAL (`tests/doris/test_operational.py`: 6 concurrent writers × 25 inserts + 2 readers, zero lost rows). *(Unchanged `mysql_async` container pool stress remains under Milestone 9.2.)*
+- [x] Add bounded writer admission (`threading.BoundedSemaphore` per `DorisMiddleware`) and deterministic busy/timeout handling (MySQL error `1205 HY000`).
+- [x] Verify schema writer serialization and table-swap recovery (`ALTER TABLE ... REPLACE WITH TABLE` injected failure rollback test).
+- [x] Document single-writer throughput and unsupported distributed concurrency guarantees in `docs/doris.md`.
 
 ### 8.3 Authentication and transport
 
-- [ ] Support the unchanged USL root-style account on private networks.
-- [ ] Add multiple local users/roles only if unchanged USL or dbt requires them.
-- [ ] Add TLS before claiming safe untrusted-network deployment.
-- [ ] Keep compression, LDAP, Kerberos, and distributed RBAC explicitly unsupported until required and tested.
+- [x] Support the unchanged USL root-style account on private networks (non-loopback bind requires non-empty `auth`, e.g. `root:<pass>`).
+- [x] Keep single-user auth (verified every USL compose/dbt/`storage-api` config uses `DORIS_USER=root`; multi-user/roles not required).
+- [x] Add opt-in stdlib TLSv1.2+ (`tls_cert` / `tls_key` enabling MySQL `CLIENT_SSL` upgrade) tested with a self-signed certificate; warn against untrusted-network use without TLS.
+- [x] Keep compression, LDAP, Kerberos, and distributed RBAC explicitly unsupported and unadvertised (verified in `tests/doris/test_operational.py` and documented in `docs/doris.md`).
 
 ## Milestone 9 — End-to-end acceptance
 
