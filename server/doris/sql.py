@@ -645,11 +645,9 @@ def execute(session: DorisSession, statement: str, *,
     if head in {"INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE"}:
         _reject_external_write(session, text)
     if head == "CREATE" and second == "DATABASE":
-        session.begin_if_needed()
-        return _create_database(session, text)
+        return _run_ddl(session, lambda: _create_database(session, text))
     if head == "DROP" and second == "DATABASE":
-        session.begin_if_needed()
-        return _drop_database(session, text)
+        return _run_ddl(session, lambda: _drop_database(session, text))
     if head == "USE":
         return _use_database(session, text)
     if head == "SHOW":
@@ -702,19 +700,16 @@ def execute(session: DorisSession, statement: str, *,
         raise DorisError(f"DorisCompat v1 暂不支持设置：{text}", code=1235,
                          sqlstate="42000")
     if head == "CREATE" and second == "TABLE":
-        session.begin_if_needed()
-        return _create_table(session, text, parameters=parameters)
+        return _run_ddl(
+            session, lambda: _create_table(session, text, parameters=parameters))
     if head == "DROP" and second == "TABLE":
-        session.begin_if_needed()
-        return _drop_table(session, text)
+        return _run_ddl(session, lambda: _drop_table(session, text))
     if head == "TRUNCATE":
-        session.begin_if_needed()
-        return _truncate_table(session, text)
+        return _run_ddl(session, lambda: _truncate_table(session, text))
     if head == "ALTER" and second == "SYSTEM":
         return _alter_system(session, text)
     if head == "ALTER" and second == "TABLE":
-        session.begin_if_needed()
-        return _alter_table(session, text)
+        return _run_ddl(session, lambda: _alter_table(session, text))
     if head == "BEGIN" and re.fullmatch(r"(?is)BEGIN(?:\s+WORK)?", text):
         session.begin()
         return Result([], [])
@@ -838,6 +833,19 @@ def _reject_sqlite_insert_conflict_syntax(tokens: list[_Token]) -> None:
             for index, token in enumerate(tokens)):
         raise DorisError("DorisCompat v1 不支持 SQLite 冲突处理或 UPSERT 语法",
                          code=1235, sqlstate="42000")
+
+
+def _run_ddl(session: DorisSession, action) -> Result:
+    """Execute DDL with MySQL/Doris implicit commit semantics."""
+    session.begin_ddl()
+    try:
+        result = action()
+    except BaseException:
+        if session.in_transaction:
+            session.rollback()
+        raise
+    session.commit()
+    return result
 
 
 def _create_database(session: DorisSession, statement: str) -> Result:
@@ -5097,6 +5105,7 @@ def _rewrite_database_qualified_columns(session: DorisSession,
                 "DISTRIBUTED", "PARTITION", "PROPERTIES", "USING"}
     cte_references = _cte_relation_indexes(statement, tokens)
     relations: dict[tuple[str, str], str | None] = {}
+    external_relations: dict[tuple[str, str, str], str | None] = {}
     for _keyword, first_index in relation_list:
         if first_index >= len(tokens) or tokens[first_index].value == "(":
             continue
@@ -5106,6 +5115,30 @@ def _rewrite_database_qualified_columns(session: DorisSession,
         if first.value.casefold() == "_doris_memory_block":
             continue
         if first.kind not in {"word", "identifier"}:
+            continue
+        if (first_index + 4 < len(tokens) and tokens[first_index + 1].value == "."
+                and tokens[first_index + 2].kind in {"word", "identifier"}
+                and tokens[first_index + 3].value == "."
+                and tokens[first_index + 4].kind in {"word", "identifier"}):
+            catalog_name = first.value
+            schema_name = tokens[first_index + 2].value
+            table_name = tokens[first_index + 4].value
+            table_index = first_index + 4
+            alias_index = table_index + 1
+            if (alias_index < len(tokens) and tokens[alias_index].kind == "word"
+                    and tokens[alias_index].value.upper() == "AS"):
+                alias_index += 1
+            alias = table_name
+            if (alias_index < len(tokens)
+                    and tokens[alias_index].kind in {"word", "identifier"}
+                    and tokens[alias_index].value.upper() not in reserved):
+                alias = tokens[alias_index].value
+            ext_key = (catalog_name.casefold(), schema_name.casefold(),
+                       table_name.casefold())
+            if ext_key in external_relations and external_relations[ext_key] != alias:
+                external_relations[ext_key] = None
+            else:
+                external_relations[ext_key] = alias
             continue
         database = session.database
         table_name = first.value
@@ -5133,7 +5166,38 @@ def _rewrite_database_qualified_columns(session: DorisSession,
             relations[key] = alias
 
     replacements: list[tuple[int, int, str]] = []
+    consumed: set[int] = set()
     for index in qualified:
+        if index in consumed:
+            continue
+        if (index + 6 < len(tokens) and tokens[index + 5].value == "."
+                and tokens[index + 6].kind in {"word", "identifier"}):
+            if (index + 8 < len(tokens) and tokens[index + 7].value == "."
+                    and tokens[index + 8].kind in {"word", "identifier"}):
+                raise DorisError(
+                    "仅支持 FROM 数据库表的三段列限定名或外部表的四段列限定名",
+                    code=1235, sqlstate="42000")
+            ext_key = (tokens[index].value.casefold(),
+                       tokens[index + 2].value.casefold(),
+                       tokens[index + 4].value.casefold())
+            if ext_key in external_relations:
+                alias = external_relations[ext_key]
+                if alias is None:
+                    raise DorisError("catalog.schema.table 列限定名存在歧义",
+                                     code=1052, sqlstate="23000")
+                replacements.append((tokens[index].start, tokens[index + 4].end,
+                                     _quote(alias)))
+                consumed.add(index + 2)
+                continue
+            local_key = (tokens[index].value.casefold(),
+                         tokens[index + 2].value.casefold())
+            local_alias = relations.get(local_key)
+            local_record = aliases.get(local_alias.casefold()) if local_alias else None
+            local_type = (_column_type(local_record, tokens[index + 4].value)
+                          if local_record is not None else None)
+            if not (local_type and _type_root(local_type) == "STRUCT"):
+                raise DorisError("仅支持 FROM 外部表的四段列限定名",
+                                 code=1235, sqlstate="42000")
         complex_ref = _complex_reference(tokens, index, tables, aliases)
         if (complex_ref and _type_root(complex_ref[0]) == "STRUCT"
                 and complex_ref[1] == index + 4):

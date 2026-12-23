@@ -977,17 +977,19 @@ class DorisSessionTest(unittest.TestCase):
                 first.close()
                 second.close()
 
-    def test_ddl_and_unique_key_replacement_roll_back(self) -> None:
+    def test_ddl_implicitly_commits_and_unique_key_replacement_rolls_back(self) -> None:
         self.session.execute("SET AUTOCOMMIT = 0")
-        self.session.execute("CREATE DATABASE transient")
-        self.session.execute("USE transient")
+        self.session.execute("CREATE DATABASE persistent")
+        self.assertFalse(self.session.autocommit)
+        self.assertFalse(self.session.in_transaction)
+        self.session.execute("USE persistent")
         self.session.execute(
             "CREATE TABLE settings (id INT NOT NULL, value VARCHAR(20)) UNIQUE KEY(id)")
-        self.assertTrue(self.session.in_transaction)
+        self.assertFalse(self.session.autocommit)
+        self.assertFalse(self.session.in_transaction)
         self.session.execute("ROLLBACK")
-        self.assertFalse(self.session.catalog.has_database("transient"))
-        self.assertIsNone(self.session.database)
-        self.assertEqual(self.session.execute("SELECT DATABASE()").rows, [(None,)])
+        self.assertTrue(self.session.catalog.has_database("persistent"))
+        self.assertEqual(self.session.execute("SELECT DATABASE()").rows, [("persistent",)])
 
         self.session.execute("SET AUTOCOMMIT = 1")
         self.session.execute("CREATE DATABASE analytics")
@@ -1001,6 +1003,164 @@ class DorisSessionTest(unittest.TestCase):
         self.assertEqual(
             self.session.execute("SELECT id, value FROM settings").rows,
             [(1, "old")])
+
+    def test_autocommit_off_ddl_sequence_commits_and_is_visible_across_connections(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_ddl_commit_") as tmp:
+            path = Path(tmp) / "doris.db"
+            setup = sqlite3.connect(path, isolation_level=None)
+            setup.execute("PRAGMA journal_mode=WAL")
+            setup.execute("PRAGMA busy_timeout=5000")
+            setup.close()
+            first = DorisSession(sqlite3.connect(path, isolation_level=None))
+            second = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                first.execute("CREATE DATABASE analytics")
+                first.execute("USE analytics")
+                second.execute("USE analytics")
+                first.execute("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+                first.execute("INSERT INTO source VALUES (1), (2)")
+                first.execute("SET AUTOCOMMIT = 0")
+                # Start an open read snapshot like dbt-doris does before DDL.
+                self.assertEqual(first.execute("SELECT COUNT(*) FROM source").rows, [(2,)])
+                self.assertTrue(first.in_transaction)
+
+                first.execute(
+                    "CREATE TABLE model__dbt_tmp AS SELECT id FROM source")
+                self.assertFalse(first.autocommit)
+                self.assertFalse(first.in_transaction)
+                self.assertEqual(
+                    second.execute("SELECT id FROM model__dbt_tmp ORDER BY id").rows,
+                    [(1,), (2,)])
+
+                first.execute("DROP TABLE IF EXISTS model")
+                self.assertFalse(first.in_transaction)
+                first.execute("ALTER TABLE model__dbt_tmp RENAME TO model")
+                self.assertFalse(first.autocommit)
+                self.assertFalse(first.in_transaction)
+                self.assertEqual(
+                    second.execute("SELECT id FROM model ORDER BY id").rows,
+                    [(1,), (2,)])
+
+                first.execute("DROP TABLE IF EXISTS model__dbt_tmp")
+                first.execute("ROLLBACK")
+                self.assertEqual(
+                    second.execute("SELECT id FROM model ORDER BY id").rows,
+                    [(1,), (2,)])
+            finally:
+                first.close()
+                second.close()
+
+            reopened = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                reopened.execute("USE analytics")
+                self.assertEqual(
+                    reopened.execute("SELECT id FROM model ORDER BY id").rows,
+                    [(1,), (2,)])
+            finally:
+                reopened.close()
+
+    def test_autocommit_off_concurrent_ddl_across_connections(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqliteany_doris_ddl_conc_") as tmp:
+            path = Path(tmp) / "doris.db"
+            setup = sqlite3.connect(path, isolation_level=None)
+            setup.execute("PRAGMA journal_mode=WAL")
+            setup.execute("PRAGMA busy_timeout=5000")
+            setup.close()
+            init = DorisSession(sqlite3.connect(path, isolation_level=None))
+            init.execute("CREATE DATABASE analytics")
+            init.execute("USE analytics")
+            init.execute("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+            init.execute("INSERT INTO source VALUES (1)")
+            init.close()
+
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+
+            def worker(worker_id: int) -> None:
+                conn = sqlite3.connect(path, isolation_level=None, timeout=30.0)
+                conn.execute("PRAGMA busy_timeout=5000")
+                session = DorisSession(conn)
+                try:
+                    session.execute("USE analytics")
+                    session.execute("SET AUTOCOMMIT = 0")
+                    for step in range(10):
+                        name = f"m_{worker_id}_{step}"
+                        tmp_name = f"{name}__dbt_tmp"
+                        session.execute("SELECT COUNT(*) FROM source")
+                        if step == 0:
+                            barrier.wait()
+                        session.execute(f"CREATE TABLE {tmp_name} AS SELECT id FROM source")
+                        session.execute(f"DROP TABLE IF EXISTS {name}")
+                        session.execute(f"ALTER TABLE {tmp_name} RENAME TO {name}")
+                        session.execute(f"DROP TABLE IF EXISTS {tmp_name}")
+                    session.execute("ROLLBACK")
+                except (DorisError, sqlite3.Error, threading.BrokenBarrierError) as exc:
+                    errors.append(exc)
+                finally:
+                    session.close()
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in (1, 2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=15)
+            self.assertEqual(errors, [])
+
+            observer = DorisSession(sqlite3.connect(path, isolation_level=None))
+            try:
+                observer.execute("USE analytics")
+                tables = {row[0] for row in observer.execute("SHOW TABLES").rows}
+                for worker_id in (1, 2):
+                    for step in range(10):
+                        self.assertIn(f"m_{worker_id}_{step}", tables)
+            finally:
+                observer.close()
+
+    def test_autocommit_off_failed_ddl_rolls_back_atomically(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE guarded (id INT NOT NULL, value VARCHAR(20) DEFAULT 'x') "
+            "DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO guarded VALUES (1, 'kept')")
+        self.session.execute("SET AUTOCOMMIT = 0")
+
+        # Failed CTAS with duplicate UNIQUE KEY leaves no table or catalog entry.
+        with self.assertRaises(DorisError):
+            self.session.execute(
+                "CREATE TABLE bad_ctas UNIQUE KEY(id) AS "
+                "SELECT 1 AS id UNION ALL SELECT 1 AS id")
+        self.assertFalse(self.session.in_transaction)
+        self.assertFalse(self.session.autocommit)
+        self.assertIsNone(self.session.catalog.table("analytics", "bad_ctas"))
+
+        # Failed duplicate ADD COLUMN mismatch leaves schema untouched.
+        before_columns = [dict(c) for c in self.session.catalog.table("analytics", "guarded")["columns"]]
+        with self.assertRaises(DorisError) as raised:
+            self.session.execute("ALTER TABLE guarded ADD COLUMN value INT")
+        self.assertEqual(raised.exception.code, 1060)
+        self.assertFalse(self.session.in_transaction)
+        self.assertEqual(
+            self.session.catalog.table("analytics", "guarded")["columns"],
+            before_columns)
+
+        # Failed MODIFY COLUMN due to catalog abort leaves schema and rows intact.
+        before_record = self.session.catalog.table("analytics", "guarded")
+        self.conn.execute(
+            "CREATE TRIGGER reject_modify_ac0 BEFORE UPDATE ON _doris_catalog_tables "
+            "WHEN OLD.database_name='analytics' AND OLD.name='guarded' BEGIN "
+            "SELECT RAISE(ABORT, 'blocked for test'); END")
+        with self.assertRaises(DorisError):
+            self.session.execute(
+                "ALTER TABLE guarded MODIFY COLUMN value VARCHAR(50) NULL")
+        self.assertFalse(self.session.in_transaction)
+        self.assertEqual(
+            self.session.catalog.table("analytics", "guarded"), before_record)
+        self.assertEqual(
+            self.session.execute("SELECT id, value FROM guarded").rows, [(1, "kept")])
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name LIKE '_doris_rebuild_%'")
+            .fetchone())
 
     def test_close_rolls_back_active_transaction(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sqliteany_doris_transactions_") as tmp:

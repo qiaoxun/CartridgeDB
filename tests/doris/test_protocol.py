@@ -606,6 +606,49 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 observer.close()
 
+    def test_autocommit_off_ddl_clears_in_trans_flag_and_persists_across_rollback_and_disconnect(self) -> None:
+        with DorisServer() as server:
+            writer = server.connect()
+            observer = server.connect()
+            try:
+                writer.query("CREATE DATABASE analytics")
+                writer.init_db("analytics")
+                observer.init_db("analytics")
+                writer.query("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
+                writer.query("INSERT INTO source VALUES (10)")
+
+                status = writer.query("SET AUTOCOMMIT = 0").status
+                self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                self.assertEqual(status & wire.SERVER_STATUS_IN_TRANS, 0)
+
+                status = writer.query("SELECT id FROM source").status
+                self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                self.assertTrue(status & wire.SERVER_STATUS_IN_TRANS)
+
+                status = writer.query(
+                    "CREATE TABLE model__dbt_tmp AS SELECT id FROM source").status
+                self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                self.assertEqual(status & wire.SERVER_STATUS_IN_TRANS, 0)
+                self.assertEqual(observer.query("SELECT id FROM model__dbt_tmp").rows, [["10"]])
+
+                status = writer.query("DROP TABLE IF EXISTS model").status
+                self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                self.assertEqual(status & wire.SERVER_STATUS_IN_TRANS, 0)
+
+                status = writer.query("ALTER TABLE model__dbt_tmp RENAME TO model").status
+                self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                self.assertEqual(status & wire.SERVER_STATUS_IN_TRANS, 0)
+                self.assertEqual(observer.query("SELECT id FROM model").rows, [["10"]])
+
+                status = writer.query("ROLLBACK").status
+                self.assertEqual(status & wire.SERVER_STATUS_AUTOCOMMIT, 0)
+                self.assertEqual(status & wire.SERVER_STATUS_IN_TRANS, 0)
+                writer.close()
+
+                self.assertEqual(observer.query("SELECT id FROM model").rows, [["10"]])
+            finally:
+                observer.close()
+
     def test_database_table_insert_and_query_over_mysql_protocol(self) -> None:
         with DorisServer() as server:
             client = server.connect()

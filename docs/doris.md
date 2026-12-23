@@ -69,7 +69,7 @@ finally:
     conn.close()
 ```
 
-示例使用 `autocommit=True`。服务也支持 MySQL 会话的 `AUTOCOMMIT=0`、`BEGIN` / `START TRANSACTION`、`COMMIT` 和 `ROLLBACK`。`SET NAMES` 与 `SET CHARACTER SET` 接受 ASCII 字母、数字、下划线组成的引号或未引号字符集名，以及同样校验的可选 `COLLATE` 名称；名称仅作词法校验，不检查是否实际存在。这些语句是兼容 no-op，DorisCompat 不改变内部编码或排序语义。其他字符、未闭合引号和多余语法尾部会被拒绝，名称不会拼入 SQL。关闭 autocommit 后，DML、DDL 和 SELECT 使用当前 SQLite 事务；断开连接或 `COM_RESET_CONNECTION` 会回滚未提交更改。事务只覆盖本地单个 `doris.db`，不提供 Doris FE/BE 分布式事务语义。
+示例使用 `autocommit=True`。服务也支持 MySQL 会话的 `AUTOCOMMIT=0`、`BEGIN` / `START TRANSACTION`、`COMMIT` 和 `ROLLBACK`。`SET NAMES` 与 `SET CHARACTER SET` 接受 ASCII 字母、数字、下划线组成的引号或未引号字符集名，以及同样校验的可选 `COLLATE` 名称；名称仅作词法校验，不检查是否实际存在。这些语句是兼容 no-op，DorisCompat 不改变内部编码或排序语义。其他字符、未闭合引号和多余语法尾部会被拒绝，名称不会拼入 SQL。关闭 autocommit 后，DML 和 SELECT 使用当前 SQLite 事务；断开连接或 `COM_RESET_CONNECTION` 会回滚未提交的 DML 更改。与 MySQL/Doris 一致，DDL 语句（`CREATE/DROP DATABASE`、`CREATE/DROP/TRUNCATE/ALTER TABLE`，含 CTAS）会先隐式提交当前活动事务，并在独立的 SQLite 原子写事务中执行：成功时立即提交并保持 `autocommit=0` 不变（`SERVER_STATUS_IN_TRANS` 清零，其他连接立即可见）；失败时完整回滚，不留部分 schema 或数据变更。事务只覆盖本地单个 `doris.db`，不提供 Doris FE/BE 分布式事务语义。
 
 安装了 MySQL 命令行客户端时，可以连接并执行文本 SQL：
 
@@ -143,7 +143,7 @@ mysql --protocol=TCP -h 127.0.0.1 -P 9030 -u root --skip-password
 
 ### 查询与类型
 
-- `SELECT` 支持 `WHERE`、常见 JOIN、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`，以及 `database.table.column` 限定列名。支持 SQLite 可执行的非递归 `WITH cte AS (SELECT ...) SELECT ...` 和逗号分隔 CTE、派生表、标量子查询、`EXISTS` / `NOT EXISTS`、`IN (SELECT ...)` 与相关引用；同一 `WITH` 列表中的 CTE 名称按 SQLite 可见性解析，包含前向引用，嵌套 CTE 可局部遮蔽外层名称，CTE 名称优先于同名逻辑表。CTE 与嵌套 SQL 中的逻辑基础表名按词法 token 重写，prepared 参数仍按 SQL 文本顺序绑定。prepared metadata 会沿依赖/前向 CTE 传播可知列类型；无法推断的计算输出按 `VARCHAR` 传输，保证 PREPARE 与 EXECUTE 类型一致。
+- `SELECT` 支持 `WHERE`、常见 JOIN、`GROUP BY`、`HAVING`、`ORDER BY`、`LIMIT`，以及 `database.table.column` 限定列名；引用外部快照表时也支持四段列限定名 `catalog.schema.table.column`。支持 SQLite 可执行的非递归 `WITH cte AS (SELECT ...) SELECT ...` 和逗号分隔 CTE、派生表、标量子查询、`EXISTS` / `NOT EXISTS`、`IN (SELECT ...)` 与相关引用；同一 `WITH` 列表中的 CTE 名称按 SQLite 可见性解析，包含前向引用，嵌套 CTE 可局部遮蔽外层名称，CTE 名称优先于同名逻辑表。CTE 与嵌套 SQL 中的逻辑基础表名按词法 token 重写，prepared 参数仍按 SQL 文本顺序绑定。prepared metadata 会沿依赖/前向 CTE 传播可知列类型；无法推断的计算输出按 `VARCHAR` 传输，保证 PREPARE 与 EXECUTE 类型一致。
 - 集合查询支持 `UNION`（去重）、`UNION ALL`（保留重复）、`INTERSECT` 和 `EXCEPT`，以及三种操作符的显式 `DISTINCT` 修饰符，按 SQLite 规则执行；结果列名与 prepared 列类型取第一分支，最终 `ORDER BY` / `LIMIT` 作用于整个集合。集合分支可出现在 CTE 或派生表中，所有分支的逻辑表名都会重写，prepared 占位符按 SQL 文本顺序绑定。仅接受 SQLite 与 Doris 顺序一致的查询；暂不支持 `INTERSECT ALL`、`EXCEPT ALL`、同一未嵌套集合链中混合 `INTERSECT` 与 `UNION` / `EXCEPT`，以及 `GROUPING SETS`。分支列数不一致时返回 SQLite 语法错误。集合查询继续受 SQL token、嵌套、行数、响应字节和执行时间限制。
 - 窗口函数仅支持 `ROW_NUMBER() OVER (ORDER BY ...)` 与可选 `PARTITION BY ... ORDER BY ...`。窗口和行号按 SQLite 执行，因此 `CASE` 排序表达式、`NULLS FIRST/LAST` 及 SQLite 默认 NULL 排序均保留；prepared 结果列类型报告为 `BIGINT`。其他窗口函数、缺少 `ORDER BY` 的窗口、命名窗口和显式 frame 子句会明确返回不支持错误。
 - 字符串字面量按常见 MySQL 反斜杠转义解码；

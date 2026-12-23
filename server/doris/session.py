@@ -705,6 +705,12 @@ class DorisSession:
         if not self.autocommit and not self.in_transaction:
             self._transaction_command("BEGIN IMMEDIATE" if immediate else "BEGIN")
 
+    def begin_ddl(self) -> None:
+        """Implicitly commit any open transaction and start an immediate DDL write."""
+        if self.in_transaction:
+            self._transaction_command("COMMIT")
+        self._transaction_command("BEGIN IMMEDIATE")
+
     def begin(self) -> None:
         if self.in_transaction:
             self._transaction_command("COMMIT")

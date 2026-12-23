@@ -336,16 +336,18 @@ class DorisDdlTest(unittest.TestCase):
         self.assertEqual(self.session.catalog.table("analytics", "events")["columns"][1]["name"],
                          "Domain_ID")
 
-    def test_duplicate_add_column_rollback_does_not_mutate_schema(self) -> None:
+    def test_duplicate_add_column_implicitly_commits_and_noop_preserves_schema(self) -> None:
         self.session.execute("CREATE TABLE events (id INT) DUPLICATE KEY(id)")
         self.session.execute("BEGIN")
         self.session.execute("ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT ''")
+        self.assertFalse(self.session.in_transaction)
         self.assertEqual(self.session.execute(
             "ALTER TABLE events ADD COLUMN domain_id VARCHAR(255) NOT NULL DEFAULT ''").affected_rows, 0)
         self.session.execute("ROLLBACK")
 
         self.assertEqual(self.session.catalog.table("analytics", "events")["columns"], [
-            {"name": "id", "type": "INT", "nullable": True, "default": None}])
+            {"name": "id", "type": "INT", "nullable": True, "default": None},
+            {"name": "domain_id", "type": "VARCHAR(255)", "nullable": False, "default": "''"}])
 
     def test_auto_increment_metadata_and_show_create_survive_column_rename(self) -> None:
         self.session.execute(
@@ -1013,7 +1015,7 @@ class DorisDdlTest(unittest.TestCase):
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name LIKE '_doris_rebuild_%'")
             .fetchone())
 
-    def test_modify_column_rollback_restores_original_schema_and_data(self) -> None:
+    def test_modify_column_implicitly_commits_under_autocommit_off(self) -> None:
         self.session.execute(
             "CREATE TABLE domains (id INT NOT NULL, domain_id VARCHAR(255) NOT NULL) "
             "UNIQUE KEY(id)")
@@ -1022,18 +1024,23 @@ class DorisDdlTest(unittest.TestCase):
 
         self.session.execute(
             "ALTER TABLE domains MODIFY COLUMN domain_id VARCHAR(255) NULL")
+        self.assertFalse(self.session.autocommit)
+        self.assertFalse(self.session.in_transaction)
         self.assertTrue(self.session.catalog.table("analytics", "domains")["columns"][1]["nullable"])
         self.session.execute("ROLLBACK")
 
         record = self.session.catalog.table("analytics", "domains")
         assert record is not None
-        self.assertFalse(record["columns"][1]["nullable"])
+        self.assertTrue(record["columns"][1]["nullable"])
         self.assertEqual(self.session.execute(
             "SELECT id, domain_id FROM domains").rows, [(1, "tenant-a")])
-        with self.assertRaises(DorisError):
-            self.session.execute("INSERT INTO domains (id, domain_id) VALUES (2, NULL)")
+        self.session.execute("INSERT INTO domains (id, domain_id) VALUES (2, NULL)")
+        self.session.execute("ROLLBACK")
+        self.assertEqual(
+            self.session.execute("SELECT id, domain_id FROM domains").rows,
+            [(1, "tenant-a")])
 
-    def test_modify_column_change_commits_with_explicit_transaction(self) -> None:
+    def test_modify_column_change_commits_immediately_without_explicit_commit(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sqliteany_doris_modify_") as tmp:
             path = Path(tmp) / "doris.db"
             session = DorisSession(sqlite3.connect(path, isolation_level=None))
@@ -1047,8 +1054,8 @@ class DorisDdlTest(unittest.TestCase):
                 session.execute("SET AUTOCOMMIT=0")
                 session.execute(
                     "ALTER TABLE domains MODIFY COLUMN domain_id VARCHAR(255) NULL")
-                self.assertTrue(session.in_transaction)
-                session.execute("COMMIT")
+                self.assertFalse(session.autocommit)
+                self.assertFalse(session.in_transaction)
             finally:
                 session.close()
 
@@ -1139,7 +1146,7 @@ class DorisDdlTest(unittest.TestCase):
             [(2, "first"), (2, "second")])
         self.assertIsNone(self.session.catalog.table("analytics", "staging"))
 
-    def test_replace_with_table_is_transactional_and_rolls_back_both_names(self) -> None:
+    def test_replace_with_table_implicitly_commits_both_names(self) -> None:
         self.session.execute(
             "CREATE TABLE target (id INT, value VARCHAR(20)) DUPLICATE KEY(id)")
         self.session.execute("INSERT INTO target VALUES (1, 'target')")
@@ -1150,15 +1157,14 @@ class DorisDdlTest(unittest.TestCase):
 
         self.session.execute(
             "ALTER TABLE target REPLACE WITH TABLE staging PROPERTIES('swap'='False')")
+        self.assertFalse(self.session.autocommit)
+        self.assertFalse(self.session.in_transaction)
         self.assertIsNone(self.session.catalog.table("analytics", "staging"))
         self.session.execute("ROLLBACK")
 
         self.assertEqual(self.session.execute(
-            "SELECT id, value FROM target").rows, [(1, "target")])
-        self.assertEqual(self.session.execute(
-            "SELECT id, value FROM staging").rows, [(2, "staging")])
-        self.assertEqual(self.session.catalog.table(
-            "analytics", "target")["columns"][1]["name"], "value")
+            "SELECT id, value FROM target").rows, [(2, "staging")])
+        self.assertIsNone(self.session.catalog.table("analytics", "staging"))
 
     def test_replace_with_table_rejects_unsupported_options_and_invalid_relations(self) -> None:
         self.session.execute(

@@ -48,6 +48,80 @@ class SnapshotCatalogTest(unittest.TestCase):
             "SELECT d.name, n.label FROM pg_salesforce.00112233-4455-6677-8899-aabbccddeeff.staging_department d JOIN local.names n ON d.id=n.id")
         self.assertEqual(result.rows, [("Sales", "one")])
 
+    def test_four_part_external_column_qualifiers(self) -> None:
+        schema = "e80ce2d8-558b-40dc-bfb6-42f394d62ef3"
+        (self.root / "employee.jsonl").write_text(
+            '{"id":1,"name":"Alice","dept_id":10}\n'
+            '{"id":2,"name":"Bob","dept_id":20}\n',
+            encoding="utf-8")
+        (self.root / "department.jsonl").write_text(
+            '{"id":10,"name":"Eng"}\n'
+            '{"id":20,"name":"Sales"}\n',
+            encoding="utf-8")
+        (self.root / "manifest.json").write_text(json.dumps({
+            "version": 1,
+            "catalogs": [{"name": "pg_salesforce", "database": "snapshot",
+                          "schemas": [{"name": schema, "tables": [
+                              {"name": "staging_hr_employee", "snapshot": "employee.jsonl",
+                               "format": "jsonl", "columns": [
+                                   {"name": "id", "type": "BIGINT"},
+                                   {"name": "name", "type": "VARCHAR"},
+                                   {"name": "dept_id", "type": "BIGINT"}]},
+                              {"name": "staging_department", "snapshot": "department.jsonl",
+                               "format": "jsonl", "columns": [
+                                   {"name": "id", "type": "BIGINT"},
+                                   {"name": "name", "type": "VARCHAR"}]}]}]}]}),
+            encoding="utf-8")
+        self.importer.import_manifest("manifest.json")
+
+        emp_ref = f"pg_salesforce.`{schema}`.`staging_hr_employee`"
+        dept_ref = f"pg_salesforce.`{schema}`.`staging_department`"
+
+        # Aliased FROM with CAST (exact dbt-doris shape) and no selected database.
+        result = self.session.execute(
+            f"SELECT CAST({emp_ref}.id AS TEXT) AS id, {emp_ref}.name "
+            f"FROM {emp_ref} AS staging_hr_employee "
+            f"WHERE {emp_ref}.id = 1")
+        self.assertEqual(result.rows, [("1", "Alice")])
+
+        # Unaliased FROM.
+        result = self.session.execute(
+            f"SELECT {emp_ref}.id, {emp_ref}.name FROM {emp_ref} ORDER BY {emp_ref}.id")
+        self.assertEqual(result.rows, [(1, "Alice"), (2, "Bob")])
+
+        # JOIN with 4-part qualifiers on both sides.
+        result = self.session.execute(
+            f"SELECT {emp_ref}.name, {dept_ref}.name "
+            f"FROM {emp_ref} AS e JOIN {dept_ref} AS d "
+            f"ON {emp_ref}.dept_id = {dept_ref}.id "
+            f"WHERE {dept_ref}.name = 'Sales'")
+        self.assertEqual(result.rows, [("Bob", "Sales")])
+
+        # Comma-join with 4-part qualifiers.
+        result = self.session.execute(
+            f"SELECT {emp_ref}.name, {dept_ref}.name "
+            f"FROM {emp_ref}, {dept_ref} "
+            f"WHERE {emp_ref}.dept_id = {dept_ref}.id AND {emp_ref}.id = 1")
+        self.assertEqual(result.rows, [("Alice", "Eng")])
+
+        # Unknown / unreferenced 4-part qualifier is rejected with 1235.
+        with self.assertRaises(Exception) as unknown:
+            self.session.execute(
+                f"SELECT pg_salesforce.`{schema}`.missing_table.id FROM {emp_ref}")
+        self.assertEqual(getattr(unknown.exception, "code", None), 1235)
+
+        # Ambiguous self-join with different aliases is rejected with 1052.
+        with self.assertRaises(Exception) as ambiguous:
+            self.session.execute(
+                f"SELECT {emp_ref}.id FROM {emp_ref} a JOIN {emp_ref} b ON a.id = b.id")
+        self.assertEqual(getattr(ambiguous.exception, "code", None), 1052)
+
+        # 5-part qualifier is rejected with 1235.
+        with self.assertRaises(Exception) as too_deep:
+            self.session.execute(
+                f"SELECT {emp_ref}.id.extra FROM {emp_ref}")
+        self.assertEqual(getattr(too_deep.exception, "code", None), 1235)
+
     def test_snapshot_supports_params_cte_set_and_window(self) -> None:
         self._import('{"id":2,"name":"Two"}\n{"id":1,"name":"One"}\n')
         result = self.session.execute(
