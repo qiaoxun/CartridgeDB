@@ -163,6 +163,73 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  dw-api:
+    image: universal-semantic-layer-dw-api:latest
+    container_name: usl-sa-dw-api
+    ports:
+      - "127.0.0.1:8001:8001"
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: INFO
+      AUTH_ENABLED: "false"
+      DW_SOURCE_HOST: sqliteanything
+      DW_SOURCE_PORT: "5432"
+      DW_SOURCE_USER: postgres
+      DW_SOURCE_PASSWORD: ${POSTGRES_PASSWORD}
+      DW_SOURCE_DATABASE: etl_data
+      DW_SKIP_COLUMN_VALIDATION: "true"
+      DW_ONTOLOGY_DATABASE: etl_data
+      DORIS_JDBC_SOURCE_DATABASE: etl_data
+      DORIS_HOST: sqliteanything
+      DORIS_PORT: "9030"
+      DORIS_USER: root
+      DORIS_PASSWORD: ${DORIS_PASSWORD}
+      DORIS_DATABASE: ontology
+      DORIS_JDBC_CATALOG: pg_etl_data
+      ETL_DB_HOST: sqliteanything
+      ETL_DB_PORT: "5432"
+      ETL_DB_USER: etl
+      ETL_DB_PASSWORD: ${ETL_DB_PASSWORD}
+      ETL_DB_NAME: etl_metadata
+      DW_TARGET_HOST: sqliteanything
+      DW_TARGET_PORT: "5432"
+      DW_TARGET_USER: postgres
+      DW_TARGET_PASSWORD: ${POSTGRES_PASSWORD}
+      DW_TARGET_DATABASE: etl_data
+      DW_LOG_HOST: sqliteanything
+      DW_LOG_PORT: "5432"
+      DW_LOG_USER: postgres
+      DW_LOG_PASSWORD: ${POSTGRES_PASSWORD}
+      DW_LOG_DATABASE: dw
+      WEB_BASE_URL: http://web:3000
+      INTERNAL_SECRET: ${INTERNAL_SECRET}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ${USL_ROOT:-/Users/joeyqiao/bot/projects/universal-semantic-layer}/dw/api:/app/api:ro
+      - ${USL_ROOT:-/Users/joeyqiao/bot/projects/universal-semantic-layer}/dw/core:/app/core:ro
+      - usl_dw_output:/app/output
+      - usl_dw_dbt_target:/app/dbt_project/target
+    depends_on:
+      sqliteanything:
+        condition: service_healthy
+      usl-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/v1/health/')",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
 volumes:
   usl_storage_api_target:
   usl_etl_workbooks:
+  usl_dw_output:
+  usl_dw_dbt_target:
