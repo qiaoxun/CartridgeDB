@@ -37,6 +37,7 @@ from .sql import (
     MAX_SQL_NESTING,
     MAX_SQL_TOKENS,
     describe_select,
+    describe_table,
     first_keyword,
     normalize_statement,
     validate_prepared_delete,
@@ -524,13 +525,15 @@ class DorisHandler(Handler):
                     raise DorisError("prepared statement 连接内存上限已达到",
                                      code=1461, sqlstate="42000")
                 head = first_keyword(statement)
-                if head not in {"SELECT", "INSERT", "UPDATE", "DELETE"}:
+                if head not in {"SELECT", "INSERT", "UPDATE", "DELETE", "DESC", "DESCRIBE"}:
                     raise DorisError(
-                        "DorisCompat v1 预处理仅支持 SELECT、INSERT、UPDATE 和 DELETE",
+                        "DorisCompat v1 预处理仅支持 SELECT、INSERT、UPDATE、DELETE 和 DESCRIBE",
                         code=1235, sqlstate="42000")
                 parameter_count = count_parameters(statement)
             if head == "SELECT":
                 result = describe_select(self.session, statement, parameter_count)
+            elif head in {"DESC", "DESCRIBE"}:
+                result = describe_table(self.session, statement, parameter_count)
             else:
                 result = Result([], [])
                 if head == "INSERT":

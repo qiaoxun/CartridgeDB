@@ -117,6 +117,19 @@ class DorisStringFunctionTest(unittest.TestCase):
                     Exception, "无效的本地 BITMAP"):
                 self.session.execute(statement)
 
+    def test_bitmap_contains_accepts_ascii_integer_strings_and_rejects_non_integers(self) -> None:
+        self.assertEqual(
+            self.session.execute(
+                "SELECT BITMAP_CONTAINS(BITMAP_AGG(id), '2'), "
+                "BITMAP_CONTAINS(BITMAP_AGG(id), '9') "
+                "FROM (SELECT 1 AS id UNION ALL SELECT 2)").rows,
+            [(1, 0)])
+        for bad in ("'1.5'", "'-1'", "' 1'", "'abc'", "'١'"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                    Exception, "无效的本地 BITMAP"):
+                self.session.execute(
+                    f"SELECT BITMAP_CONTAINS(x'5341424d3100000000', {bad})")
+
     def test_greatest_handles_types_null_propagation_and_single_arg(self) -> None:
         result = self.session.execute(
             "SELECT GREATEST(1, 5, 3), GREATEST(1.5, 2.7, 0.2), "

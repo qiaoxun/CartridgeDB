@@ -812,6 +812,19 @@ class DorisDdlTest(unittest.TestCase):
         self.assertEqual(desc[0][2], "NO")
         self.assertEqual(desc[1][2], "YES")
 
+    def test_create_table_and_ctas_accept_buckets_auto(self) -> None:
+        self.session.execute(
+            "CREATE TABLE link_auto (`src_id` BIGINT NOT NULL, `dst_id` BIGINT NOT NULL) "
+            "UNIQUE KEY(`src_id`, `dst_id`) DISTRIBUTED BY HASH(`src_id`) BUCKETS AUTO "
+            "PROPERTIES(\"replication_num\" = \"1\")")
+        self.session.execute("INSERT INTO link_auto VALUES (1, 10)")
+        self.session.execute(
+            "CREATE TABLE link_auto_copy DISTRIBUTED BY HASH(`src_id`) BUCKETS AUTO "
+            "AS SELECT `src_id`, `dst_id` FROM link_auto")
+        self.assertEqual(
+            self.session.execute("SELECT `src_id`, `dst_id` FROM link_auto_copy").rows,
+            [(1, 10)])
+
     def test_unique_key_rejects_repeated_key_columns(self) -> None:
         with self.assertRaises(DorisError) as raised:
             self.session.execute(

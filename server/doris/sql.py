@@ -1519,6 +1519,16 @@ def _bounded_rows_result(columns: list[str], rows, column_types: list[str],
     return Result(columns, results, truncated=truncated, column_types=column_types)
 
 
+def describe_table(session: DorisSession, statement: str,
+                   parameter_count: int = 0) -> Result:
+    """Validate a prepared ``DESC``/``DESCRIBE`` statement and return its schema."""
+    if parameter_count:
+        raise DorisError("DESCRIBE 预处理不支持参数占位符", code=1235,
+                         sqlstate="42000")
+    result = _show_columns(session, statement)
+    return Result(result.columns, [], column_types=["VARCHAR"] * len(result.columns))
+
+
 def _show_columns(session: DorisSession, statement: str) -> Result:
     match = re.match(r"(?is)^(?:SHOW\s+(?:COLUMNS|FIELDS)\s+FROM|DESC(?:RIBE)?)\s+",
                      statement)
@@ -1745,7 +1755,7 @@ def _parse_ctas(statement: str):
                 raise DorisError("DISTRIBUTED HASH 缺少列列表", code=1064,
                                  sqlstate="42000")
             _, option_position = _parenthesized(options, opening)
-        buckets = consume(r"BUCKETS\s+\d+\b")
+        buckets = consume(r"BUCKETS\s+(?:\d+|AUTO)\b")
         if buckets is None:
             raise DorisError("DISTRIBUTED 缺少 BUCKETS 数量", code=1064,
                              sqlstate="42000")
@@ -1969,15 +1979,60 @@ def _create_table(session: DorisSession, statement: str, *,
     return Result([], [])
 
 
+def _resolve_overwrite_columns(record: dict, declared: list[str] | None) -> list[dict]:
+    """Resolve an optional full-table ``INSERT OVERWRITE`` column list."""
+    table_columns = list(record["columns"])
+    if declared is None:
+        return table_columns
+    by_name = {column["name"].casefold(): column for column in table_columns}
+    resolved: list[dict] = []
+    seen: set[str] = set()
+    for name in declared:
+        folded = name.casefold()
+        if folded in seen:
+            raise DorisError(f"Column '{name}' specified twice", code=1110,
+                             sqlstate="42000")
+        column = by_name.get(folded)
+        if column is None:
+            raise DorisError(f"Unknown column '{name}' in 'field list'", code=1054,
+                             sqlstate="42S22")
+        seen.add(folded)
+        resolved.append(column)
+    if len(resolved) != len(table_columns):
+        raise DorisError("INSERT OVERWRITE 不支持部分列列表", code=1235,
+                         sqlstate="42000")
+    return resolved
+
+
 def _parse_insert_overwrite(statement: str):
     match = re.match(r"(?is)^INSERT\s+OVERWRITE\s+(?:TABLE\s+)?", statement)
     if match is None:
         return None
     database, table_name, position = _read_qualified_identifier(statement, match.end())
     position = _skip_sql_trivia(statement, position)
+    columns: list[str] | None = None
     if position < len(statement) and statement[position] == "(":
-        raise DorisError("INSERT OVERWRITE 不支持部分列列表", code=1235,
-                         sqlstate="42000")
+        columns = []
+        cursor = position + 1
+        while True:
+            cursor = _skip_sql_trivia(statement, cursor)
+            if cursor < len(statement) and statement[cursor] == ")":
+                raise DorisError("INSERT OVERWRITE 列列表不能为空", code=1064,
+                                 sqlstate="42000")
+            col_name, cursor = _read_identifier(statement, cursor)
+            columns.append(col_name)
+            cursor = _skip_sql_trivia(statement, cursor)
+            if cursor >= len(statement):
+                raise DorisError("INSERT OVERWRITE 列列表缺少右括号", code=1064,
+                                 sqlstate="42000")
+            if statement[cursor] == ",":
+                cursor += 1
+                continue
+            if statement[cursor] == ")":
+                position = _skip_sql_trivia(statement, cursor + 1)
+                break
+            raise DorisError("INSERT OVERWRITE 列列表语法错误", code=1064,
+                             sqlstate="42000")
     if re.match(r"(?is)(?:PARTITION|TABLET)\b", statement[position:]):
         raise DorisError("INSERT OVERWRITE 不支持 Doris 物理分区或 tablet 语义",
                          code=1235, sqlstate="42000")
@@ -1986,12 +2041,12 @@ def _parse_insert_overwrite(statement: str):
         raise DorisError("INSERT OVERWRITE 仅支持完整 SELECT 源", code=1235,
                          sqlstate="42000")
     _validate_select_subset("SELECT", _tokens(select), select)
-    return database, table_name, select
+    return database, table_name, select, columns
 
 
 def _insert_overwrite(session: DorisSession, target, *,
                       parameters: Sequence | None = None) -> Result:
-    database, table_name, select = target
+    database, table_name, select, declared_columns = target
     database = _selected_database(session, database)
     if database.casefold() == INFORMATION_SCHEMA:
         raise DorisError("information_schema 是只读系统数据库", code=1044,
@@ -2000,6 +2055,7 @@ def _insert_overwrite(session: DorisSession, target, *,
     if record is None:
         raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
                          sqlstate="42S02")
+    target_columns = _resolve_overwrite_columns(record, declared_columns)
     physical = record["physical"]
     auto_column = next((column for column in record["columns"]
                         if column.get("auto_increment")), None)
@@ -2017,7 +2073,7 @@ def _insert_overwrite(session: DorisSession, target, *,
                 f"SELECT * FROM {_quote(stage)} LIMIT 0")
             source_count = len(source.description or ())
             source.close()
-            if source_count != len(record["columns"]):
+            if source_count != len(target_columns):
                 raise DorisError("INSERT OVERWRITE 查询列数与目标表不匹配",
                                  code=1136, sqlstate="21S01")
             stage_columns = [str(row[1]) for row in session.conn.execute(
@@ -2028,7 +2084,7 @@ def _insert_overwrite(session: DorisSession, target, *,
                 session.conn.execute(
                     f"ALTER TABLE {_quote(stage)} RENAME COLUMN "
                     f"{_quote(old_name)} TO {_quote(temporary_name)}")
-            for temporary_name, column in zip(temporary_columns, record["columns"]):
+            for temporary_name, column in zip(temporary_columns, target_columns):
                 session.conn.execute(
                     f"ALTER TABLE {_quote(stage)} RENAME COLUMN "
                     f"{_quote(temporary_name)} TO {_quote(column['name'])}")
@@ -2070,7 +2126,9 @@ def _insert_overwrite(session: DorisSession, target, *,
                         inserted_ids.append(int(value))
 
             session.conn.execute(f"DELETE FROM {_quote(physical)}")
-            insert = (f"INSERT INTO {_quote(physical)} SELECT * FROM {_quote(stage)}")
+            dest_cols = ", ".join(_quote(column["name"]) for column in record["columns"])
+            insert = (f"INSERT INTO {_quote(physical)} ({dest_cols}) "
+                      f"SELECT {dest_cols} FROM {_quote(stage)}")
             if record["key_model"] == "UNIQUE":
                 keys = ", ".join(_quote(name) for name in record["key_columns"])
                 updates = ", ".join(
@@ -2951,7 +3009,7 @@ def _strip_create_options(tail: str) -> str:
             remaining = remaining[match.end():]
             continue
         match = re.match(
-            r"(?is)^DISTRIBUTED\s+BY\s+(?:HASH\s*\([^)]*\)|RANDOM)\s+BUCKETS\s+\d+\b",
+            r"(?is)^DISTRIBUTED\s+BY\s+(?:HASH\s*\([^)]*\)|RANDOM)\s+BUCKETS\s+(?:\d+|AUTO)\b",
             remaining)
         if match:
             remaining = remaining[match.end():]
@@ -4065,9 +4123,11 @@ def validate_prepared_insert(session: DorisSession, statement: str,
         if database.casefold() == INFORMATION_SCHEMA:
             raise DorisError("information_schema 是只读系统数据库",
                              code=1044, sqlstate="42000")
-        if session.table_record(database, overwrite[1]) is None:
+        record = session.table_record(database, overwrite[1])
+        if record is None:
             raise DorisError(f"表不存在：{database}.{overwrite[1]}",
                              code=1146, sqlstate="42S02")
+        _resolve_overwrite_columns(record, overwrite[3])
         rewritten = _rewrite_sqlite_statement(
             session, overwrite[2], bound_parameters=True)
         try:

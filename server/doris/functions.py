@@ -65,6 +65,8 @@ def parse_bitmap(value: object) -> tuple[int, ...]:
 def bitmap_contains(bitmap: object, value: object) -> int | None:
     if bitmap is None or value is None:
         return None
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        value = int(value)
     return int(_bitmap_id(value) in set(parse_bitmap(bitmap)))
 
 

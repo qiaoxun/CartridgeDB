@@ -1800,6 +1800,32 @@ class DorisSessionTest(unittest.TestCase):
                 self.session.execute(statement)
         self.assertEqual(self.session.execute("SELECT COUNT(*) FROM events").rows, [(0,)])
 
+    def test_insert_overwrite_accepts_full_table_column_list_and_reordering(self) -> None:
+        self.session.execute("CREATE DATABASE analytics")
+        self.session.execute("USE analytics")
+        self.session.execute(
+            "CREATE TABLE links (src_id BIGINT NOT NULL, dst_id BIGINT NOT NULL) "
+            "UNIQUE KEY(src_id, dst_id)")
+        self.session.execute("INSERT INTO links VALUES (9, 99)")
+        self.session.execute(
+            "INSERT OVERWRITE TABLE links (`src_id`, `dst_id`) SELECT 1, 10")
+        self.assertEqual(
+            self.session.execute("SELECT src_id, dst_id FROM links").rows, [(1, 10)])
+        self.session.execute(
+            "INSERT OVERWRITE TABLE links (`dst_id`, `src_id`) SELECT 20, 2")
+        self.assertEqual(
+            self.session.execute("SELECT src_id, dst_id FROM links").rows, [(2, 20)])
+        with self.assertRaises(DorisError) as dup:
+            self.session.execute(
+                "INSERT OVERWRITE TABLE links (`src_id`, `src_id`) SELECT 3, 30")
+        self.assertEqual(dup.exception.code, 1110)
+        with self.assertRaises(DorisError) as unknown:
+            self.session.execute(
+                "INSERT OVERWRITE TABLE links (`src_id`, `missing`) SELECT 3, 30")
+        self.assertEqual(unknown.exception.code, 1054)
+        self.assertEqual(
+            self.session.execute("SELECT src_id, dst_id FROM links").rows, [(2, 20)])
+
     def test_update_participates_in_commit_and_rollback(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
         self.session.execute("USE analytics")

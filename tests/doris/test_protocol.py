@@ -2247,6 +2247,31 @@ class DorisProtocolTest(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_prepared_describe_returns_column_schema_and_validates_errors(self) -> None:
+        with DorisServer() as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE analytics")
+                client.init_db("analytics")
+                client.query(
+                    "CREATE TABLE links (src_id BIGINT NOT NULL, dst_id BIGINT NOT NULL) "
+                    "UNIQUE KEY(src_id, dst_id) DISTRIBUTED BY HASH(src_id) BUCKETS AUTO")
+                statement_id, parameter_count = client.prepare("DESCRIBE analytics.links")
+                self.assertEqual(parameter_count, 0)
+                result = client.execute(statement_id, [])
+                self.assertEqual(
+                    result.columns,
+                    ["Field", "Type", "Null", "Key", "Default", "Extra", "Comment"])
+                self.assertEqual(result.rows[0][:3], ["src_id", "BIGINT", "NO"])
+                with self.assertRaises(QueryError) as missing:
+                    client.prepare("DESC analytics.no_such_table")
+                self.assertEqual(missing.exception.code, 1146)
+                with self.assertRaises(QueryError) as param:
+                    client.prepare("DESCRIBE analytics.links ?")
+                self.assertEqual(param.exception.code, 1235)
+            finally:
+                client.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
