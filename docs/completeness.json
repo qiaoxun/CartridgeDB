@@ -308,19 +308,29 @@
       "name": "doris",
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
-      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE 协议的本地 Doris 子集；mysql_async 启动变量 `@@socket`/`@@max_allowed_packet`/`@@wait_timeout` 受限兼容、完全等价的重复 ALTER ADD COLUMN 本地 no-op；多逻辑库、CTAS 元数据推断、原子全表 INSERT OVERWRITE、swap=False 同库本地表替换、Duplicate Key、Unique Key 整行替换、命名本地 UNIQUE 约束、AUTO_INCREMENT、本地事务、SET NAMES/CHARACTER SET 安全词法兼容、日期时间与字符串函数、MurmurHash3、本地确定性 BITMAP、非递归 CTE、UNION/UNION ALL/INTERSECT/EXCEPT 子集、受限 ROW_NUMBER 窗口与 SQLite 等价嵌套/相关查询、有边界的原子 MODIFY COLUMN；提供有界 information_schema 目录视图、LIKE 过滤的 SHOW DATABASES/TABLES、SHOW FULL TABLES/TABLE STATUS 与 SHOW INDEX，不模拟分布式目录语义；可配置有界本地 JSONL 快照并以只读三段 `catalog.schema.table` 关系公开，不提供 JDBC 或远端连通性。 Opt-in loopback-only FE bootstrap health endpoint and one virtual local backend support SHOW BACKENDS plus idempotent local ALTER SYSTEM ADD BACKEND.",
-      "tests": 326,
+      "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE/无参数 DESCRIBE 协议的本地 Doris 子集；支持 opt-in TLSv1.2+、可配置资源上限与单写者 1205 忙等待；支持 `mysql_async` 启动变量、完全等价的重复 ALTER ADD COLUMN 本地 no-op、UNIQUE KEY 默认 NOT NULL、`BUCKETS AUTO`、完整显式列列表（含重排）的 INSERT OVERWRITE、本地 JSONL 快照及只读 PostgreSQL v3 实时 external catalog（仅 stdlib、内存密钥、host 白名单）；提供有界 information_schema、loopback `memory_block` HTTP API（无 TLS，Auth-Token 保护）、确定性 `SABM1` BITMAP（`BITMAP_CONTAINS` 接受严格 ASCII 非负整数字符串，上限 100,000 项）及可选 loopback FE bootstrap/虚拟 backend；已实测通过未修改 USL `DorisSync`、`storage-api`（含高级工作流）和 `dbt-doris` 代表切片。",
+      "tests": 402,
       "parity": 1,
       "capabilities": [
         {
           "name": "协议连接与鉴权",
           "status": "partial",
-          "note": "PyMySQL 文本协议和 MySQL COM_STMT SELECT/INSERT/UPDATE/DELETE 子集已验证；mysql_async 仅可读取 `@@socket`、`@@max_allowed_packet`、`@@wait_timeout`（可用 session/global 前缀），未知或 SET @@ 变量拒绝；SET NAMES / SET CHARACTER SET 接受严格词法校验的引号或未引号字符集与 COLLATE 名称，但仅作兼容 no-op；9030 默认端口；本机默认无鉴权，非 loopback 必须配置非空密码的 mysql_native_password"
+          "note": "MySQL 文本协议和 COM_STMT SELECT/INSERT/UPDATE/DELETE/无参数 DESCRIBE 子集（`CLIENT_DEPRECATE_EOF` 下 `COM_STMT_PREPARE` 省略 EOF 包）；`mysql_async` 仅可读取 `@@socket`/`@@max_allowed_packet`/`@@wait_timeout`；SET NAMES / SET CHARACTER SET 兼容 no-op；9030 默认端口；本机默认无鉴权，非 loopback 必须配置非空密码；支持可选 stdlib TLSv1.2+（`tls_cert`/`tls_key`）；无压缩/LDAP/Kerberos/多用户 RBAC"
         },
         {
           "name": "FE bootstrap 与本地 backend",
           "status": "partial",
-          "note": "可选 loopback-only GET /api/bootstrap；SHOW BACKENDS 返回一个虚拟本地 backend，ALTER SYSTEM ADD BACKEND 仅接受配置端口的本机地址且不持久化；不会启动真实 BE。"
+          "note": "可选 loopback-only GET /api/bootstrap；SHOW BACKENDS 返回一个虚拟本地 backend，ALTER SYSTEM ADD BACKEND 仅接受配置端口的本机地址且不持久化；ADMIN SET FRONTEND CONFIG ('force_olap_table_replication_num' = '1') 作单机 no-op；不会启动真实 BE。"
+        },
+        {
+          "name": "外部目录（快照与 PostgreSQL v3）",
+          "status": "partial",
+          "note": "支持只读本地 JSONL 快照（优先于同名实时目录）及 CREATE/DROP/SHOW/SHOW CREATE/REFRESH CATALOG（密码仅内存保存，SHOW CREATE 脱敏为 '***'，拒绝 SWITCH）；实时 PostgreSQL v3 使用纯 stdlib 协议客户端（trust/cleartext/MD5/SCRAM-SHA-256，无 TLS），默认仅允许 loopback `allowed_pg_hosts`，按需物化至连接级临时表（100,000 行 / 64 MiB / 30s）；不拉取 `driver_url`"
+        },
+        {
+          "name": "运行上限与并发保护",
+          "status": "partial",
+          "note": "支持在 `services.doris` 配置协议行数/响应字节/查询字节/超时/结果列数（COM_QUERY 与 describe_select 双侧校验）/token/嵌套/prepared 数/busy_timeout/max_concurrent_writers/writer_wait_timeout；有界信号量写者准入与 SQLite 锁忙统一映射为 MySQL 1205 HY000"
         },
         {
           "name": "事务与 autocommit",
@@ -335,17 +345,17 @@
         {
           "name": "表模型与 DDL",
           "status": "partial",
-          "note": "Duplicate Key 保留重复行；Unique Key 对标量 NOT NULL 键执行本地原子整行替换；支持 same-database `ALTER TABLE ... REPLACE WITH TABLE ... PROPERTIES('swap'='False')` 原子移交数据、键模型、命名 UNIQUE 索引和 AUTO_INCREMENT 高水位并删除 staging 目录项；CTAS 推断并保存输出列元数据和不含查询文本的 CREATE 定义，未给键时以首列作为 Duplicate Key，Unique Key 的键列 NOT NULL；命名 UNIQUE 约束用本地 SQLite 唯一索引强制并记录在 catalog/SHOW CREATE；每表一个整数 AUTO_INCREMENT，高水位持久化并参与事务；支持原子 MODIFY COLUMN 的安全同存储类型放宽、默认值/NULL 变更，拒绝键/自增/命名唯一列、缩窄和不兼容类型；创建/删除/清空、表与列重命名及普通列 ALTER；完全等价的重复 ADD COLUMN（列名大小写无关，类型/NULL/DEFAULT/AUTO_INCREMENT/COMMENT 一致）返回 no-op，其他重复仍为 1060；分区/分桶/副本仅解析、不模拟"
+          "note": "Duplicate Key 保留重复行；Unique Key 未显式声明 NULL 时默认 NOT NULL（显式 NULL 仍报 1235）并执行本地原子整行替换；支持 same-database `ALTER TABLE ... REPLACE WITH TABLE ... PROPERTIES('swap'='False')` 原子移交数据、键模型、命名 UNIQUE 索引和 AUTO_INCREMENT 高水位并删除 staging 目录项；CTAS 推断并保存输出列元数据和不含查询文本的 CREATE 定义；支持 `BUCKETS AUTO`；命名 UNIQUE 约束用本地 SQLite 唯一索引强制；每表一个整数 AUTO_INCREMENT；支持原子 MODIFY COLUMN 安全放宽；完全等价的重复 ADD COLUMN 返回 no-op，其他重复仍为 1060；分区/分桶/副本仅解析、不模拟"
         },
         {
           "name": "DML",
           "status": "partial",
-          "note": "文本和 prepared 单表 UPDATE/DELETE 与 INSERT OVERWRITE、目标别名、绑定参数及本地事务；全表覆盖先物化 SELECT 源，支持自覆盖并保留键/约束/AUTO_INCREMENT，外层回滚可撤销；拒绝部分列、VALUES、分区和 tablet 覆盖；DELETE 返回 SQLite 匹配行数"
+          "note": "文本和 prepared 单表 UPDATE/DELETE 与 INSERT OVERWRITE、目标别名、绑定参数及本地事务；INSERT OVERWRITE 支持完整列序或完整显式列列表（含重排），先物化 SELECT 源，支持自覆盖并保留键/约束/AUTO_INCREMENT，外层回滚可撤销；拒绝部分列、重复/未知列、VALUES、分区和 tablet 覆盖；DELETE 返回 SQLite 匹配行数"
         },
         {
           "name": "分析 SQL",
           "status": "partial",
-          "note": "WHERE/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT 与常见聚合；支持非递归单个/多个 CTE（含前向引用）、UNION（去重）/UNION ALL/INTERSECT/EXCEPT（SQLite 子集）、受限 ROW_NUMBER() OVER (ORDER BY ...) 与可选 PARTITION BY、CASE 排序及 SQLite NULL 排序、派生表、标量/相关子查询、EXISTS/NOT EXISTS/IN 子查询，CTE 按 SQLite 作用域遮蔽并优先于同名逻辑表；集合列名/类型取第一分支，prepared 参数按文本顺序绑定且窗口列元数据为 BIGINT；递归 CTE、不兼容集合修饰符/precedence、GROUPING SETS、其他窗口函数和 frame 子句拒绝"
+          "note": "WHERE/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT 与常见聚合；支持非递归/有界递归 CTE（受超时保护）、UNION（去重）/UNION ALL/INTERSECT/EXCEPT（SQLite 子集）、受限 ROW_NUMBER()/DENSE_RANK()/FIRST_VALUE() 与 QUALIFY、派生表、标量/相关子查询、EXISTS/NOT EXISTS/IN 子查询；不兼容的集合修饰符/GROUPING SETS/其他窗口函数和 frame 子句拒绝"
         },
         {
           "name": "日期时间函数",
@@ -353,9 +363,9 @@
           "note": "statement-stable NOW/CURRENT_TIMESTAMP；FROM_UNIXTIME 支持秒和有限 MySQL 格式码；TIMESTAMPDIFF/ADD 支持 USL 的秒到季度单位；Doris 顺序 DATE_TRUNC(datetime, unit)；固定 offset 默认 +08:00，未实现的格式/单位返回 NULL"
         },
         {
-          "name": "本地 BITMAP",
+          "name": "本地 BITMAP 与 memory_block",
           "status": "partial",
-          "note": "BITMAP BLOB 使用确定性 SABM1 本地编码（非 Doris 二进制格式）；仅 BITMAP_AGG 与 BITMAP_CONTAINS，NULL/损坏值、100,000 聚合项和 8 MiB/1,048,574 存储项限制有明确行为；无 BE memory-block TVF"
+          "note": "BITMAP BLOB 使用确定性 SABM1 本地编码（非 Doris 二进制格式）；仅 BITMAP_AGG 与 BITMAP_CONTAINS（接受严格 ASCII 非负整数字符串），parse_bitmap 与 BITMAP_AGG 均受 100,000 项与 8 MiB 上限约束；memory_block 提供绑定 127.0.0.1、Auth-Token 保护、无 TLS 的 PUT/DELETE HTTP 子集及固定只读 TVF，不提供通用 BE HTTP API 或持久化"
         },
         {
           "name": "字符串与哈希函数",
@@ -365,23 +375,23 @@
         {
           "name": "复杂类型",
           "status": "partial",
-          "note": "ARRAY/MAP/STRUCT/JSON 以 JSON 文本保存；支持基础访问；无 BITMAP/HLL"
+          "note": "ARRAY/MAP/STRUCT/JSON 以 JSON 文本保存；支持基础访问；无原生 BITMAP/HLL"
         },
         {
           "name": "控制台",
           "status": "partial",
-          "note": "表/结构预览、只读 SQL、行数/字节/时间限制和带所有权标记的示例数据"
+          "note": "表/结构预览、只读 SQL、行数/字节/时间限制和带所有权标记的示例数据（已修复 DDL 隐式提交释放外层 savepoint 的问题）"
         }
       ],
       "gaps": [
-        "服务端预处理语句、TLS、压缩",
+        "压缩、LDAP/Kerberos、多用户 RBAC（TLS 仅支持可选 stdlib TLSv1.2+ 升级，memory_block 与 PG v3 实时连接无 TLS）",
         "日期时间范围有限：FROM_UNIXTIME 仅支持列出的 MySQL 格式码；TIMESTAMPDIFF/ADD 不支持 YEAR、微秒等额外单位；无时区后缀 DATETIME 使用固定偏移且不模拟 DST",
-        "Stream Load、Aggregate Key、BITMAP/HLL；Unique Key 的 partial updates、sequence columns、delete signs 和完整 Merge-on-Write 行为",
-        "DELETE 多表/分区形式及谓词子查询、递归/不支持的 CTE 语法、不兼容的集合操作及 GROUPING SETS、其他窗口函数和 frame 子句、游标/多结果集",
-        "USL storage-api 与高级 memory_block HTTP API",
+        "Stream Load、Aggregate Key、HLL/QUANTILE_STATE 与原生 Doris BITMAP 二进制格式；Unique Key 的 partial updates、sequence columns、delete signs 和完整 Merge-on-Write 行为",
+        "DELETE 多表/分区形式及谓词子查询、不兼容的集合操作及 GROUPING SETS、其他窗口函数和 frame 子句、游标/多结果集",
+        "不内置 USL storage-api 服务本身；memory_block 仅提供 loopback 无 TLS HTTP 子集，不支持 TTL 或通用 BE API",
         "HAVING/ORDER BY 不支持比较被 COALESCE 等函数包裹的 DECIMAL 聚合别名",
         "分布式存储、副本、分区管理、Doris 其他索引与 Rollup（命名 UNIQUE 约束只创建 SQLite 本地索引）",
-        "完整 Doris catalog 与兼容发行版语义",
+        "完整 Doris catalog（如 SWITCH 与真实 JDBC 驱动加载）与兼容发行版语义",
         "CREATE VIEW / stored routine DDL 与本次切片之外的 SHOW 变体/过滤器",
         "真实 FE/BE、远程 backend 注册、心跳、副本 placement 与分布式调度"
       ]

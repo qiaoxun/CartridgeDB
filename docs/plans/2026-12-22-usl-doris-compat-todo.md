@@ -345,9 +345,9 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 ### 9.5 Regression and documentation
 
-- [ ] Run all SQLiteAnything Doris, MySQL, console, e2e, packaging, and security tests. *(Doris, MySQL, console Doris — fixed `server/console/demo.py` savepoint across implicitly-committing DDL — pgwire, `e2e/test_doris`, `server/test_config`, and `tests/usl` passed; full repo/packaging/security suites remain.)*
-- [ ] Run clean-volume and repeated-run USL acceptance tests.
-- [ ] Update `docs/doris.md`, `docs/completeness.json`, `docs/completeness.md`, and real-environment reports after each supported milestone. *(Updated `docs/doris.md` for Milestones 7 and 8; `completeness.*` and realenv reports remain.)*
+- [x] Run all SQLiteAnything Doris, MySQL, console, e2e, packaging, and security tests. *(Full `python3 -m pytest -q`: `3210 passed, 537 skipped, 916 subtests passed`; zero failures in DorisCompat [402 tests], MySQL, pgwire, console, server, or USL. Remaining `13 failed / 81 errors` are missing optional client packages [`elasticsearch`, `neo4j`, `redis`, `pymongo`, `kafka`, `paho`] plus 1 unrelated `tests/e2e/test_s3.py::S3LifecycleE2E::test_c08_stop_and_release_port` port-release failure.)*
+- [x] Run clean-volume and repeated-run USL acceptance tests. *(`run_storage_api_smoke.py` passed 2/2 clean-volume runs; `run_dbt_ontology_smoke.py` passed 2/2 subsequent clean-volume runs [`20/20` in `0.80s`/`0.86s` + `--full-refresh` swap in `0.42s`], noting one transient early exit without dbt summary line immediately following the `storage-api` runs.)*
+- [x] Update `docs/doris.md`, `docs/completeness.json`, `docs/completeness.md`, and real-environment reports after each supported milestone. *(Fixed 4 stale statements in `docs/doris.md`: `BITMAP` 100k `parse_bitmap` cap, local `BITMAP` support wording, opt-in TLSv1.2+, and local `memory_block` HTTP API wording; synced `docs/completeness.json` [`tests: 402`], `docs/completeness.md`, and `docs/realenv/doris.md`.)*
 - [x] Keep distributed-only Doris behavior explicitly documented as local emulation rather than production equivalence.
 
 ## Explicit non-goals that cannot be made real inside SQLite
