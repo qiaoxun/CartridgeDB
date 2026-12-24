@@ -651,9 +651,10 @@ def _doris_seed(middleware):
         conn.execute(
             f"CREATE TABLE IF NOT EXISTS {DORIS_DEMO_OWNER_TABLE} ("
             "database_name TEXT PRIMARY KEY, token TEXT NOT NULL)")
-        conn.execute("SAVEPOINT doris_demo_seed")
+        created_db = False
         try:
             session.execute(f"CREATE DATABASE {DORIS_DEMO_DATABASE}")
+            created_db = True
             session.use_database(DORIS_DEMO_DATABASE)
             session.execute(
                 f"CREATE TABLE {DORIS_DEMO_TABLE} (event_id BIGINT, category VARCHAR(32), "
@@ -665,10 +666,18 @@ def _doris_seed(middleware):
             conn.execute(
                 f"INSERT INTO {DORIS_DEMO_OWNER_TABLE}(database_name, token) VALUES (?, ?)",
                 (DORIS_DEMO_DATABASE, DORIS_DEMO_OWNER_TOKEN))
-            conn.execute("RELEASE SAVEPOINT doris_demo_seed")
         except Exception:
-            conn.execute("ROLLBACK TO SAVEPOINT doris_demo_seed")
-            conn.execute("RELEASE SAVEPOINT doris_demo_seed")
+            if created_db:
+                try:
+                    session.execute(f"DROP DATABASE IF EXISTS {DORIS_DEMO_DATABASE}")
+                except Exception:
+                    pass
+                try:
+                    conn.execute(
+                        f"DELETE FROM {DORIS_DEMO_OWNER_TABLE} WHERE database_name = ?",
+                        (DORIS_DEMO_DATABASE,))
+                except Exception:
+                    pass
             raise
         return f"{DORIS_DEMO_DATABASE}.{DORIS_DEMO_TABLE}：3 条物理实验示例记录", 3
     finally:
@@ -685,22 +694,15 @@ def _doris_clear(middleware):
         if not _doris_demo_table_owned(session, conn):
             return "没有由控制台创建的 Doris 示例，未清理任何数据", 0
         removed = 0
-        conn.execute("SAVEPOINT doris_demo_clear")
-        try:
-            session.use_database(DORIS_DEMO_DATABASE)
-            session.execute(f"DROP TABLE {DORIS_DEMO_TABLE}")
+        session.use_database(DORIS_DEMO_DATABASE)
+        session.execute(f"DROP TABLE {DORIS_DEMO_TABLE}")
+        removed += 1
+        if not session.catalog.tables(DORIS_DEMO_DATABASE):
+            session.execute(f"DROP DATABASE {DORIS_DEMO_DATABASE}")
             removed += 1
-            if not session.catalog.tables(DORIS_DEMO_DATABASE):
-                session.execute(f"DROP DATABASE {DORIS_DEMO_DATABASE}")
-                removed += 1
-            conn.execute(
-                f"DELETE FROM {DORIS_DEMO_OWNER_TABLE} WHERE database_name = ?",
-                (DORIS_DEMO_DATABASE,))
-            conn.execute("RELEASE SAVEPOINT doris_demo_clear")
-        except Exception:
-            conn.execute("ROLLBACK TO SAVEPOINT doris_demo_clear")
-            conn.execute("RELEASE SAVEPOINT doris_demo_clear")
-            raise
+        conn.execute(
+            f"DELETE FROM {DORIS_DEMO_OWNER_TABLE} WHERE database_name = ?",
+            (DORIS_DEMO_DATABASE,))
         return "清理控制台标记的 Doris 示例对象", removed
     finally:
         session.close()

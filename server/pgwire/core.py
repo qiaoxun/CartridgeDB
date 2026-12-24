@@ -125,8 +125,41 @@ class PgWireMiddleware(Middleware):
                 "CREATE TABLE IF NOT EXISTS _pgwire_schemas("
                 "name TEXT PRIMARY KEY, created TEXT)")
             # 旧数据目录里的 pg_catalog 视图是静态的，启动时重建以包含模式
-            for view in ("pg_tables", "pg_class", "pg_namespace"):
+            for view in ("pg_tables", "pg_class", "pg_namespace", "_pgwire_info_columns"):
                 conn.execute(f"DROP VIEW IF EXISTS {view}")
+            conn.execute(
+                "CREATE VIEW _pgwire_info_columns AS "
+                "SELECT "
+                "CAST(CASE WHEN instr(m.name, '.') > 0 "
+                "THEN substr(m.name, 1, instr(m.name, '.') - 1) ELSE 'public' END AS TEXT) "
+                "AS table_schema, "
+                "CAST(CASE WHEN instr(m.name, '.') > 0 "
+                "THEN substr(m.name, instr(m.name, '.') + 1) ELSE m.name END AS TEXT) "
+                "AS table_name, "
+                "CAST(p.name AS TEXT) AS column_name, "
+                "CAST(p.cid + 1 AS INTEGER) AS ordinal_position, "
+                "CAST(CASE upper(p.type) "
+                "WHEN 'INT' THEN 'integer' "
+                "WHEN 'INTEGER' THEN 'integer' "
+                "WHEN 'BIGINT' THEN 'bigint' "
+                "WHEN 'SMALLINT' THEN 'smallint' "
+                "WHEN 'REAL' THEN 'double precision' "
+                "WHEN 'DOUBLE' THEN 'double precision' "
+                "WHEN 'DOUBLE PRECISION' THEN 'double precision' "
+                "WHEN 'FLOAT' THEN 'real' "
+                "WHEN 'BOOLEAN' THEN 'boolean' "
+                "WHEN 'TEXT' THEN 'text' "
+                "WHEN 'DATE' THEN 'date' "
+                "WHEN 'TIMESTAMP' THEN 'timestamp without time zone' "
+                "ELSE lower(COALESCE(NULLIF(p.type, ''), 'text')) END AS TEXT) AS data_type, "
+                "CAST(CASE WHEN p.\"notnull\" = 1 THEN 'NO' ELSE 'YES' END AS TEXT) AS is_nullable, "
+                "CAST(p.dflt_value AS TEXT) AS column_default "
+                "FROM sqlite_master AS m "
+                "JOIN pragma_table_info(m.name) AS p "
+                "WHERE m.type IN ('table', 'view') "
+                "AND m.name NOT LIKE 'sqlite_%' "
+                "AND substr(m.name, 1, 8) <> '_pgwire_' "
+                "AND m.name NOT IN ('pg_tables', 'pg_class', 'pg_namespace')")
             conn.execute(
                 "CREATE VIEW pg_tables AS "
                 "SELECT CASE WHEN instr(name, '.') > 0 "

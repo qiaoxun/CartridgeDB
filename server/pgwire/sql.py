@@ -589,7 +589,7 @@ def qualify_schema(sql: str, session: "Session") -> str:
                 index += 3
                 expect_table = False
                 continue
-            if expect_table and check_schema and schema not in ("public", "pg_catalog"):
+            if expect_table and check_schema and schema not in ("public", "pg_catalog", "information_schema"):
                 raise PgError(UNDEFINED_SCHEMA, f'模式不存在：{schema}')
         if name in _TABLE_LEADERS:
             expect_table = True
@@ -816,7 +816,13 @@ def rewrite_sql(sql: str, param_count: int | None = None,
             continue
         if char == '"':
             end = _double_quote_end(sql, index)
-            out.append(sql[index:end])
+            ident = sql[index:end]
+            if (ident.lower() in ('"pg_catalog"', '"public"')
+                    and end < length and sql[end] == "."
+                    and end + 1 < length and (sql[end + 1].isalpha() or sql[end + 1] in '_"')):
+                index = end + 1
+                continue
+            out.append(ident)
             index = end
             continue
         if sql.startswith("--", index):
@@ -881,9 +887,15 @@ def rewrite_sql(sql: str, param_count: int | None = None,
             out.append(char)
             index += 1
             continue
-        if (char.isalpha() or char == "_") and (
+        if (char.isalpha() or char in '_"') and (
                 index == 0 or not _is_ident_char(sql[index - 1])
                 and sql[index - 1] != "."):
+            if sql[index:index + len("information_schema.columns")].lower() == "information_schema.columns":
+                after = index + len("information_schema.columns")
+                if after >= length or not _is_ident_char(sql[after]):
+                    out.append("_pgwire_info_columns")
+                    index = after
+                    continue
             replaced = False
             for prefix in ("pg_catalog.", "public."):
                 if sql[index:index + len(prefix)].lower() == prefix:

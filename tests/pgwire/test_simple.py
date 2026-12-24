@@ -182,6 +182,25 @@ class SimpleQueryTest(unittest.TestCase):
         self.assertIn("demo", names)
         self.assertEqual(reply.columns[0].oid, 25)
 
+    def test_information_schema_columns_and_quoted_public_schema(self) -> None:
+        self.client.query(
+            "CREATE TABLE sync_demo(id INTEGER, amount DOUBLE PRECISION, active BOOLEAN)")
+        reply = self.client.query(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'sync_demo' "
+            "ORDER BY ordinal_position")
+        # column_name and data_type must be text (oid 25), not bytea.
+        self.assertEqual([col.oid for col in reply.columns], [25, 25])
+        self.assertEqual(reply.texts(), [
+            ["id", "integer"],
+            ["amount", "double precision"],
+            ["active", "boolean"],
+        ])
+        self.client.query('INSERT INTO "public"."sync_demo" VALUES (1, 2.5, true)')
+        rows = self.client.query(
+            'SELECT "id", "amount" FROM "public"."sync_demo"').texts()
+        self.assertEqual(rows, [["1", "2.5"]])
+
     def test_notice_for_commit_without_transaction(self) -> None:
         reply = self.client.query("COMMIT")
         self.assertEqual(reply.tags, ["COMMIT"])

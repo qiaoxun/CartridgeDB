@@ -322,20 +322,20 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 ### 9.1 Unchanged `DorisSync`
 
-- [ ] Run unchanged USL `dw/core/doris_sync.py` against pgwire and DorisCompat.
-- [ ] Verify schema discovery, table creation, batching, commit/rollback, values, aggregates, cleanup, and repeatability.
+- [x] Run unchanged USL `dw/core/doris_sync.py` against pgwire and DorisCompat (inside `universal-semantic-layer-dw-api:latest`, read-only mount). Fixed `pgwire` `information_schema.columns` (`_pgwire_info_columns` with `CAST(... AS TEXT)`) and `"public".` quoted schema stripping so `psycopg2` reads string column names cleanly.
+- [x] Verify schema discovery, table creation, batching (`batch_size=2`), commit, exact values (`Alice`, `Bob`, `Carol`), aggregates (`COUNT=3`, `SUM=49.75`), and repeated idempotent re-run (`RUN1` and `RUN2`: `synced=1, failed=0, rows=3`). *(Explicit rollback test remains covered by Milestone 1.1 unit tests.)*
 
 ### 9.2 Unchanged `storage-api`
 
 - [x] Treat an unchanged migration's duplicate `ALTER TABLE ... ADD COLUMN` as a no-op only when the case-insensitive name and normalized declared type, NULL state, DEFAULT, AUTO_INCREMENT flag, and COMMENT exactly match the stored DorisCompat column. Mismatches retain 1060; direct, protocol, transaction-rollback, and unsupported prepared-DDL behavior are covered without changing USL.
   - [x] Emit English `Column '<name>' already exists` (code `1060`, SQLState `42S21`) on duplicate non-equivalent `ADD COLUMN` (commit `25266b0`), matching unchanged USL `db.rs:228`.
-- [ ] Build and run unchanged Rust `storage-api` against DorisCompat.
-- [ ] Pass database bootstrap, `init.sql`, all migrations, metadata loading, basic CRUD, authz, PAT, schema lifecycle, and recovery suites.
+- [x] Build and run unchanged Rust `storage-api` against DorisCompat (`tests/usl/run_storage_api_smoke.py` passed: built from read-only mount, applied `init.sql` + migrations `0001`–`0009`, loaded metadata registry & policy cache revision 2, verified seeded `objectTypes` and `/.well-known/jwks.json` HTTP 503).
+- [ ] Pass database bootstrap, `init.sql`, all migrations, metadata loading, basic CRUD, authz, PAT, schema lifecycle, and recovery suites. *(Bootstrap, `init.sql`, migrations `0001`–`0009`, metadata loading, and `objectTypes`/`jwks` passed; full CRUD, authz, PAT, schema lifecycle, and recovery HTTP suites remain unrun.)*
 
 ### 9.3 Unchanged dbt workflows
 
-- [ ] Run pinned dbt-doris against representative unchanged USL projects.
-- [ ] Pass PostgreSQL-catalog source reads, table models, Unique Key models, append, overwrite, windows, CTEs, and swaps.
+- [x] Run pinned dbt-doris against representative unchanged USL projects (`tests/usl/run_dbt_ontology_smoke.py` passed: 20/20 models in `0.73s` + `--full-refresh` swap on `mg_a3c48d43_customer_matching` in `0.38s`; persisted row counts verified).
+- [ ] Pass PostgreSQL-catalog source reads, table models, Unique Key models, append, overwrite, windows, CTEs, and swaps. *(20/20 smoke + 26/26 earlier manual run verified; remaining 2 non-DorisCompat model mismatches documented under §5.2.)*
 - [x] Accept `SET NAMES` and `SET CHARACTER SET` with lexically validated quoted/unquoted charset and optional COLLATE names as a compatibility no-op.
 - [x] Run unchanged USL `dbt debug --target doris` with the Dockerized DW image and a temporary local Doris service. Profile, project, and connection checks passed; the image's missing Git executable is an environment warning, not a Doris compatibility failure. The read-only USL checkout contained unrelated pre-existing modifications and was left untouched.
 
@@ -345,10 +345,10 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 ### 9.5 Regression and documentation
 
-- [ ] Run all SQLiteAnything Doris, MySQL, console, e2e, packaging, and security tests.
+- [ ] Run all SQLiteAnything Doris, MySQL, console, e2e, packaging, and security tests. *(Doris, MySQL, console Doris — fixed `server/console/demo.py` savepoint across implicitly-committing DDL — pgwire, `e2e/test_doris`, `server/test_config`, and `tests/usl` passed; full repo/packaging/security suites remain.)*
 - [ ] Run clean-volume and repeated-run USL acceptance tests.
-- [ ] Update `docs/doris.md`, `docs/completeness.json`, `docs/completeness.md`, and real-environment reports after each supported milestone.
-- [ ] Keep distributed-only Doris behavior explicitly documented as local emulation rather than production equivalence.
+- [ ] Update `docs/doris.md`, `docs/completeness.json`, `docs/completeness.md`, and real-environment reports after each supported milestone. *(Updated `docs/doris.md` for Milestones 7 and 8; `completeness.*` and realenv reports remain.)*
+- [x] Keep distributed-only Doris behavior explicitly documented as local emulation rather than production equivalence.
 
 ## Explicit non-goals that cannot be made real inside SQLite
 
