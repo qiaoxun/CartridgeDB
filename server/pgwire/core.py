@@ -9,6 +9,7 @@ from __future__ import annotations
 import hmac
 import itertools
 import os
+import re
 import shlex
 import sqlite3
 import threading
@@ -41,6 +42,11 @@ def _default_data_dir() -> str:
         os.path.abspath(__file__)))), "data")
 
 
+INVALID_CATALOG_NAME = "3D000"
+INSUFFICIENT_PRIVILEGE = "42501"
+_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
+
+
 def _parse_auth(raw: str | None) -> tuple[str, str] | None:
     """``user:pass`` → (user, pass)；空表示 Trust 认证，格式不对直接报错。"""
     if not raw:
@@ -51,6 +57,67 @@ def _parse_auth(raw: str | None) -> tuple[str, str] | None:
     if not user or not password:
         raise ValueError("pgwire 的 auth 用户名和密码都不能为空")
     return user, password
+
+
+def _validate_db_name(raw: object) -> str:
+    name = str(raw or "").strip()
+    if not _DB_NAME_RE.fullmatch(name):
+        raise ValueError(f"pgwire 非法的数据库名：{name!r}")
+    return name
+
+
+def _parse_databases(raw: object) -> list[str] | None:
+    """解析可选的多库列表；为空时保持单库 ``pgwire.db`` 兼容行为。"""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        items = [part for part in raw if str(part or "").strip()]
+    else:
+        raise ValueError("pgwire 的 databases 需要字符串列表或逗号分隔字符串")
+    if not items:
+        return None
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        name = _validate_db_name(item)
+        if name not in seen:
+            seen.add(name)
+            result.append(name)
+    return result
+
+
+def _parse_users(raw: object) -> dict[str, tuple[str, frozenset[str] | None]] | None:
+    """解析可选的多用户认证映射：{user: pass} 或 {user: {password, databases}}。"""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("pgwire 的 users 需要字典")
+    if not raw:
+        return None
+    users: dict[str, tuple[str, frozenset[str] | None]] = {}
+    for raw_user, entry in raw.items():
+        user = str(raw_user or "").strip()
+        if not user:
+            raise ValueError("pgwire 的 users 用户名不能为空")
+        allowed_dbs: frozenset[str] | None = None
+        if isinstance(entry, str):
+            password = entry
+        elif isinstance(entry, dict):
+            password = str(entry.get("password") or "")
+            raw_dbs = entry.get("databases")
+            if raw_dbs is not None:
+                parsed_dbs = _parse_databases(raw_dbs)
+                if parsed_dbs is None:
+                    raise ValueError(f"pgwire 用户 {user!r} 的 databases 不能为空")
+                allowed_dbs = frozenset(parsed_dbs)
+        else:
+            raise ValueError(f"pgwire 用户 {user!r} 配置格式非法")
+        if not password:
+            raise ValueError(f"pgwire 用户 {user!r} 的密码不能为空")
+        users[user] = (password, allowed_dbs)
+    return users
 
 
 def _parse_options(raw: str | None) -> dict[str, str]:
@@ -96,11 +163,35 @@ class PgWireMiddleware(Middleware):
         self.path = config.get("path") or os.path.join(self.data_dir, "pgwire.db")
         self.port = int(config.get("port") or self.default_port)
         self.bind = config.get("bind") or "127.0.0.1"
-        #: 默认数据库名；客户端 StartupMessage 里的任意库名都落到同一个文件
-        self.database = str(config.get("database") or "postgres")
-        #: ``(user, password)``，``None`` 表示 Trust
+        #: 可选多库与多用户（未配置时保持单库 pgwire.db 与单 auth 兼容）
+        self.databases = _parse_databases(config.get("databases"))
+        self.users = _parse_users(config.get("users"))
+        self.multi_db = self.databases is not None
+        if self.multi_db:
+            assert self.databases is not None
+            self.db_dir = os.path.join(self.data_dir, "pgwire")
+            os.makedirs(self.db_dir, exist_ok=True)
+            self.db_paths = {
+                name: os.path.join(self.db_dir, f"{name}.db")
+                for name in self.databases
+            }
+            configured_default = str(config.get("database") or "").strip()
+            if configured_default and configured_default in self.db_paths:
+                self.database = configured_default
+            else:
+                self.database = self.databases[0]
+            self.path = self.db_paths[self.database]
+        else:
+            self.db_dir = self.data_dir
+            #: 默认数据库名；客户端 StartupMessage 里的任意库名都落到同一个文件
+            self.database = str(config.get("database") or "postgres")
+            self.db_paths = {self.database: self.path}
+        #: ``(user, password)``，``None`` 表示 Trust（仅在未配置 ``users`` 时生效）
         self.auth = _parse_auth(config.get("auth") or config.get("pgwireauth"))
-        self.auth_user = self.auth[0] if self.auth else ""
+        if self.users is not None:
+            self.auth_user = next(iter(self.users))
+        else:
+            self.auth_user = self.auth[0] if self.auth else ""
         self.max_message_size = int(
             config.get("max_message_size") or wire.DEFAULT_MAX_MESSAGE_SIZE)
         self.started = time.time()
@@ -111,12 +202,25 @@ class PgWireMiddleware(Middleware):
         self._handlers: set[PgWireHandler] = set()
         self._ids = itertools.count(101)
         # 建库（顺便验证路径可写）并装最小 pg_catalog 视图
-        self._init_db()
+        if self.multi_db:
+            for path in self.db_paths.values():
+                self._init_db(path)
+        else:
+            self._init_db(self.path)
+
+    def resolve_database(self, name: str) -> str:
+        """返回逻辑库对应的 SQLite 文件路径；多库模式下拒绝未配置的库名。"""
+        if not self.multi_db:
+            return self.path
+        path = self.db_paths.get(name)
+        if path is None:
+            raise PgError(INVALID_CATALOG_NAME, f'数据库不存在："{name}"')
+        return path
 
     # ------------------------------------------------------------ 初始化
 
-    def _init_db(self) -> None:
-        conn = sqlite3.connect(self.path, isolation_level=None)
+    def _init_db(self, path: str | None = None) -> None:
+        conn = sqlite3.connect(path or self.path, isolation_level=None)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
@@ -399,12 +503,27 @@ class PgWireHandler(Handler):
         client_encoding = (self.startup_options.get("client_encoding")
                            or params.get("client_encoding") or "UTF8")
 
-        if self.mw.auth is not None:
+        if self.mw.users is not None or self.mw.auth is not None:
             if not self._authenticate():
                 return False
 
         try:
-            conn = sqlite3.connect(self.mw.path, isolation_level=None,
+            db_path = self.mw.resolve_database(self.database)
+        except PgError as exc:
+            self._fatal(exc.code, exc.message)
+            return False
+
+        if self.mw.users is not None:
+            entry = self.mw.users.get(self.user)
+            allowed_dbs = entry[1] if entry is not None else None
+            if allowed_dbs is not None and self.database not in allowed_dbs:
+                self._fatal(
+                    INSUFFICIENT_PRIVILEGE,
+                    f'用户 "{self.user}" 无权访问数据库 "{self.database}"')
+                return False
+
+        try:
+            conn = sqlite3.connect(db_path, isolation_level=None,
                                    check_same_thread=False)
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA journal_mode=WAL")
@@ -432,8 +551,6 @@ class PgWireHandler(Handler):
 
     def _authenticate(self) -> bool:
         """明文口令认证：AuthenticationCleartextPassword → PasswordMessage。"""
-        assert self.mw.auth is not None
-        expected_user, expected_password = self.mw.auth
         self._write(wire.authentication_cleartext_password())
         self._flush()
         message = self.reader.read_message()
@@ -449,6 +566,21 @@ class PgWireHandler(Handler):
         except wire.WireError as exc:
             self._fatal(PROTOCOL_VIOLATION, f"口令消息非法：{exc}")
             return False
+        if self.mw.users is not None:
+            entry = self.mw.users.get(self.user)
+            if entry is None:
+                self._fatal(INVALID_PASSWORD,
+                            f'用户 "{self.user}" 口令认证失败')
+                return False
+            expected_password, _allowed_dbs = entry
+            if not hmac.compare_digest(
+                    password.encode("utf-8"), expected_password.encode("utf-8")):
+                self._fatal(INVALID_PASSWORD,
+                            f'用户 "{self.user}" 口令认证失败')
+                return False
+            return True
+        assert self.mw.auth is not None
+        expected_user, expected_password = self.mw.auth
         if self.user != expected_user or not hmac.compare_digest(
                 password.encode("utf-8"), expected_password.encode("utf-8")):
             self._fatal(INVALID_PASSWORD,

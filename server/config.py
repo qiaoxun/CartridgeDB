@@ -56,7 +56,7 @@ SECTIONS = {
     "mongo": ("auth",),
     "es": (),
     "neo4j": ("auth",),
-    "pgwire": ("auth", "database"),
+    "pgwire": ("auth", "database", "databases", "users"),
     "mysql57": ("auth", "version", "database", "auth_plugin"),
     "mysql80": ("auth", "version", "database", "auth_plugin"),
     "doris": ("auth", "timezone_offset", "snapshot_import_root", "snapshot_manifest",
@@ -107,7 +107,7 @@ SERVICE_DEFAULTS = {
     "mongo": {"auth": None},
     "es": {},
     "neo4j": {"auth": None},
-    "pgwire": {"auth": None, "database": "postgres"},
+    "pgwire": {"auth": None, "database": "postgres", "databases": None, "users": None},
     "mysql57": {"auth": None, "version": "5.7", "database": "sqliteany",
                 "auth_plugin": None},
     "mysql80": {"auth": None, "version": "8.0", "database": "sqliteany",
@@ -261,6 +261,20 @@ def _coerce_option(name: str, key: str, value):
     """按默认值的类型把 JSONC/INI 里的值转成中间件认识的形式。"""
     if name == "doris" and key in {"memory_block_port", "fe_http_port"}:
         return None if value is None or not str(value).strip() else _as_int(value, 0)
+    if name == "pgwire" and key == "databases":
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            items = [str(item).strip() for item in value if str(item).strip()]
+            return items or None
+        text = str(value).strip()
+        return [item.strip() for item in text.split(",") if item.strip()] if text else None
+    if name == "pgwire" and key == "users":
+        if value is None:
+            return None
+        if isinstance(value, dict):
+            return value
+        raise ValueError("pgwire.users must be an object mapping usernames to passwords or rules")
     if name == "doris" and key == "allowed_pg_hosts":
         if value is None:
             return None

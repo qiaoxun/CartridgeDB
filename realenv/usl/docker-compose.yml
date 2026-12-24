@@ -1,0 +1,90 @@
+# Local dev/integration Compose stack running unchanged USL services against
+# a single SQLiteAnything container replacing postgres, doris-fe, and doris-be.
+#
+# Run `./setup.sh` first to generate `.env`, `config.jsonc`, and the throwaway
+# `pat_signing_key.pem`. All host ports bind 127.0.0.1 only (non-TLS local dev).
+
+name: usl-sqliteanything
+
+services:
+  sqliteanything:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    container_name: usl-sa-db
+    ports:
+      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:9030:9030"
+    volumes:
+      - ./config.jsonc:/config/config.jsonc:ro
+      - ./data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; socket.create_connection(('127.0.0.1', 5432), 2).close(); socket.create_connection(('127.0.0.1', 9030), 2).close()",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  usl-init:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    container_name: usl-sa-init
+    command: ["python", "/init/init_doris.py"]
+    environment:
+      DORIS_HOST: sqliteanything
+      DORIS_PORT: "9030"
+      DORIS_USER: root
+      DORIS_PASSWORD: ${DORIS_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      ETL_DATA_DB: etl_data
+      DORIS_JDBC_CATALOG: pg_etl_data
+    volumes:
+      - ./init_doris.py:/init/init_doris.py:ro
+      - ../../tests/mysql:/tests/mysql:ro
+    depends_on:
+      sqliteanything:
+        condition: service_healthy
+    restart: "no"
+
+  storage-api:
+    image: universal-semantic-layer-storage-api:latest
+    container_name: usl-sa-storage-api
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      RUST_LOG: info
+      DORIS_HOST: sqliteanything
+      DORIS_PORT: "9030"
+      DORIS_USER: root
+      DORIS_PASSWORD: ${DORIS_PASSWORD}
+      DORIS_DATABASE: ontology
+      DATA_TOKEN: ${DATA_TOKEN}
+      PAT_SIGNING_KEY_PATH: /run/secrets/pat_signing_key.pem
+    volumes:
+      - ${USL_ROOT:-/Users/joeyqiao/bot/projects/universal-semantic-layer}/ontology-storage/ontology-api/src:/app/src:ro
+      - ${USL_ROOT:-/Users/joeyqiao/bot/projects/universal-semantic-layer}/ontology-storage/ontology-api/Cargo.toml:/app/Cargo.toml:ro
+      - ${USL_ROOT:-/Users/joeyqiao/bot/projects/universal-semantic-layer}/ontology-storage/ontology-api/Cargo.lock:/app/Cargo.lock:ro
+      - ${USL_ROOT:-/Users/joeyqiao/bot/projects/universal-semantic-layer}/ontology-storage/ontology-api/init.sql:/app/init.sql:ro
+      - ${USL_ROOT:-/Users/joeyqiao/bot/projects/universal-semantic-layer}/ontology-storage/ontology-api/migrations:/app/migrations:ro
+      - ./pat_signing_key.pem:/run/secrets/pat_signing_key.pem:ro
+      - usl_storage_api_target:/app/target
+    depends_on:
+      usl-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/8080"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  usl_storage_api_target:
