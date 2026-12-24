@@ -355,9 +355,24 @@ def format_binary(value, oid: int) -> bytes | None:
             return _FLOAT4_BIN.pack(float(value))
         if oid == FLOAT8:
             return _FLOAT8_BIN.pack(float(value))
+        if oid == DATE:
+            d = datetime.date.fromisoformat(str(value)[:10])
+            return _INT4_BIN.pack((d - datetime.date(2000, 1, 1)).days)
+        if oid in (TIMESTAMP, TIMESTAMPTZ):
+            text = str(value).strip().replace("T", " ")
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            dt = datetime.datetime.fromisoformat(text)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            delta = dt - datetime.datetime(2000, 1, 1)
+            micros = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+            return _INT8_BIN.pack(micros)
+        if oid == UUID:
+            return uuid.UUID(str(value)).bytes
         if oid == JSONB:
             return b"\x01" + str(value).encode("utf-8")
-        if oid in (TEXT, VARCHAR, BPCHAR, NAME, CHAR, JSON, UUID):
+        if oid in (TEXT, VARCHAR, BPCHAR, NAME, CHAR, JSON):
             return str(value).encode("utf-8")
         if oid == BYTEA:
             if isinstance(value, (bytes, bytearray, memoryview)):

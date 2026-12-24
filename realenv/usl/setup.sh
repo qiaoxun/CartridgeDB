@@ -12,6 +12,8 @@ if [ ! -f .env ]; then
   OOTB_DB_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
   DORIS_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
   DATA_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+  INTERNAL_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+  DATASOURCE_ENCRYPTION_KEY="$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
   cat > .env <<EOF
 USL_ROOT=/Users/joeyqiao/bot/projects/universal-semantic-layer
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
@@ -19,9 +21,14 @@ ETL_DB_PASSWORD=${ETL_DB_PASSWORD}
 OOTB_DB_PASSWORD=${OOTB_DB_PASSWORD}
 DORIS_PASSWORD=${DORIS_PASSWORD}
 DATA_TOKEN=${DATA_TOKEN}
+INTERNAL_SECRET=${INTERNAL_SECRET}
+DATASOURCE_ENCRYPTION_KEY=${DATASOURCE_ENCRYPTION_KEY}
 EOF
   chmod 600 .env
   echo "Generated local dev .env"
+else
+  grep -q '^INTERNAL_SECRET=' .env || echo "INTERNAL_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')" >> .env
+  grep -q '^DATASOURCE_ENCRYPTION_KEY=' .env || echo "DATASOURCE_ENCRYPTION_KEY=$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')" >> .env
 fi
 
 if [ ! -f pat_signing_key.pem ]; then
@@ -59,6 +66,7 @@ config = {
                     "database": "bi_semantic_dw",
                     "max_message_size": 128 * 1024 * 1024,
                     "databases": [
+                        "postgres",
                         "bi_semantic_dw",
                         "usl-web",
                         "etl_metadata",
@@ -70,6 +78,7 @@ config = {
                         "postgres": {
                             "password": env["POSTGRES_PASSWORD"],
                             "databases": [
+                                "postgres",
                                 "bi_semantic_dw",
                                 "usl-web",
                                 "etl_metadata",
@@ -80,7 +89,7 @@ config = {
                         },
                         "etl": {
                             "password": env["ETL_DB_PASSWORD"],
-                            "databases": ["etl_metadata"],
+                            "databases": ["postgres", "etl_metadata"],
                         },
                         "ootb": {
                             "password": env["OOTB_DB_PASSWORD"],

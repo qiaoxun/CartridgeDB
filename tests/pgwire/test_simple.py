@@ -234,6 +234,64 @@ class SimpleQueryTest(unittest.TestCase):
         self.assertEqual(ins.error, {})
         self.assertEqual(ins.rows, [[b"1", b"first"], [b"2", b"second"]])
 
+    def test_alembic_and_asyncpg_compat_primitives(self) -> None:
+        # pg_database, pg_type, to_regtype
+        self.assertEqual(
+            self.client.query("SELECT datname FROM pg_database").texts(), [["postgres"]])
+        self.assertEqual(
+            self.client.query("SELECT to_regtype('int4')").first_text(), "23")
+        self.assertIsNone(
+            self.client.query("SELECT to_regtype('hstore')").first_text())
+        # asyncpg pool reset no-ops
+        self.assertEqual(self.client.query("SELECT pg_advisory_unlock_all()").error, {})
+        self.assertEqual(self.client.query("CLOSE ALL").error, {})
+        self.assertEqual(self.client.query("UNLISTEN *").error, {})
+        # DEFAULT NOW(), COMMENT ON, USING GIN, trigger function, DROP COLUMN w/ index
+        self.assertEqual(
+            self.client.query(
+                "CREATE TABLE mig_t (id SERIAL PRIMARY KEY, tag JSONB, "
+                "extra TEXT, updated_at TIMESTAMPTZ DEFAULT NOW())"
+            ).error, {})
+        self.assertEqual(
+            self.client.query("COMMENT ON TABLE mig_t IS 'doc'").error, {})
+        self.assertEqual(
+            self.client.query(
+                "CREATE INDEX idx_mig_tag ON mig_t USING GIN (tag)"
+            ).error, {})
+        self.assertEqual(
+            self.client.query("CREATE INDEX idx_mig_extra ON mig_t(extra)").error, {})
+        self.assertEqual(
+            self.client.query(
+                "CREATE OR REPLACE FUNCTION touch_updated() RETURNS TRIGGER AS $$ "
+                "BEGIN NEW.updated_at = NOW(); RETURN NEW; END; $$ LANGUAGE plpgsql"
+            ).error, {})
+        self.assertEqual(
+            self.client.query(
+                "DROP TRIGGER IF EXISTS tr_mig_u ON mig_t"
+            ).error, {})
+        self.assertEqual(
+            self.client.query(
+                "CREATE TRIGGER tr_mig_u BEFORE UPDATE ON mig_t "
+                "FOR EACH ROW EXECUTE FUNCTION touch_updated()"
+            ).error, {})
+        self.assertEqual(
+            self.client.query("ALTER TABLE mig_t DROP COLUMN extra").error, {})
+        # Non-RETURNING UPDATE must omit RowDescription so psycopg3 gets rowcount=1
+        self.client.query("INSERT INTO mig_t(tag) VALUES ('{}')")
+        upd = self.client.query("UPDATE mig_t SET tag = '{\"x\":1}' WHERE id = 1")
+        self.assertEqual(upd.tags, ["UPDATE 1"])
+        self.assertEqual(upd.columns, [])
+        # Materialized view + DISTINCT ON
+        self.assertEqual(
+            self.client.query(
+                "CREATE MATERIALIZED VIEW mv_mig AS "
+                "SELECT DISTINCT ON (id) id, tag FROM mig_t ORDER BY id DESC WITH DATA"
+            ).error, {})
+        self.assertEqual(
+            self.client.query("SELECT id FROM mv_mig").first_text(), "1")
+        self.assertEqual(
+            self.client.query("DROP MATERIALIZED VIEW IF EXISTS mv_mig").error, {})
+
     def test_pg_tables_minimal_view(self) -> None:
         self.client.query("CREATE TABLE demo(id INTEGER)")
         reply = self.client.query(

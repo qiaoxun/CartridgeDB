@@ -663,7 +663,6 @@ _UNSUPPORTED_HEADS = {
     "merge": "MERGE",
     "do": "DO 匿名块",
     "call": "CALL 存储过程",
-    "comment": "COMMENT ON",
     "grant": "GRANT",
     "revoke": "REVOKE",
     "reindex": "REINDEX",
@@ -681,7 +680,7 @@ _UNSUPPORTED_HEADS = {
 }
 
 _CREATE_UNSUPPORTED = {
-    "database", "user", "role", "extension", "function", "procedure",
+    "database", "user", "role", "extension", "procedure",
     "sequence", "type", "publication", "subscription", "server", "tablespace",
     "collation", "cast", "domain", "operator", "aggregate", "rule", "policy",
 }
@@ -1103,7 +1102,10 @@ def _rewrite_pg_casts(sql: str) -> str:
                 prefix = "".join(out)
                 before, operand = _pop_cast_operand(prefix)
                 if operand:
-                    out = [before, f"CAST({operand} AS {pg_type})"]
+                    if pg_type.lower() == "regtype":
+                        out = [before, f"pg_regtype_oid({operand})"]
+                    else:
+                        out = [before, f"CAST({operand} AS {pg_type})"]
                     index = after_type
                     continue
         out.append(char)
@@ -1163,6 +1165,42 @@ def _rewrite_any_array(sql: str) -> str:
         out.append(char)
         index += 1
     return "".join(out)
+
+
+def _rewrite_distinct_on(sql: str) -> str:
+    """Rewrite ``SELECT DISTINCT ON (keys) cols FROM rest [ORDER BY ord]`` using ROW_NUMBER()."""
+    if "distinct on" not in sql.lower():
+        return sql
+    match = re.search(
+        r"(?is)\bSELECT\s+DISTINCT\s+ON\s*\(([^()]+)\)\s+(.*?)\s+\bFROM\b\s+(.*)$",
+        sql)
+    if match is None:
+        return sql
+    prefix = sql[:match.start()]
+    keys = match.group(1).strip()
+    proj = match.group(2).strip()
+    tail = match.group(3).strip().rstrip(";")
+    order_pos = _find_top_keyword(tail, "order")
+    if order_pos >= 0:
+        from_part = tail[:order_pos].strip()
+        order_body = re.sub(r"(?is)^order\s+by\s+", "", tail[order_pos:].strip())
+        over_order = f"ORDER BY {order_body}"
+    else:
+        from_part = tail
+        over_order = f"ORDER BY {keys}"
+    # Derive outer column names from aliases or trailing identifier.
+    out_cols: list[str] = []
+    for item in _split_top_commas(proj):
+        alias_m = re.search(r"(?is)\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", item.strip())
+        if alias_m is not None:
+            out_cols.append(alias_m.group(1))
+        else:
+            out_cols.append(item.strip().split(".")[-1])
+    inner = (
+        f"SELECT {proj}, ROW_NUMBER() OVER (PARTITION BY {keys} {over_order}) AS _pgw_rn "
+        f"FROM {from_part}"
+    )
+    return f"{prefix}SELECT {', '.join(out_cols)} FROM ({inner}) AS _pgw_dn WHERE _pgw_rn = 1"
 
 
 def _rewrite_values_table_alias(sql: str) -> str:
@@ -2473,7 +2511,25 @@ class Session:
         self.settings["application_name"] = self.application_name
         self.settings["client_encoding"] = self.client_encoding
         self.settings["session_authorization"] = self.user
+        self._trigger_fn_cols: dict[str, str] = {}
         self.conn.create_function("pg_table_is_visible", 1, lambda _oid: 1)
+        self.conn.create_function("pg_advisory_unlock_all", 0, lambda: None)
+
+        def _regtype_oid(value):
+            if value is None:
+                return None
+            if isinstance(value, int):
+                return types.NAMES.get(value, str(value))
+            text = str(value).strip().strip('"').lower()
+            for oid, tname in types.NAMES.items():
+                if tname == text:
+                    return oid
+            # Match common aliases (e.g. 'integer' -> int4, 'boolean' -> bool)
+            matched = types.decl_to_type(text)[0]
+            return matched if matched and (matched != types.TEXT or text == "text") else None
+
+        self.conn.create_function("pg_regtype_oid", 1, _regtype_oid)
+        self.conn.create_function("to_regtype", 1, _regtype_oid)
         if options:
             for key, value in options.items():
                 self.settings[key.strip().lower()] = value
@@ -2562,6 +2618,10 @@ class Session:
         if kind == "deallocate":
             return Result(tag="DEALLOCATE ALL" if re.search(
                 r"(?is)\ball\b", clean) else "DEALLOCATE")
+        if re.fullmatch(r"(?is)close\s+all", clean):
+            return Result(tag="CLOSE CURSOR ALL")
+        if re.fullmatch(r"(?is)unlisten\s+\*", clean):
+            return Result(tag="UNLISTEN")
         if kind == "create" and re.match(r"(?is)^\s*create\s+schema\b", clean):
             return self._create_schema(clean)
         if (kind == "create" and re.match(
@@ -2569,6 +2629,14 @@ class Session:
             return self._create_or_replace_view(clean, params, param_oids)
         if kind == "ddl" and re.match(r"(?is)^\s*drop\s+schema\b", clean):
             return self._drop_schema(clean)
+        if first_keyword(clean) == "comment":
+            return Result(tag="COMMENT")
+        if kind == "create":
+            handled = self._maybe_trigger_or_fn(clean)
+            if handled is not None:
+                return handled
+        if kind == "ddl" and re.match(r"(?is)^\s*drop\s+trigger\b", clean):
+            return self._drop_trigger(clean)
         if kind == "unsupported":
             raise PgError(FEATURE_NOT_SUPPORTED,
                           "不支持 PRAGMA（SQLite 专有语法，PostgreSQL 没有）",
@@ -2830,6 +2898,65 @@ class Session:
 
     # ------------------------------------------------------------ 不支持清单
 
+    def _maybe_trigger_or_fn(self, sql: str) -> Result | None:
+        fn_match = re.match(
+            r"(?is)^\s*create\s+(?:or\s+replace\s+)?function\s+"
+            r"([A-Za-z_][A-Za-z0-9_.]*)\s*\(\s*\)\s+returns\s+trigger\b"
+            r"(.*)$", sql)
+        if fn_match is not None:
+            fn_name = fn_match.group(1).split(".")[-1].lower()
+            body = fn_match.group(2)
+            col_match = re.search(
+                r"(?is)\bNEW\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(?:NOW|CURRENT_TIMESTAMP)\s*\(\s*\)",
+                body)
+            if col_match is not None:
+                self._trigger_fn_cols[fn_name] = col_match.group(1)
+                return Result(tag="CREATE FUNCTION")
+            raise PgError(FEATURE_NOT_SUPPORTED,
+                          "仅支持简单的 updated_at 触发器函数（NEW.col = NOW()）")
+        if re.match(r"(?is)^\s*create\s+(?:or\s+replace\s+)?function\b", sql):
+            raise PgError(FEATURE_NOT_SUPPORTED, "不支持 CREATE FUNCTION")
+        trig_match = re.match(
+            r'(?is)^\s*create\s+trigger\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)'
+            r'\s+(?:before|after)\s+update\s+on\s+'
+            r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)'
+            r'\s+for\s+each\s+row\s+execute\s+(?:function|procedure)\s+'
+            r'([A-Za-z_][A-Za-z0-9_.]*)\s*\(\s*\)\s*$',
+            _clean_statement(sql))
+        if trig_match is not None:
+            t_name = trig_match.group(1)
+            raw_table = trig_match.group(2)
+            fn_name = trig_match.group(3).split(".")[-1].lower()
+            col = self._trigger_fn_cols.get(fn_name)
+            if col is not None:
+                sqlite_trig = (
+                    f"CREATE TRIGGER {t_name} AFTER UPDATE ON {raw_table} "
+                    f"FOR EACH ROW BEGIN "
+                    f"UPDATE {raw_table} SET {col} = CURRENT_TIMESTAMP "
+                    f"WHERE rowid = NEW.rowid; END"
+                )
+                try:
+                    self.conn.execute(sqlite_trig)
+                except sqlite3.Error as exc:
+                    raise _sqlite_error(exc) from None
+                return Result(tag="CREATE TRIGGER")
+        return None
+
+    def _drop_trigger(self, sql: str) -> Result:
+        drop_trig = re.match(
+            r'(?is)^\s*drop\s+trigger\s+(if\s+exists\s+)?'
+            r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)(?:\s+on\s+\S+)?\s*$',
+            _clean_statement(sql))
+        if drop_trig is None:
+            raise PgError(SYNTAX_ERROR, "DROP TRIGGER 语法错误")
+        if_exists = drop_trig.group(1) or ""
+        t_name = drop_trig.group(2)
+        try:
+            self.conn.execute(f"DROP TRIGGER {if_exists}{t_name}")
+        except sqlite3.Error as exc:
+            raise _sqlite_error(exc) from None
+        return Result(tag="DROP TRIGGER")
+
     def _reject_unsupported(self, sql: str, kind: str) -> None:
         head = first_keyword(sql)
         if head in _UNSUPPORTED_HEADS:
@@ -2854,6 +2981,29 @@ class Session:
 
     def _prepare(self, sql: str, params, probe_oids: list[int] | None = None
                  ) -> tuple[str, list[int]]:
+        # Rewrite DEFAULT NOW() before apply_compat freezes NOW() to a literal.
+        sql = re.sub(r"(?is)\bDEFAULT\s+NOW\s*\(\s*\)",
+                     "DEFAULT CURRENT_TIMESTAMP", sql)
+        # Materialized view & index method rewrites for SQLite.
+        mv_match = re.match(
+            r"(?is)^\s*CREATE\s+MATERIALIZED\s+VIEW\s+(IF\s+NOT\s+EXISTS\s+)?(\S+)\s+AS\s+(.*)$",
+            sql)
+        if mv_match is not None:
+            if_ne = mv_match.group(1) or ""
+            mv_name = mv_match.group(2)
+            body = re.sub(r"(?is)\s+WITH\s+(?:NO\s+)?DATA\s*;?\s*$", "",
+                          mv_match.group(3).strip())
+            sql = f"CREATE TABLE {if_ne}{mv_name} AS {body}"
+        elif re.match(r"(?is)^\s*DROP\s+MATERIALIZED\s+VIEW\b", sql):
+            sql = re.sub(r"(?is)^\s*DROP\s+MATERIALIZED\s+VIEW\b",
+                         "DROP TABLE", sql)
+        # Strip PostgreSQL index access methods (e.g. USING GIN/GIST/BTREE/HASH).
+        if re.match(r"(?is)^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\b", sql):
+            sql = re.sub(
+                r"(?is)\bUSING\s+(?:GIN|GIST|BTREE|HASH|BRIN|SPGIST)\b\s*",
+                "", sql)
+        # Rewrite SELECT DISTINCT ON (k) <proj> FROM <rest> [ORDER BY <ord>]
+        sql = _rewrite_distinct_on(sql)
         compat = apply_compat(sql, self)
         compat = _rewrite_pg_casts(compat)
         compat = _rewrite_any_array(compat)
@@ -2886,7 +3036,7 @@ class Session:
         implicit = self.tx_status == "I"
         if implicit:
             self.conn.execute("BEGIN IMMEDIATE")
-        columns: list[Column] = []
+        columns: list[Column] | None = None
         rows: list[tuple] = []
         try:
             cursor = self.conn.execute(exec_sql, values)
@@ -2910,6 +3060,80 @@ class Session:
 
     def _run_ddl(self, sql: str, params, param_oids) -> Result:
         exec_sql, order = self._prepare(sql, params)
+        # PostgreSQL ALTER TABLE forms SQLite cannot execute directly.
+        if re.match(r"(?is)^\s*ALTER\s+TABLE\s+", exec_sql):
+            if re.match(
+                r'(?is)^\s*ALTER\s+TABLE\s+\S+\s+ALTER\s+(?:COLUMN\s+)?\S+\s+'
+                r'(?:(?:SET\s+DATA\s+)?TYPE\b|(?:SET|DROP)\s+(?:NOT\s+NULL|DEFAULT)\b)',
+                exec_sql,
+            ):
+                return Result(tag="ALTER TABLE")
+            uq_match = re.match(
+                r'(?is)^\s*ALTER\s+TABLE\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)'
+                r'\s+ADD\s+CONSTRAINT\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)'
+                r'\s+UNIQUE\s*\(([^()]+)\)\s*$',
+                exec_sql,
+            )
+            if uq_match is not None:
+                raw_table, cname, cols = uq_match.group(1), uq_match.group(2), uq_match.group(3)
+                try:
+                    self.conn.execute(
+                        f"CREATE UNIQUE INDEX IF NOT EXISTS {cname} ON {raw_table} ({cols})")
+                except sqlite3.Error as exc:
+                    raise _sqlite_error(exc) from None
+                return Result(tag="ALTER TABLE")
+            if re.match(
+                r'(?is)^\s*ALTER\s+TABLE\s+\S+\s+ADD\s+CONSTRAINT\s+\S+\s+FOREIGN\s+KEY\b',
+                exec_sql,
+            ):
+                return Result(tag="ALTER TABLE")
+            drop_con = re.match(
+                r'(?is)^\s*ALTER\s+TABLE\s+\S+\s+DROP\s+CONSTRAINT\s+(?:IF\s+EXISTS\s+)?'
+                r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)\s*$',
+                exec_sql,
+            )
+            if drop_con is not None:
+                try:
+                    self.conn.execute(f"DROP INDEX IF EXISTS {drop_con.group(1)}")
+                except sqlite3.Error:
+                    pass
+                return Result(tag="ALTER TABLE")
+            # PostgreSQL automatically drops dependent indexes on DROP COLUMN;
+            # SQLite refuses unless we drop them first.
+            drop_col = re.match(
+                r'(?is)^\s*ALTER\s+TABLE\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)'
+                r'\s+DROP\s+(?:COLUMN\s+)?(IF\s+EXISTS\s+)?'
+                r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)\s*$',
+                exec_sql,
+            )
+            if drop_col is not None:
+                raw_table = drop_col.group(1)
+                table_name = (raw_table[1:-1].replace('""', '"')
+                              if raw_table.startswith('"') else raw_table)
+                raw_col = drop_col.group(3)
+                col_name = (raw_col[1:-1].replace('""', '"')
+                            if raw_col.startswith('"') else raw_col)
+                qtable = '"' + table_name.replace('"', '""') + '"'
+                try:
+                    for idx_row in self.conn.execute(f"PRAGMA index_list({qtable})").fetchall():
+                        idx_name = str(idx_row[1])
+                        origin = str(idx_row[3])
+                        if origin == "pk":
+                            continue
+                        qidx = '"' + idx_name.replace('"', '""') + '"'
+                        cols = [str(c[2]).lower() for c in self.conn.execute(f"PRAGMA index_info({qidx})")]
+                        if col_name.lower() in cols:
+                            self.conn.execute(f"DROP INDEX IF EXISTS {qidx}")
+                except sqlite3.Error:
+                    pass
+                if drop_col.group(2):
+                    existing = {
+                        str(row[1]).lower()
+                        for row in self.conn.execute(f"PRAGMA table_info({qtable})")
+                    }
+                    if col_name.lower() not in existing:
+                        return Result(tag="ALTER TABLE")
+                    exec_sql = f"ALTER TABLE {raw_table} DROP COLUMN {raw_col}"
         add_if_not_exists = re.match(
             r'(?is)^\s*ALTER\s+TABLE\s+("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)'
             r'\s+ADD\s+(?:COLUMN\s+)?IF\s+NOT\s+EXISTS\s+'

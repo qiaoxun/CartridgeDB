@@ -229,8 +229,28 @@ class PgWireMiddleware(Middleware):
                 "CREATE TABLE IF NOT EXISTS _pgwire_schemas("
                 "name TEXT PRIMARY KEY, created TEXT)")
             # 旧数据目录里的 pg_catalog 视图是静态的，启动时重建以包含模式
-            for view in ("pg_tables", "pg_class", "pg_namespace", "_pgwire_info_columns"):
+            for view in ("pg_tables", "pg_class", "pg_namespace",
+                         "pg_database", "pg_type", "_pgwire_info_columns"):
                 conn.execute(f"DROP VIEW IF EXISTS {view}")
+            type_selects = " UNION ALL ".join(
+                f"SELECT {oid} AS oid, '{tname}' AS typname, 11 AS typnamespace, "
+                f"{types.size_of(oid)} AS typlen, 'b' AS typtype, ',' AS typdelim, "
+                f"0 AS typarray, 0 AS typbasetype, 0 AS typnotnull, -1 AS typtypmod"
+                for oid, tname in sorted(types.NAMES.items())
+            )
+            conn.execute(f"CREATE VIEW pg_type AS {type_selects}")
+            db_names = (
+                list(self.databases) if self.databases is not None else [self.database]
+            )
+            db_selects = " UNION ALL ".join(
+                "SELECT "
+                + str(16384 + idx) + " AS oid, '"
+                + name.replace("'", "''") + "' AS datname, "
+                + "10 AS datdba, 6 AS encoding, 'en_US.UTF-8' AS datcollate, "
+                + "'en_US.UTF-8' AS datctype, 0 AS datistemplate, 1 AS datallowconn"
+                for idx, name in enumerate(db_names)
+            )
+            conn.execute(f"CREATE VIEW pg_database AS {db_selects}")
             conn.execute(
                 "CREATE VIEW _pgwire_info_columns AS "
                 "SELECT "
@@ -263,7 +283,7 @@ class PgWireMiddleware(Middleware):
                 "WHERE m.type IN ('table', 'view') "
                 "AND m.name NOT LIKE 'sqlite_%' "
                 "AND substr(m.name, 1, 8) <> '_pgwire_' "
-                "AND m.name NOT IN ('pg_tables', 'pg_class', 'pg_namespace')")
+                "AND m.name NOT IN ('pg_tables', 'pg_class', 'pg_namespace', 'pg_database', 'pg_type')")
             conn.execute(
                 "CREATE VIEW pg_tables AS "
                 "SELECT CASE WHEN instr(name, '.') > 0 "

@@ -106,7 +106,11 @@ class TypeMappingTest(unittest.TestCase):
         reply = self.client.collect()
         self.assertEqual(reply.errors, [])
         self.assertEqual(reply.columns[0].oid, 1114)
-        self.assertEqual(reply.rows[0][0], b"2024-01-02 03:04:05")
+        import datetime, struct
+        dt = datetime.datetime(2024, 1, 2, 3, 4, 5)
+        delta = dt - datetime.datetime(2000, 1, 1)
+        expected = struct.pack("!q", (delta.days * 86400 + delta.seconds) * 1_000_000)
+        self.assertEqual(reply.rows[0][0], expected)
 
     def test_bool_binary_roundtrip(self) -> None:
         self.client.query("CREATE TABLE flags(ok BOOLEAN)")
