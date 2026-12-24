@@ -161,8 +161,6 @@ class SimpleQueryTest(unittest.TestCase):
         cases = {
             "COPY s TO STDOUT": "0A000",
             "LISTEN channel": "0A000",
-            "SELECT id::text FROM s": "0A000",
-            "INSERT INTO s VALUES (1) RETURNING id": "0A000",
             "TRUNCATE s": "0A000",
             "PRAGMA journal_mode": "0A000",
             "DECLARE cur CURSOR FOR SELECT * FROM s": "0A000",
@@ -173,6 +171,68 @@ class SimpleQueryTest(unittest.TestCase):
                 reply = self.client.query(sql)
                 self.assertEqual(reply.error.get("C"), code, reply.error)
                 self.assertEqual(reply.ready, "I")
+
+    def test_pg_casts_any_array_and_table_is_visible(self) -> None:
+        self.client.query("CREATE TABLE s(id INTEGER, kind TEXT)")
+        self.client.query("INSERT INTO s VALUES (1, 'r'), (2, 'x')")
+        self.assertEqual(
+            self.client.query("SELECT id::text FROM s WHERE id = 1").first_text(), "1")
+        self.assertEqual(
+            self.client.query("SELECT '[]'::jsonb").first_text(), "[]")
+        self.assertEqual(
+            self.client.query(
+                "SELECT id FROM s WHERE kind = ANY (ARRAY['r'::VARCHAR, 'v'::VARCHAR])"
+            ).first_text(), "1")
+        self.assertEqual(
+            self.client.query("SELECT pg_catalog.pg_table_is_visible(1)").first_text(),
+            "1")
+
+    def test_alter_table_add_column_if_not_exists_with_jsonb_default(self) -> None:
+        self.client.query("CREATE TABLE cat(id INTEGER PRIMARY KEY)")
+        r1 = self.client.query(
+            "ALTER TABLE cat ADD COLUMN IF NOT EXISTS meta JSONB DEFAULT '[]'::jsonb")
+        self.assertEqual(r1.error, {})
+        # Repeated ADD COLUMN IF NOT EXISTS is a no-op.
+        r2 = self.client.query(
+            "ALTER TABLE cat ADD COLUMN IF NOT EXISTS meta JSONB DEFAULT '[]'::jsonb")
+        self.assertEqual(r2.error, {})
+        self.client.query("INSERT INTO cat(id) VALUES (1)")
+        self.assertEqual(
+            self.client.query("SELECT meta FROM cat WHERE id = 1").first_text(), "[]")
+
+    def test_insert_returning_and_param_cast_oid(self) -> None:
+        self.client.query("CREATE TABLE ret_t(id INTEGER PRIMARY KEY, n INTEGER)")
+        reply = self.client.query(
+            "INSERT INTO ret_t(n) VALUES (42) RETURNING id, n")
+        self.assertEqual(reply.error, {})
+        self.assertEqual(reply.rows, [[b"1", b"42"]])
+        from server.pgwire.sql import infer_param_types
+        oids = infer_param_types(
+            "SELECT * FROM (VALUES ($1::VARCHAR, $2::INTEGER, $3::JSONB)) AS t(a, b, c)",
+            self.server.middleware.db_paths and __import__("sqlite3").connect(":memory:"),
+            3,
+        )
+        self.assertEqual(oids, [1043, 23, 3802])
+
+    def test_insert_select_from_values_column_alias_list(self) -> None:
+        self.client.query("CREATE TABLE imp_t(id INTEGER PRIMARY KEY, name TEXT, cnt INTEGER)")
+        reply = self.client.query(
+            "INSERT INTO imp_t(name, cnt) "
+            "SELECT p0::VARCHAR, p1::INTEGER "
+            "FROM (VALUES ('a', 1, 0), ('b', 2, 1)) AS imp_sen(p0, p1, sen_counter) "
+            "ORDER BY sen_counter RETURNING id, name, cnt"
+        )
+        self.assertEqual(reply.error, {})
+        self.assertEqual(reply.rows, [[b"1", b"a", b"1"], [b"2", b"b", b"2"]])
+
+    def test_create_table_serial_primary_key_auto_increments(self) -> None:
+        r = self.client.query(
+            "CREATE TABLE ser_t (id SERIAL NOT NULL, name TEXT, PRIMARY KEY (id))")
+        self.assertEqual(r.error, {})
+        ins = self.client.query(
+            "INSERT INTO ser_t(name) VALUES ('first'), ('second') RETURNING id, name")
+        self.assertEqual(ins.error, {})
+        self.assertEqual(ins.rows, [[b"1", b"first"], [b"2", b"second"]])
 
     def test_pg_tables_minimal_view(self) -> None:
         self.client.query("CREATE TABLE demo(id INTEGER)")

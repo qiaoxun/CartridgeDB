@@ -86,5 +86,33 @@ services:
       start_period: 60s
     restart: unless-stopped
 
+  ootb-api:
+    image: universal-semantic-layer-ootb-api:latest
+    container_name: usl-sa-ootb-api
+    ports:
+      - "127.0.0.1:8002:8002"
+    environment:
+      DB_HOST: sqliteanything
+      DB_PORT: "5432"
+      DB_USER: ootb
+      DB_PASSWORD: ${OOTB_DB_PASSWORD}
+      DB_NAME: ootb_catalog
+    depends_on:
+      sqliteanything:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/api/v1/ootb/health')",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
 volumes:
   usl_storage_api_target:

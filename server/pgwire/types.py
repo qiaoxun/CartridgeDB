@@ -355,7 +355,9 @@ def format_binary(value, oid: int) -> bytes | None:
             return _FLOAT4_BIN.pack(float(value))
         if oid == FLOAT8:
             return _FLOAT8_BIN.pack(float(value))
-        if oid in (TEXT, VARCHAR, BPCHAR, NAME, CHAR, JSON, JSONB, UUID):
+        if oid == JSONB:
+            return b"\x01" + str(value).encode("utf-8")
+        if oid in (TEXT, VARCHAR, BPCHAR, NAME, CHAR, JSON, UUID):
             return str(value).encode("utf-8")
         if oid == BYTEA:
             if isinstance(value, (bytes, bytearray, memoryview)):

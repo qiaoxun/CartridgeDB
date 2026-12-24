@@ -119,6 +119,19 @@ class TypeMappingTest(unittest.TestCase):
         self.assertEqual(reply.columns[0].oid, 16)
         self.assertEqual(reply.texts(), [["t"]])
 
+    def test_jsonb_binary_includes_version_byte(self) -> None:
+        self.client.query("CREATE TABLE docs(payload JSONB)")
+        self.client.query("""INSERT INTO docs VALUES ('{"a":1}')""")
+        self.client.parse("", "SELECT payload FROM docs", [])
+        self.client.bind("", "", [], result_formats=[1])
+        self.client.describe("P", "")
+        self.client.execute("", 0)
+        self.client.sync()
+        reply = self.client.collect()
+        self.assertEqual(reply.errors, [])
+        self.assertEqual(reply.columns[0].oid, 3802)
+        self.assertEqual(reply.rows[0][0], b'\x01{"a":1}')
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -57,6 +57,7 @@ config = {
                     "enabled": True,
                     "port": 5432,
                     "database": "bi_semantic_dw",
+                    "max_message_size": 128 * 1024 * 1024,
                     "databases": [
                         "bi_semantic_dw",
                         "usl-web",
