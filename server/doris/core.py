@@ -555,7 +555,7 @@ class DorisHandler(Handler):
                 self._write(wire.build_column(
                     "?", wire.MYSQL_TYPE_VAR_STRING,
                     schema=self.session.database or ""))
-            if parameter_count:
+            if parameter_count and not (self.capabilities & wire.CLIENT_DEPRECATE_EOF):
                 self._write(wire.build_eof(
                     status=self._status_flags(), capabilities=self.capabilities))
             for name, type_code in zip(result.columns, result_types):
@@ -566,7 +566,7 @@ class DorisHandler(Handler):
                     flags=(wire.BINARY_FLAG | wire.BLOB_FLAG
                            if type_code == wire.MYSQL_TYPE_BLOB else 0),
                     schema=self.session.database or ""))
-            if result.columns:
+            if result.columns and not (self.capabilities & wire.CLIENT_DEPRECATE_EOF):
                 self._write(wire.build_eof(
                     status=self._status_flags(), capabilities=self.capabilities))
         except DorisError as exc:

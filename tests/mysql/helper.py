@@ -292,12 +292,12 @@ class MyClient:
         for _ in range(params):
             self.prepared_parameter_metadata.append(
                 _parse_column(self.io.read_packet()))
-        if params:
+        if params and not (self.capabilities & wire.CLIENT_DEPRECATE_EOF):
             self.io.read_packet()
         for _ in range(columns):
             self.prepared_result_metadata.append(
                 _parse_column(self.io.read_packet()))
-        if columns:
+        if columns and not (self.capabilities & wire.CLIENT_DEPRECATE_EOF):
             self.io.read_packet()
         return statement_id, params
 

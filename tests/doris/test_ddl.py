@@ -799,13 +799,18 @@ class DorisDdlTest(unittest.TestCase):
 
     def test_unique_key_rejects_nullable_and_complex_key_columns(self) -> None:
         for statement in (
-            "CREATE TABLE nullable_key (id INT, value VARCHAR(20)) UNIQUE KEY(id)",
+            "CREATE TABLE nullable_key (id INT NULL, value VARCHAR(20)) UNIQUE KEY(id)",
             "CREATE TABLE complex_key (id ARRAY<INT> NOT NULL) UNIQUE KEY(id)",
         ):
             with self.subTest(statement=statement):
                 with self.assertRaises(DorisError) as raised:
                     self.session.execute(statement)
                 self.assertEqual(raised.exception.code, 1235)
+        self.session.execute(
+            "CREATE TABLE implicit_not_null (id INT, value VARCHAR(20)) UNIQUE KEY(id)")
+        desc = self.session.execute("DESC implicit_not_null").rows
+        self.assertEqual(desc[0][2], "NO")
+        self.assertEqual(desc[1][2], "YES")
 
     def test_unique_key_rejects_repeated_key_columns(self) -> None:
         with self.assertRaises(DorisError) as raised:

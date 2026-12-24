@@ -1919,10 +1919,17 @@ def _create_table(session: DorisSession, statement: str, *,
            for name in key_columns):
         raise DorisError(f"复杂类型不能用作 {key_model} KEY 列", code=1235,
                          sqlstate="42000")
-    if (key_model == "UNIQUE"
-            and any(declared[name.casefold()]["nullable"] for name in key_columns)):
-        raise DorisError("UNIQUE KEY 列必须声明 NOT NULL", code=1235,
-                         sqlstate="42000")
+    if key_model == "UNIQUE":
+        explicit_null = _explicit_nullable_columns(column_text)
+        if any(name.casefold() in explicit_null for name in key_columns):
+            raise DorisError("UNIQUE KEY 列必须声明 NOT NULL", code=1235,
+                             sqlstate="42000")
+        key_set = {name.casefold() for name in key_columns}
+        for index, column in enumerate(columns):
+            if column["name"].casefold() in key_set and column["nullable"]:
+                column["nullable"] = False
+                if not column.get("auto_increment", False):
+                    definitions[index] += " NOT NULL"
     database = _selected_database(session, database)
     if database.casefold() == INFORMATION_SCHEMA:
         raise DorisError("information_schema 是只读系统数据库", code=1044,
@@ -2728,6 +2735,34 @@ def _savepoint(conn: sqlite3.Connection, name: str) -> Iterator[None]:
         raise
     else:
         conn.execute(f"RELEASE SAVEPOINT {name}")
+
+
+def _explicit_nullable_columns(text: str) -> set[str]:
+    """Return casefolded column names that explicitly declared NULL (outside DEFAULT)."""
+    result: set[str] = set()
+    for raw in _split_top_level(text):
+        part = raw.strip()
+        if not part:
+            continue
+        name, position = _read_identifier(part, 0)
+        rest = part[position:].strip()
+        match = re.match(
+            r"(?is)^([A-Za-z][A-Za-z0-9_]*(?:\s*<[^>]*>)?(?:\s*\([^()]*\))?)(.*)$",
+            rest)
+        if not match:
+            continue
+        suffix = match.group(2).strip()
+        _comment, suffix = _extract_column_comment(suffix)
+        tokens = _tokens(suffix)
+        for index, token in enumerate(tokens):
+            if token.kind == "word" and token.value.upper() == "DEFAULT":
+                break
+            if token.kind == "word" and token.value.upper() == "NULL":
+                if not (index > 0 and tokens[index - 1].kind == "word"
+                        and tokens[index - 1].value.upper() == "NOT"):
+                    result.add(name.casefold())
+                    break
+    return result
 
 
 def _parse_columns(text: str) -> tuple[list[ColumnMetadata], list[str]]:

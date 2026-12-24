@@ -452,8 +452,9 @@ class MySQLHandler(Handler):
         if params:
             for _ in range(params):
                 self._write(wire.build_column("?", wire.MYSQL_TYPE_VAR_STRING))
-            self._write(wire.build_eof(status=self._status(),
-                                       capabilities=self.capabilities))
+            if not (self.capabilities & wire.CLIENT_DEPRECATE_EOF):
+                self._write(wire.build_eof(status=self._status(),
+                                           capabilities=self.capabilities))
 
     def _handle_long_data(self, data: bytes) -> None:
         if len(data) < 6:
