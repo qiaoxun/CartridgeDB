@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from server.doris.session import DorisError, DorisSession
@@ -1331,7 +1332,7 @@ class DorisDdlTest(unittest.TestCase):
         self.session.execute(
             "CREATE TABLE staging (id INT) DUPLICATE KEY(id)")
         rejected = (
-            ("ALTER TABLE target REPLACE WITH TABLE staging PROPERTIES('swap'='True')",
+            ("ALTER TABLE target REPLACE WITH TABLE staging PROPERTIES('swap'='Maybe')",
              "swap"),
             ("ALTER TABLE target REPLACE WITH TABLE staging PROPERTIES('other'='False')",
              "属性"),
@@ -1516,6 +1517,171 @@ class DorisDdlTest(unittest.TestCase):
             "SELECT TABLE_COMMENT FROM information_schema.tables "
             "WHERE TABLE_SCHEMA='analytics' AND TABLE_NAME='dup_plain'").rows,
             [("dup",)])
+
+    def test_show_full_columns_and_fields_return_comment_and_type(self) -> None:
+        self.session.execute(
+            "CREATE TABLE documented ("
+            "id BIGINT NOT NULL COMMENT 'entity id', "
+            "label VARCHAR(64) DEFAULT 'x' COMMENT 'display label'"
+            ") UNIQUE KEY(id)")
+
+        for stmt in (
+            "SHOW FULL COLUMNS FROM documented",
+            "SHOW FULL FIELDS FROM analytics.documented",
+        ):
+            result = self.session.execute(stmt)
+            self.assertEqual(
+                result.columns,
+                ["Field", "Type", "Null", "Key", "Default", "Extra", "Comment"])
+            self.assertEqual(result.rows, [
+                ("id", "BIGINT", "NO", "true", None, "", "entity id"),
+                ("label", "VARCHAR(64)", "YES", "false", "'x'", "", "display label"),
+            ])
+
+    def test_replace_with_table_swap_true_swaps_data_metadata_constraints_and_auto(self) -> None:
+        self.session.execute(
+            "CREATE TABLE target ("
+            "id BIGINT NOT NULL AUTO_INCREMENT COMMENT 'old id', "
+            "code VARCHAR(20) NOT NULL"
+            ") DUPLICATE KEY(id) COMMENT 'old table'")
+        self.session.execute(
+            "ALTER TABLE target ADD CONSTRAINT uq_shared UNIQUE (code)")
+        self.session.execute("INSERT INTO target(code) VALUES ('t1'), ('t2')")
+
+        self.session.execute(
+            "CREATE TABLE staging ("
+            "id BIGINT NOT NULL AUTO_INCREMENT COMMENT 'new id', "
+            "code VARCHAR(32) NOT NULL, "
+            "note VARCHAR(40)"
+            ") UNIQUE KEY(id) COMMENT 'new table'")
+        self.session.execute(
+            "ALTER TABLE staging ADD CONSTRAINT uq_shared UNIQUE (code)")
+        self.session.execute(
+            "INSERT INTO staging(id, code, note) VALUES (10, 's1', 'hello')")
+
+        self.session.execute(
+            'ALTER TABLE analytics.target REPLACE WITH TABLE staging '
+            'PROPERTIES("swap" = "true")')
+
+        self.assertEqual(
+            self.session.execute("SELECT id, code, note FROM target").rows,
+            [(10, "s1", "hello")])
+        self.assertEqual(
+            self.session.execute("SELECT id, code FROM staging ORDER BY id").rows,
+            [(1, "t1"), (2, "t2")])
+
+        target_ddl = self.session.execute("SHOW CREATE TABLE target").rows[0][1]
+        staging_ddl = self.session.execute("SHOW CREATE TABLE staging").rows[0][1]
+        self.assertIn("\nUNIQUE KEY(`id`)", target_ddl)
+        self.assertIn("COMMENT 'new table'", target_ddl)
+        self.assertIn("\nDUPLICATE KEY(`id`)", staging_ddl)
+        self.assertIn("COMMENT 'old table'", staging_ddl)
+
+        self.assertEqual(
+            self.session.execute("SHOW FULL COLUMNS FROM target").rows[0][6],
+            "new id")
+        self.assertEqual(
+            self.session.execute("SHOW FULL COLUMNS FROM staging").rows[0][6],
+            "old id")
+
+        # AUTO_INCREMENT sequences and named UNIQUE constraints moved with their tables.
+        self.session.execute("INSERT INTO target(code, note) VALUES ('s2', 'next')")
+        self.session.execute("INSERT INTO staging(code) VALUES ('t3')")
+        self.assertEqual(
+            self.session.execute("SELECT id, code FROM target ORDER BY id").rows,
+            [(10, "s1"), (11, "s2")])
+        self.assertEqual(
+            self.session.execute("SELECT id, code FROM staging ORDER BY id").rows,
+            [(1, "t1"), (2, "t2"), (3, "t3")])
+        with self.assertRaises(DorisError) as dup_target:
+            self.session.execute("INSERT INTO target(code, note) VALUES ('s1', 'dup')")
+        self.assertEqual(dup_target.exception.code, 1062)
+        with self.assertRaises(DorisError) as dup_staging:
+            self.session.execute("INSERT INTO staging(code) VALUES ('t1')")
+        self.assertEqual(dup_staging.exception.code, 1062)
+
+    def test_replace_with_table_swap_true_rolls_back_on_failure(self) -> None:
+        self.session.execute(
+            "CREATE TABLE target (id INT NOT NULL, label VARCHAR(20)) DUPLICATE KEY(id)")
+        self.session.execute("INSERT INTO target VALUES (1, 'old')")
+        self.session.execute(
+            "CREATE TABLE staging (id INT NOT NULL, label VARCHAR(20)) UNIQUE KEY(id)")
+        self.session.execute("INSERT INTO staging VALUES (2, 'new')")
+
+        original = self.session.catalog.conn
+
+        def boom(*_args: object, **_kwargs: object) -> None:
+            raise sqlite3.OperationalError("injected swap failure")
+
+        with unittest.mock.patch.object(
+                self.session.catalog, "swap_tables", side_effect=boom):
+            with self.assertRaises(DorisError) as first_err:
+                self.session.execute(
+                    "ALTER TABLE target REPLACE WITH TABLE staging "
+                    "PROPERTIES('swap'='true')")
+        self.assertIn("injected swap failure", first_err.exception.message)
+
+        # Physical failure inside swap_physical also rolls back completely.
+        orig_swap = self.session.catalog.swap_tables
+
+        def fail_mid_swap(db: str, tgt: str, src: str, t_sql: str, s_sql: str,
+                          *, swap_physical) -> None:
+            def broken_physical(old_t: str, old_s: str, new_t: str, new_s: str) -> None:
+                swap_physical(old_t, old_s, new_t, new_s)
+                raise sqlite3.OperationalError("injected post-rename failure")
+            orig_swap(db, tgt, src, t_sql, s_sql, swap_physical=broken_physical)
+
+        with unittest.mock.patch.object(
+                self.session.catalog, "swap_tables", side_effect=fail_mid_swap):
+            with self.assertRaises(DorisError) as second_err:
+                self.session.execute(
+                    "ALTER TABLE target REPLACE WITH TABLE staging "
+                    "PROPERTIES('swap'='true')")
+        self.assertIn("injected post-rename failure", second_err.exception.message)
+
+        self.assertEqual(original, self.session.catalog.conn)
+        self.assertEqual(
+            self.session.execute("SELECT id, label FROM target").rows, [(1, "old")])
+        self.assertEqual(
+            self.session.execute("SELECT id, label FROM staging").rows, [(2, "new")])
+        self.assertIn(
+            "\nDUPLICATE KEY(`id`)",
+            self.session.execute("SHOW CREATE TABLE target").rows[0][1])
+        self.assertIn(
+            "\nUNIQUE KEY(`id`)",
+            self.session.execute("SHOW CREATE TABLE staging").rows[0][1])
+
+    def test_temp_table_drop_rename_flow_and_failure_cleanup(self) -> None:
+        self.session.execute(
+            "CREATE TABLE ff_target (entity_id VARCHAR(20), val INT) "
+            "DUPLICATE KEY(entity_id)")
+        self.session.execute("INSERT INTO ff_target VALUES ('e1', 1)")
+
+        # Simulated mid-insert failure leaves target intact and temp droppable.
+        self.session.execute(
+            "CREATE TABLE IF NOT EXISTS ff_target__tmp_fail "
+            "(entity_id VARCHAR(20), val INT) DUPLICATE KEY(entity_id)")
+        with self.assertRaises(DorisError):
+            self.session.execute(
+                "INSERT INTO ff_target__tmp_fail SELECT 1, 2, 3")
+        self.session.execute("DROP TABLE IF EXISTS ff_target__tmp_fail")
+        self.assertEqual(
+            self.session.execute("SELECT entity_id, val FROM ff_target").rows,
+            [("e1", 1)])
+
+        # Full 4-step USL flatten flow: CREATE tmp -> INSERT tmp -> DROP target -> RENAME.
+        self.session.execute(
+            "CREATE TABLE IF NOT EXISTS ff_target__tmp_ok "
+            "(entity_id VARCHAR(20), val INT) DUPLICATE KEY(entity_id)")
+        self.session.execute(
+            "INSERT INTO ff_target__tmp_ok SELECT 'e2', 42")
+        self.session.execute("DROP TABLE IF EXISTS ff_target")
+        self.session.execute("ALTER TABLE ff_target__tmp_ok RENAME ff_target")
+        self.assertEqual(
+            self.session.execute("SELECT entity_id, val FROM ff_target").rows,
+            [("e2", 42)])
+        self.assertIsNone(
+            self.session.catalog.table("analytics", "ff_target__tmp_ok"))
 
 
 if __name__ == "__main__":  # pragma: no cover

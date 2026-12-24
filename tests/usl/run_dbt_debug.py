@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -68,6 +69,23 @@ def _tcp_ready(port: int) -> bool:
             return True
     except OSError:
         return False
+
+
+def _git_status_porcelain(repo: Path) -> str | None:
+    if not repo.is_dir():
+        return None
+    result = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain", "--", "dw/dbt_project"],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout
 
 
 def _wait_ready(process: subprocess.Popen, port: int, log_path: Path) -> None:
@@ -213,6 +231,7 @@ def run(args: argparse.Namespace) -> int:
 
     port = args.port if args.port is not None else free_port()
     password = secrets.token_urlsafe(24)
+    before_status = _git_status_porcelain(usl_root)
     with tempfile.TemporaryDirectory(prefix="sqliteanything-usl-dbt-") as temp:
         temp_dir = Path(temp)
         data_dir = temp_dir / "data"
@@ -258,6 +277,32 @@ def run(args: argparse.Namespace) -> int:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+            if before_status is not None:
+                try:
+                    after_status = _git_status_porcelain(usl_root)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    print(f"USL git status check failed: {exc}", file=sys.stderr)
+                    return 1
+                if after_status is None:
+                    print(
+                        f"USL git status could not be re-read after check at {usl_root}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if after_status != before_status:
+                    diff = "".join(
+                        difflib.unified_diff(
+                            before_status.splitlines(keepends=True),
+                            after_status.splitlines(keepends=True),
+                            fromfile="before",
+                            tofile="after",
+                        )
+                    )
+                    print(
+                        f"USL git status changed during check at {usl_root}!\n{diff}",
+                        file=sys.stderr,
+                    )
+                    return 1
 
         output = result.stdout + result.stderr
         print(output, end="" if output.endswith("\n") else "\n")

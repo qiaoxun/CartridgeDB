@@ -788,7 +788,7 @@ def execute(session: DorisSession, statement: str, *,
         if re.match(r"(?is)^SHOW\s+(?:INDEX|INDEXES|KEYS)\b", text):
             return _show_indexes(session, text, max_rows=max_rows,
                                  max_bytes=max_bytes)
-        if re.match(r"(?is)^SHOW\s+(?:COLUMNS|FIELDS)\b", text):
+        if re.match(r"(?is)^SHOW\s+(?:FULL\s+)?(?:COLUMNS|FIELDS)\b", text):
             return _show_columns(session, text)
         if re.match(r"(?is)^SHOW\s+CREATE\s+TABLE\b", text):
             return _show_create_table(session, text)
@@ -1530,7 +1530,7 @@ def describe_table(session: DorisSession, statement: str,
 
 
 def _show_columns(session: DorisSession, statement: str) -> Result:
-    match = re.match(r"(?is)^(?:SHOW\s+(?:COLUMNS|FIELDS)\s+FROM|DESC(?:RIBE)?)\s+",
+    match = re.match(r"(?is)^(?:SHOW\s+(?:FULL\s+)?(?:COLUMNS|FIELDS)\s+FROM|DESC(?:RIBE)?)\s+",
                      statement)
     if not match:
         raise DorisError("DESC/SHOW COLUMNS 语法错误", code=1064, sqlstate="42000")
@@ -2432,10 +2432,13 @@ def _replace_table(session: DorisSession, database: str, table_name: str,
     properties: dict[str, str] = {}
     for item in _split_top_level(property_text):
         property_tokens = _tokens(item)
+        def _is_quoted_string(token: _Token) -> bool:
+            return token.kind == "string" or (
+                token.kind == "identifier" and item[token.start] == '"')
         if (len(property_tokens) != 3
-                or property_tokens[0].kind != "string"
+                or not _is_quoted_string(property_tokens[0])
                 or property_tokens[1].value != "="
-                or property_tokens[2].kind != "string"):
+                or not _is_quoted_string(property_tokens[2])):
             raise DorisError("REPLACE WITH TABLE 属性必须为字符串键值对",
                              code=1064, sqlstate="42000")
         key = property_tokens[0].value.casefold()
@@ -2449,20 +2452,51 @@ def _replace_table(session: DorisSession, database: str, table_name: str,
             f"REPLACE WITH TABLE 不支持属性：{', '.join(sorted(unknown))}",
             code=1235, sqlstate="42000")
     if "swap" not in properties:
-        raise DorisError("REPLACE WITH TABLE 必须指定 swap='False'",
+        raise DorisError("REPLACE WITH TABLE 必须指定 swap='true' 或 'false'",
                          code=1064, sqlstate="42000")
-    if properties["swap"].casefold() != "false":
-        raise DorisError("REPLACE WITH TABLE 仅支持 swap='False'",
+    swap_value = properties["swap"].casefold()
+    if swap_value not in {"false", "true"}:
+        raise DorisError("REPLACE WITH TABLE 的 swap 属性仅支持 'true' 或 'false'",
                          code=1235, sqlstate="42000")
+    swap = swap_value == "true"
 
     source = session.table_record(database, source_name)
     if source is None:
         raise DorisError(f"表不存在：{database}.{source_name}", code=1146,
                          sqlstate="42S02")
-    create_options = _create_table_option_segments(source["create_sql"])
-    create_sql = _render_create_sql(
+    source_options = _create_table_option_segments(source["create_sql"])
+    target_create_sql = _render_create_sql(
         table_name, source["columns"], source["key_columns"],
-        source["key_model"], create_options=create_options)
+        source["key_model"], create_options=source_options)
+
+    if swap:
+        target = session.table_record(database, table_name)
+        if target is None:
+            raise DorisError(f"表不存在：{database}.{table_name}", code=1146,
+                             sqlstate="42S02")
+        target_options = _create_table_option_segments(target["create_sql"])
+        source_create_sql = _render_create_sql(
+            source_name, target["columns"], target["key_columns"],
+            target["key_model"], create_options=target_options)
+
+        def swap_physical(old_target: str, old_source: str,
+                          new_target: str, new_source: str) -> None:
+            temp_physical = "_doris_swap_" + uuid.uuid4().hex
+            session.conn.execute(
+                f"ALTER TABLE {_quote(old_target)} RENAME TO {_quote(temp_physical)}")
+            session.conn.execute(
+                f"ALTER TABLE {_quote(old_source)} RENAME TO {_quote(new_target)}")
+            session.conn.execute(
+                f"ALTER TABLE {_quote(temp_physical)} RENAME TO {_quote(new_source)}")
+
+        try:
+            session.catalog.swap_tables(
+                database, table_name, source_name,
+                target_create_sql, source_create_sql,
+                swap_physical=swap_physical)
+        except CatalogError as exc:
+            raise DorisError(str(exc), code=1146, sqlstate="42S02") from None
+        return
 
     def replace_physical(old_physical: str, source_physical: str,
                          target_physical: str) -> None:
@@ -2472,7 +2506,7 @@ def _replace_table(session: DorisSession, database: str, table_name: str,
 
     try:
         session.catalog.replace_table(
-            database, table_name, source_name, create_sql,
+            database, table_name, source_name, target_create_sql,
             replace_physical=replace_physical)
     except CatalogError as exc:
         raise DorisError(str(exc), code=1146, sqlstate="42S02") from None

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import TypedDict
@@ -391,6 +392,90 @@ class Catalog:
             self.conn.execute(
                 "DELETE FROM _doris_catalog_tables WHERE database_name = ? AND name = ?",
                 (database, source_name))
+
+    def swap_tables(self, database: str, target_name: str, source_name: str,
+                    target_create_sql: str, source_create_sql: str, *,
+                    swap_physical: Callable[[str, str, str, str], None]) -> None:
+        """Atomically swap two tables' physical data and metadata within a database."""
+        with self._savepoint("doris_swap_tables"):
+            target = self.table(database, target_name)
+            if target is None:
+                raise CatalogError(f"表不存在：{database}.{target_name}")
+            source = self.table(database, source_name)
+            if source is None:
+                raise CatalogError(f"表不存在：{database}.{source_name}")
+            if target_name.casefold() == source_name.casefold():
+                raise CatalogError("source 与 target 必须是不同表")
+
+            target_physical = self._physical_name(database, target_name)
+            source_physical = self._physical_name(database, source_name)
+            swap_physical(
+                target["physical"], source["physical"],
+                target_physical, source_physical)
+
+            temp_physical = "_doris_swap_meta_" + uuid.uuid4().hex
+            target_columns_json = json.dumps(
+                source["columns"], ensure_ascii=False, separators=(",", ":"))
+            target_key_columns_json = json.dumps(
+                source["key_columns"], ensure_ascii=False, separators=(",", ":"))
+            source_columns_json = json.dumps(
+                target["columns"], ensure_ascii=False, separators=(",", ":"))
+            source_key_columns_json = json.dumps(
+                target["key_columns"], ensure_ascii=False, separators=(",", ":"))
+
+            self.conn.execute(
+                "UPDATE _doris_catalog_tables SET physical = ? "
+                "WHERE database_name = ? AND name = ?",
+                (temp_physical, database, target_name))
+            cursor = self.conn.execute(
+                "UPDATE _doris_catalog_tables SET physical = ?, columns_json = ?, "
+                "key_columns_json = ?, create_sql = ?, key_model = ? "
+                "WHERE database_name = ? AND name = ?",
+                (source_physical, source_columns_json, source_key_columns_json,
+                 source_create_sql, target["key_model"], database, source_name))
+            if cursor.rowcount != 1:
+                raise CatalogError(f"表不存在：{database}.{source_name}")
+            cursor = self.conn.execute(
+                "UPDATE _doris_catalog_tables SET physical = ?, columns_json = ?, "
+                "key_columns_json = ?, create_sql = ?, key_model = ? "
+                "WHERE database_name = ? AND name = ?",
+                (target_physical, target_columns_json, target_key_columns_json,
+                 target_create_sql, source["key_model"], database, target_name))
+            if cursor.rowcount != 1:
+                raise CatalogError(f"表不存在：{database}.{target_name}")
+
+            temp_constraint_table = "__swap_" + uuid.uuid4().hex
+            self.conn.execute(
+                "UPDATE _doris_catalog_constraints SET table_name = ? "
+                "WHERE database_name = ? AND table_name = ?",
+                (temp_constraint_table, database, target_name))
+            self.conn.execute(
+                "UPDATE _doris_catalog_constraints SET table_name = ? "
+                "WHERE database_name = ? AND table_name = ?",
+                (target_name, database, source_name))
+            self.conn.execute(
+                "UPDATE _doris_catalog_constraints SET table_name = ? "
+                "WHERE database_name = ? AND table_name = ?",
+                (source_name, database, temp_constraint_table))
+
+            target_auto = self.conn.execute(
+                "SELECT high_watermark FROM _doris_catalog_autoincrement "
+                "WHERE physical = ?", (target["physical"],)).fetchone()
+            source_auto = self.conn.execute(
+                "SELECT high_watermark FROM _doris_catalog_autoincrement "
+                "WHERE physical = ?", (source["physical"],)).fetchone()
+            self.conn.execute(
+                "DELETE FROM _doris_catalog_autoincrement "
+                "WHERE physical IN (?, ?)",
+                (target["physical"], source["physical"]))
+            if source_auto is not None:
+                self.conn.execute(
+                    "INSERT INTO _doris_catalog_autoincrement(physical, high_watermark) "
+                    "VALUES (?, ?)", (target_physical, int(source_auto[0])))
+            if target_auto is not None:
+                self.conn.execute(
+                    "INSERT INTO _doris_catalog_autoincrement(physical, high_watermark) "
+                    "VALUES (?, ?)", (source_physical, int(target_auto[0])))
 
     def drop_table(self, database: str, name: str, *,
                    if_exists: bool = False) -> str | None:

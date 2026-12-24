@@ -23,7 +23,7 @@
 - [ ] Add `realenv/usl/docker-compose.yml` for broader client/database flows using a read-only USL mount; the current runner is a one-off `docker run` harness.
 - [x] Add an isolated DorisCompat test config under a temporary directory; the smoke runner publishes no database port and uses a throwaway data directory.
 - [ ] Add representative USL SQL fixtures for every compatibility milestone.
-- [ ] Add automatic before/after verification that the external USL Git worktree is clean.
+- [x] Add automatic before/after verification that the external USL Git worktree is unchanged (`_git_status_porcelain` snapshot equality in `run_dbt_debug.py`, `run_storage_api_smoke.py`, and `run_dbt_ontology_smoke.py`, tolerating pre-existing unrelated modifications in the checkout).
 - [x] Add `tests/usl/run_dbt_debug.py`; it starts a temporary server, runs the unchanged dbt-Doris `debug` connection test, and ensures the temporary Docker container and local server are stopped.
 
 **Current smoke result:** dbt 1.10.18 / dbt-doris 1.0.0 on the unchanged DW image passed profile, project, and Doris connection checks. The image lacks Git, so the runner reports that dependency check as a warning only after the database connection marker succeeds. This tests adapter connectivity, not dbt compile/materialization or USL storage-api behavior.
@@ -126,8 +126,8 @@ Scope: key/AUTO_INCREMENT/named UNIQUE columns cannot be modified. Narrowing, cr
 
 - [x] Implement `ALTER TABLE old RENAME new` with logical and physical catalog updates.
 - [x] Preserve data, key model, metadata, and dependent local objects.
-- [ ] Support USL temporary-table build, drop-target, rename-to-target flow.
-- [ ] Add crash/failure cleanup and recovery tests.
+- [x] Support USL temporary-table build, drop-target, rename-to-target flow (`sql_gen.rs` `features/flatten` 4-step sequence) and `ALTER TABLE ... REPLACE WITH TABLE ... PROPERTIES('swap'='true')` (`schema_executor.rs:334`, atomically swapping physical tables, metadata, named `UNIQUE` constraints, and `AUTO_INCREMENT` high-water marks within a SQLite savepoint).
+- [x] Add crash/failure cleanup and recovery tests (temp-table mid-insert failure leaving target intact and temp droppable; mid-swap injected failure rollback test for `swap='true'` alongside existing `swap='false'` rollback coverage in §8.2).
 
 **Acceptance for Milestone 2:** USL `init.sql` and migrations run through all DDL/DML statements that have faithful local equivalents.
 
@@ -214,14 +214,15 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 
 ### 5.1 Expand metadata surfaces
 
-- [ ] Add remaining dbt-doris/mysql_async metadata tables and columns (catalogs and broader metadata discovery remain open).
+- [x] Add `SHOW FULL COLUMNS` / `SHOW FULL FIELDS` (used by USL `schema_executor.rs:222` for comment sync, returning `Field`, `Type`, `Null`, `Key`, `Default`, `Extra`, `Comment`).
+- [ ] Add remaining dbt-doris/mysql_async metadata tables and columns (catalogs and broader metadata discovery remain open; USL itself only queries `information_schema.tables` against Doris — other `information_schema.*` hits target PostgreSQL).
 - [x] Add the bounded local `information_schema.schemata`, `statistics`, `table_constraints`, and `key_column_usage` subset from logical databases/tables/columns, UNIQUE KEY models, named local UNIQUE constraints, and representable SQLite indexes.
 - [x] Expose `TABLE_COMMENT` from stored CREATE TABLE comments and `TABLE_OWNER` as NULL; cover a USL-shaped joined CTE query.
 - [x] Add synthetic empty `information_schema.views` and `information_schema.routines` populated only from functions registered by the current DorisSession.
 - [x] Add `SHOW INDEX/INDEXES/KEYS FROM [database.]table` with deterministic local index ordering; omit SQLite expression/partial indexes and private catalog objects.
 - [x] Add bounded `SHOW DATABASES LIKE`, `SHOW TABLES [FROM|IN db] LIKE`, `SHOW FULL TABLES`, and `SHOW TABLE STATUS`; LIKE uses `%`, `_`, and MySQL backslash escaping.
 - [x] Keep the expanded metadata snapshot within existing 100,000-row / 64-MiB limits, report uncounted `TABLE_ROWS` as NULL, and refresh after schema/table create, rename, constraint change, and drop.
-- [ ] Add other remaining `SHOW` variants and filters outside this bounded slice.
+- [ ] Add other remaining `SHOW` variants and filters outside this bounded slice. *(USL's Doris-facing `SHOW` usage — `SHOW DATABASES LIKE`, `SHOW TABLES FROM ... LIKE`, `SHOW BACKENDS`, `SHOW CREATE TABLE`, `SHOW [FULL] COLUMNS` — is now covered.)*
 - [x] Verify expanded local metadata remains synchronized after ALTER, CTAS, rename, and drop; CREATE VIEW remains unsupported and `information_schema.views` stays empty.
 
 **First-slice boundary:** `DUPLICATE KEY` is not presented as a unique index. Doris `UNIQUE KEY` is represented as a local `PRIMARY` metadata key, not as a claim about Doris physical indexes or distributed behavior. `information_schema.views` is a synthetic empty view. `information_schema.routines` lists functions registered by the current DorisSession without claiming routine bodies or signature metadata. Snapshot tests cover local catalog changes only; broader dbt metadata discovery remains open. These metadata slices landed in commits `83ab4a7`, `511e9ee`, and `c97c344`.
@@ -238,8 +239,8 @@ Attribution: [Apache Doris `murmur_hash3_64` function documentation](https://git
 ### 5.3 PostgreSQL JDBC catalog emulation
 
 - [x] Implement configured, allowlisted local JSONL snapshot metadata and three-part `catalog.schema.table` resolution for the unchanged `pg_salesforce.<UUID-like schema>.staging_department` form. The manifest retains a logical `database` snapshot namespace but it is not a live JDBC database.
-- [ ] Add a PostgreSQL source adapter without modifying USL; keep credentials out of logs.
-- [ ] Push down supported SELECTs or materialize bounded results locally with strict row/byte/time limits.
+- [x] Add a PostgreSQL source adapter without modifying USL; keep credentials out of logs. *(Implemented in Milestone 7.3 via stdlib PG v3 client `server/doris/pg_client.py` with in-memory redacted secrets.)*
+- [x] Push down supported SELECTs or materialize bounded results locally with strict row/byte/time limits. *(Implemented in Milestone 7.3: bounded read-only temp-table materialization capped at `100,000` rows / `64 MiB` / `30s`.)*
 - [x] Support bounded local snapshot reads for `pg_salesforce` source patterns: joins, parameters, CTE/set/window queries, metadata discovery, and explicit external-write rejection.
 - [x] Reject unsupported external writes and distributed pushdown explicitly. CSV and live JDBC remain unsupported.
 
@@ -330,12 +331,12 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 - [x] Treat an unchanged migration's duplicate `ALTER TABLE ... ADD COLUMN` as a no-op only when the case-insensitive name and normalized declared type, NULL state, DEFAULT, AUTO_INCREMENT flag, and COMMENT exactly match the stored DorisCompat column. Mismatches retain 1060; direct, protocol, transaction-rollback, and unsupported prepared-DDL behavior are covered without changing USL.
   - [x] Emit English `Column '<name>' already exists` (code `1060`, SQLState `42S21`) on duplicate non-equivalent `ADD COLUMN` (commit `25266b0`), matching unchanged USL `db.rs:228`.
 - [x] Build and run unchanged Rust `storage-api` against DorisCompat (`tests/usl/run_storage_api_smoke.py` passed: built from read-only mount, applied `init.sql` + migrations `0001`–`0009`, loaded metadata registry & policy cache revision 2, verified seeded `objectTypes` and `/.well-known/jwks.json` HTTP 503).
-- [x] Pass database bootstrap, `init.sql`, all migrations, metadata loading, basic CRUD, authz, PAT, and schema lifecycle live against unchanged `storage-api`. *(Fixed 2 real blockers: (1) omit `COM_STMT_PREPARE` EOF packets when `CLIENT_DEPRECATE_EOF` is negotiated, matching `mysql_async-0.34.2/src/queryable/stmt.rs:313-318`, fixing `Invalid catalog value in the column definition` and `packet out of order`; (2) promote omitted nullability on `UNIQUE KEY` columns to `NOT NULL` while still rejecting explicit `NULL`, matching Apache Doris and `canonical_create_table_ddl`. Verified live: JWKS 200, PAT issue/list/RS256 Bearer auth/rotate/revoke, authz policy put/list/evaluate/delete, schema create/get/evolve/`hasData`/409 non-empty delete/200 empty delete, object insert/load/search/aggregate/patch/delete. Note: full Rust crash-state `schema_recovery_test.rs` harness was not run.)*
+- [x] Pass database bootstrap, `init.sql`, all migrations, metadata loading, basic CRUD, authz, PAT, and schema lifecycle live against unchanged `storage-api`. *(Fixed 2 real blockers: (1) omit `COM_STMT_PREPARE` EOF packets when `CLIENT_DEPRECATE_EOF` is negotiated, matching `mysql_async-0.34.2/src/queryable/stmt.rs:313-318`, fixing `Invalid catalog value in the column definition` and `packet out of order`; (2) promote omitted nullability on `UNIQUE KEY` columns to `NOT NULL` while still rejecting explicit `NULL`, matching Apache Doris and `canonical_create_table_ddl`. Verified live: JWKS 200, PAT issue/list/RS256 Bearer auth/rotate/revoke, authz policy put/list/evaluate/delete, schema create/get/evolve/`hasData`/409 non-empty delete/200 empty delete, object insert/load/search/aggregate/patch/delete. Note: the inspected `schema_recovery_test.rs` harness uses an in-memory `FakeBackend` rather than Doris wire connections.)*
 
 ### 9.3 Unchanged dbt workflows
 
 - [x] Run pinned dbt-doris against representative unchanged USL projects (`tests/usl/run_dbt_ontology_smoke.py` passed: 20/20 models in `0.73s` + `--full-refresh` swap on `mg_a3c48d43_customer_matching` in `0.38s`; persisted row counts verified).
-- [ ] Pass PostgreSQL-catalog source reads, table models, Unique Key models, append, overwrite, windows, CTEs, and swaps. *(20/20 smoke + 26/26 earlier manual run verified; remaining 2 non-DorisCompat model mismatches documented under §5.2.)*
+- [ ] Pass PostgreSQL-catalog source reads, table models, Unique Key models, append, overwrite, windows, CTEs, and swaps. *(20/20 smoke + 26/26 earlier manual run verified; confirmed both remaining mismatches are bugs in unchanged USL SQL: `e80ce2d8_ontology_user_crnws5z5pxiyi9vzihz3u1b8.sql` selects `work_email` when the inner `UNION` aliases it to `email`, and `a3c48d43_gold_unified_sales_order.sql` joins `'silver_*_customer'` while `mg_a3c48d43_customer_stg_dtc.sql` emits `'dtc_customer'`.)*
 - [x] Accept `SET NAMES` and `SET CHARACTER SET` with lexically validated quoted/unquoted charset and optional COLLATE names as a compatibility no-op.
 - [x] Run unchanged USL `dbt debug --target doris` with the Dockerized DW image and a temporary local Doris service. Profile, project, and connection checks passed; the image's missing Git executable is an environment warning, not a Doris compatibility failure. The read-only USL checkout contained unrelated pre-existing modifications and was left untouched.
 

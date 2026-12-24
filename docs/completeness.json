@@ -309,7 +309,7 @@
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
       "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE/无参数 DESCRIBE 协议的本地 Doris 子集；支持 opt-in TLSv1.2+、可配置资源上限与单写者 1205 忙等待；支持 `mysql_async` 启动变量、完全等价的重复 ALTER ADD COLUMN 本地 no-op、UNIQUE KEY 默认 NOT NULL、`BUCKETS AUTO`、完整显式列列表（含重排）的 INSERT OVERWRITE、本地 JSONL 快照及只读 PostgreSQL v3 实时 external catalog（仅 stdlib、内存密钥、host 白名单）；提供有界 information_schema、loopback `memory_block` HTTP API（无 TLS，Auth-Token 保护）、确定性 `SABM1` BITMAP（`BITMAP_CONTAINS` 接受严格 ASCII 非负整数字符串，上限 100,000 项）及可选 loopback FE bootstrap/虚拟 backend；已实测通过未修改 USL `DorisSync`、`storage-api`（含高级工作流）和 `dbt-doris` 代表切片。",
-      "tests": 402,
+      "tests": 406,
       "parity": 1,
       "capabilities": [
         {
