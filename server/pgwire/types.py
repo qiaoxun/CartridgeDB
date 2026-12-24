@@ -276,6 +276,12 @@ def _bytea_hex(raw: bytes) -> str:
     return "\\x" + raw.hex()
 
 
+def _bool_value(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "f", "false", "n", "no", "off")
+    return bool(value)
+
+
 def format_text(value, oid: int) -> bytes | None:
     """把一个 SQLite 值编码成 PG 文本格式；``None`` 表示 SQL NULL。"""
     if value is None:
@@ -289,8 +295,7 @@ def format_text(value, oid: int) -> bytes | None:
             raw = str(value).encode("utf-8")
         return _bytea_hex(raw).encode("ascii")
     if oid == BOOL:
-        truth = bool(value)
-        return b"t" if truth else b"f"
+        return b"t" if _bool_value(value) else b"f"
     if oid in (FLOAT4, FLOAT8) and isinstance(value, (int, float)) \
             and not isinstance(value, bool):
         return _float_text(float(value)).encode("ascii")
@@ -344,7 +349,7 @@ def format_binary(value, oid: int) -> bytes | None:
         return None
     try:
         if oid == BOOL:
-            return _BOOL_BIN.pack(1 if value else 0)
+            return _BOOL_BIN.pack(1 if _bool_value(value) else 0)
         if oid == INT2:
             return _INT2_BIN.pack(int(value))
         if oid in (INT4, OID):
@@ -491,6 +496,28 @@ def _decode_binary(raw: bytes, oid: int):
         return text.decode("utf-8")
     if oid == NUMERIC:
         return _decode_numeric(raw)
+    if oid in (1009, 1015, 1007, 1016) and len(raw) >= 12:
+        # 1D PostgreSQL binary array: ndim, has_null, elem_oid, [len, lb], items...
+        ndim, _has_null, elem_oid = struct.unpack("!iii", raw[:12])
+        if ndim == 0:
+            return "[]"
+        if ndim == 1 and len(raw) >= 20:
+            count, _lb = struct.unpack("!ii", raw[12:20])
+            pos = 20
+            items = []
+            for _ in range(count):
+                if pos + 4 > len(raw):
+                    break
+                size = struct.unpack("!i", raw[pos:pos + 4])[0]
+                pos += 4
+                if size < 0:
+                    items.append(None)
+                else:
+                    chunk = raw[pos:pos + size]
+                    pos += size
+                    items.append(_decode_binary(chunk, elem_oid))
+            import json as _json
+            return _json.dumps(items)
     # 其余按文本处理（文档已登记）
     return raw.decode("utf-8")
 

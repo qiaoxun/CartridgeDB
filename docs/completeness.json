@@ -179,14 +179,14 @@
       "name": "pgwire",
       "label": "PostgreSQL (pgwire)",
       "status": "full",
-      "summary": "PostgreSQL 3.0 wire、单文件 SQLite、单库映射；表/行浏览与只读 SQL。",
-      "tests": 71,
+      "summary": "PostgreSQL 3.0 wire、SQLite（默认单库，支持 opt-in 多库/多用户路由）；已联调 SQLAlchemy/Alembic/psycopg2/psycopg3/asyncpg/Prisma 7 与 USL 全栈 5 个服务。",
+      "tests": 86,
       "parity": 32,
       "capabilities": [
         {
           "name": "PostgreSQL wire 3.0",
           "status": "full",
-          "note": "启动/简单查询/扩展查询"
+          "note": "启动/简单查询/扩展查询；支持 opt-in `databases`/`users` 与 `max_message_size`"
         },
         {
           "name": "表与行浏览",
@@ -199,14 +199,14 @@
           "note": "SELECT/PRAGMA/EXPLAIN；写语句拒绝"
         },
         {
-          "name": "DDL/DML",
+          "name": "DDL/DML 与 ORM 兼容",
           "status": "partial",
-          "note": "由 pgwire 协议层决定；控制台只读"
+          "note": "`::` 强转（含引号枚举类型）、`ANY(ARRAY)`/`= ANY($n)`、`RETURNING`（含 `UPDATE ... AS`）、`SERIAL` PK、多动作 `ALTER TABLE`、独立 `OFFSET`、`FOR UPDATE SKIP LOCKED`、`DELETE ... USING`、`information_schema.{tables,schemata,columns}`、`pg_database`/`pg_type`、1D 二进制数组解码与 JSONB/日期/UUID 二进制编码"
         }
       ],
       "gaps": [
-        "复杂 PostgreSQL 类型/扩展",
-        "多库/角色/权限",
+        "PL/pgSQL `DO $$` 匿名块、通用存储过程/函数与 deferred 约束触发器（明确报错，不静默假装成功）",
+        "真实 TLS、SCRAM/MD5 认证与分布式复制/行级并发写",
         "控制台写操作"
       ]
     },

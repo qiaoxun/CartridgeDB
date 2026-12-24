@@ -17,7 +17,7 @@
 | MongoDB | full | 464 | 33 | 38 命令；无多文档事务/Change Streams |
 | Elasticsearch | full | 402 | 26 | 52 路由；单节点，无 scroll/PIT/nested/geo |
 | Neo4j | full | 768 | 36 | Bolt 5.0 + Cypher 子集；无多库/集群/LOAD CSV |
-| PostgreSQL (pgwire) | full | 71 | 32 | wire 3.0 + 单库；支持模式/表/视图；控制台只读 SQL |
+| PostgreSQL (pgwire) | full | 86 | 32 | wire 3.0、opt-in 多库/多用户与 Prisma/SQLAlchemy/Alembic 常用语法子集；无 PL/pgSQL `DO`/TLS/复制；控制台只读 SQL |
 | MySQL 5.7 | partial | 56 | 21 | 5.7 native 认证、文本查询、SHOW/information_schema、预处理；无 SSL/复制/存储过程 |
 | MySQL 8.0 | partial | 56 | 21 | 8.0 caching_sha2、文本查询、SHOW/information_schema、预处理；无 SSL/复制/存储过程 |
 | Apache Doris (DorisCompat v1) | partial | 406 | — | 9030 MySQL text/COM_STMT（含无参数 DESCRIBE）子集、opt-in TLSv1.2+、可配置上限与单写者 1205、只读 JSONL 快照与 stdlib PG v3 实时 catalog、`BUCKETS AUTO`、完整列列表 INSERT OVERWRITE、`SHOW [FULL] COLUMNS|FIELDS`、原子 `REPLACE WITH TABLE ... PROPERTIES('swap'='true'|'false')`、loopback memory_block HTTP API、确定性 SABM1 BITMAP（100,000 项上限）；已通过未修改 USL `DorisSync`/`storage-api`/`dbt-doris` 代表切片；无真实 FE/BE 分布式语义 |

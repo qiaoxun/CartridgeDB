@@ -82,6 +82,19 @@ class TypeMappingTest(unittest.TestCase):
         reply = self.client.query("SELECT 1.0 AS a, 1.5 AS b, -2.25 AS c")
         self.assertEqual(reply.texts(), [["1", "1.5", "-2.25"]])
 
+    def test_bool_string_false_and_1d_binary_array_decode(self) -> None:
+        from server.pgwire import types
+        self.assertEqual(types.format_text("false", types.BOOL), b"f")
+        self.assertEqual(types.format_text("0", types.BOOL), b"f")
+        self.assertEqual(types.format_binary("false", types.BOOL), b"\x00")
+        self.assertEqual(types.format_binary("true", types.BOOL), b"\x01")
+        # 1D binary INT4[] = [10, 20]
+        import struct
+        arr = struct.pack(">iii", 1, 0, types.INT4) + struct.pack(">ii", 2, 1)
+        arr += struct.pack(">ii", 4, 10) + struct.pack(">ii", 4, 20)
+        decoded = types.decode_param(arr, 1007, 1)
+        self.assertEqual(decoded, "[10, 20]")
+
     def test_null_value(self) -> None:
         reply = self.client.query("SELECT NULL AS a")
         self.assertEqual(reply.columns[0].oid, 25)

@@ -319,6 +319,103 @@ class SimpleQueryTest(unittest.TestCase):
             'SELECT "id", "amount" FROM "public"."sync_demo"').texts()
         self.assertEqual(rows, [["1", "2.5"]])
 
+    def test_prisma_and_web_compat_primitives(self) -> None:
+        # information_schema.{tables,schemata}
+        self.client.query("CREATE TABLE prisma_t (id TEXT PRIMARY KEY, flag BOOLEAN)")
+        schemas = [r[0] for r in self.client.query(
+            "SELECT schema_name FROM information_schema.schemata").texts()]
+        self.assertIn("public", schemas)
+        tables = [r[0] for r in self.client.query(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = 'public'").texts()]
+        self.assertIn("prisma_t", tables)
+        # ENUM DDL no-ops
+        self.assertEqual(
+            self.client.query(
+                "CREATE TYPE \"DocState\" AS ENUM ('uploading', 'ready')").error, {})
+        self.assertEqual(
+            self.client.query(
+                "ALTER TYPE \"DocState\" ADD VALUE 'archived'").error, {})
+        # Advisory locks + hashtextextended return BOOL (oid 16)
+        lock_res = self.client.query(
+            "SELECT pg_try_advisory_lock(hashtextextended('ontology', 0)) AS locked")
+        self.assertEqual(lock_res.columns[0].oid, 16)
+        self.assertEqual(lock_res.first_text(), "t")
+        unlock_res = self.client.query(
+            "SELECT pg_advisory_unlock(hashtextextended('ontology', 0)) AS unlocked")
+        self.assertEqual(unlock_res.columns[0].oid, 16)
+        self.assertEqual(unlock_res.first_text(), "t")
+        # Multi-action ALTER TABLE splitting
+        self.assertEqual(
+            self.client.query(
+                "ALTER TABLE prisma_t ADD COLUMN state TEXT, ADD COLUMN note TEXT"
+            ).error, {})
+        # EXISTS(...) returns BOOL (oid 16)
+        ex = self.client.query("SELECT EXISTS (SELECT 1 FROM prisma_t)")
+        self.assertEqual(ex.columns[0].oid, 16)
+        # Standalone OFFSET without LIMIT
+        self.client.query(
+            "INSERT INTO prisma_t(id, flag, state) VALUES ('a', 'false', 'uploading')")
+        self.client.query(
+            "INSERT INTO prisma_t(id, flag, state) VALUES ('b', 'true', 'ready')")
+        off_rows = self.client.query(
+            "SELECT id, flag FROM prisma_t ORDER BY id OFFSET 1").texts()
+        self.assertEqual(off_rows, [["b", "t"]])
+        # String 'false' stored in BOOLEAN column formats as 'f' (not Python truthy 't')
+        flag_a = self.client.query(
+            "SELECT flag FROM prisma_t WHERE id = 'a'").first_text()
+        self.assertEqual(flag_a, "f")
+        # Qualified quoted cast + unaliased column name matches PG ("state")
+        cast_res = self.client.query(
+            'SELECT "public"."prisma_t"."state"::text FROM "public"."prisma_t" '
+            "WHERE \"state\" = 'uploading'::\"DocState\"")
+        self.assertEqual(cast_res.columns[0].name, "state")
+        self.assertEqual(cast_res.first_text(), "uploading")
+        # UPDATE ... AS alias ... FROM ... RETURNING alias.col + FOR UPDATE SKIP LOCKED
+        upd_res = self.client.query(
+            "WITH due AS (SELECT id FROM prisma_t WHERE state = 'uploading' "
+            "FOR UPDATE SKIP LOCKED LIMIT 1) "
+            "UPDATE prisma_t AS job SET note = 'claimed' FROM due "
+            "WHERE job.id = due.id RETURNING job.id, job.note")
+        self.assertEqual(upd_res.texts(), [["a", "claimed"]])
+        # DELETE ... AS alias USING cte
+        del_res = self.client.query(
+            "WITH stale AS (SELECT id FROM prisma_t WHERE state = 'uploading' "
+            "FOR UPDATE SKIP LOCKED LIMIT 1) "
+            "DELETE FROM prisma_t AS doc USING stale WHERE doc.id = stale.id")
+        self.assertEqual(del_res.tags, ["DELETE 1"])
+        self.assertEqual(
+            self.client.query("SELECT id FROM prisma_t").texts(), [["b"]])
+        # = ANY($1) with 1D binary TEXT[] array param
+        self.client.parse(
+            "", "SELECT id FROM prisma_t WHERE id = ANY($1)", [1009])
+        self.client.bind(
+            "", "",
+            [b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x19"
+             b"\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01b"],
+            param_formats=[1],
+        )
+        self.client.describe("P", "")
+        self.client.execute("", 0)
+        self.client.sync()
+        any_res = self.client.collect()
+        self.assertEqual(any_res.texts(), [["b"]])
+        # Describe/Execute quoted schema.table INSERT ... RETURNING
+        self.client.parse(
+            "",
+            'INSERT INTO "public"."prisma_t" ("id", "flag", "state") '
+            'VALUES ($1, $2, $3) RETURNING "public"."prisma_t"."id", '
+            '"public"."prisma_t"."flag", "public"."prisma_t"."state"::text',
+            [25, 0, 25],
+        )
+        self.client.bind("", "", [b"c", b"false", b"ready"])
+        self.client.describe("P", "")
+        self.client.execute("", 0)
+        self.client.sync()
+        ins = self.client.collect()
+        self.assertEqual([c.name for c in ins.columns], ["id", "flag", "state"])
+        self.assertEqual(ins.texts(), [["c", "f", "ready"]])
+
     def test_notice_for_commit_without_transaction(self) -> None:
         reply = self.client.query("COMMIT")
         self.assertEqual(reply.tags, ["COMMIT"])

@@ -28,8 +28,8 @@
 | 默认端口 | `5432`（`app.ini` 的 `[pgwire] port` 或命令行可改） |
 | 单库 | 所有客户端的 database 名都落到同一个 `pgwire.db`（差异见第 10 节） |
 | 控制台 | `#/pgwire`：表清单、列结构、前 100 行预览、只读 SQL 试跑 |
-| 用例 | **71 个进程内用例**（7 个文件，全部手写 PostgreSQL 报文） |
-| 已验证方式 | 原始 socket 逐条断言报文；psycopg 3.3.9 手动联调；psql/psycopg2/JDBC/SQLAlchemy 未安装 |
+| 用例 | **86 个进程内用例**（7 个文件，全部手写 PostgreSQL 报文） |
+| 已验证方式 | 原始 socket 逐条断言报文；psycopg 3.3.9、SQLAlchemy、Alembic、asyncpg、psycopg2 与 Prisma 7（`@prisma/adapter-pg` / Better Auth）通过 `realenv/usl/` 全栈 5 个服务联调；psql/JDBC 未安装 |
 
 **适合**：本地开发/CI 的 PostgreSQL 替身、跑单元测试与 SQLAlchemy/psycopg 迁移脚本、
 离线环境、把数据放在一个可拷走的 `.db` 里。
@@ -237,7 +237,7 @@ ErrorResponse `E` 至少包含：
 本机实际做过三层验证：
 
 1. 用原始 socket 按 PostgreSQL 文档逐字节构造报文（`tests/pgwire/helper.py`），
-   验证上表所有消息序列、SQLSTATE、OID 与文本格式（71 个用例，不依赖第三方库）；
+   验证上表所有消息序列、SQLSTATE、OID 与文本格式（86 个用例，不依赖第三方库）；
 2. 把 psql / psycopg / SQLAlchemy / JDBC 连接后常发的 24 条启动语句写成用例
    （`tests/pgwire/test_simple.py::STARTUP_QUERIES`），逐条断言不报错；
 3. 用本机已装的 **psycopg 3.3.9** 手动联调（只作验证，不写进测试依赖）：连接、

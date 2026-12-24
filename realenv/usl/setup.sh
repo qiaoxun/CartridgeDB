@@ -14,6 +14,8 @@ if [ ! -f .env ]; then
   DATA_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
   INTERNAL_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
   DATASOURCE_ENCRYPTION_KEY="$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+  BETTER_AUTH_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+  DOWNLOAD_TICKET_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
   cat > .env <<EOF
 USL_ROOT=/Users/joeyqiao/bot/projects/universal-semantic-layer
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
@@ -23,12 +25,16 @@ DORIS_PASSWORD=${DORIS_PASSWORD}
 DATA_TOKEN=${DATA_TOKEN}
 INTERNAL_SECRET=${INTERNAL_SECRET}
 DATASOURCE_ENCRYPTION_KEY=${DATASOURCE_ENCRYPTION_KEY}
+BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET}
+DOWNLOAD_TICKET_SECRET=${DOWNLOAD_TICKET_SECRET}
 EOF
   chmod 600 .env
   echo "Generated local dev .env"
 else
   grep -q '^INTERNAL_SECRET=' .env || echo "INTERNAL_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')" >> .env
   grep -q '^DATASOURCE_ENCRYPTION_KEY=' .env || echo "DATASOURCE_ENCRYPTION_KEY=$(python3 -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')" >> .env
+  grep -q '^BETTER_AUTH_SECRET=' .env || echo "BETTER_AUTH_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" >> .env
+  grep -q '^DOWNLOAD_TICKET_SECRET=' .env || echo "DOWNLOAD_TICKET_SECRET=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')" >> .env
 fi
 
 if [ ! -f pat_signing_key.pem ]; then

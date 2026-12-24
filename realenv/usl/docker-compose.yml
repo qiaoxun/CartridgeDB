@@ -228,6 +228,69 @@ services:
       start_period: 20s
     restart: unless-stopped
 
+  web-init:
+    image: universal-semantic-layer-web:latest
+    container_name: usl-sa-web-init
+    entrypoint: ["node", "/init/init_web.cjs"]
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@sqliteanything:5432/usl-web
+    volumes:
+      - ./init_web.cjs:/init/init_web.cjs:ro
+    depends_on:
+      sqliteanything:
+        condition: service_healthy
+    restart: "no"
+
+  web:
+    image: universal-semantic-layer-web:latest
+    container_name: usl-sa-web
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      NODE_ENV: development
+      HOST: "0.0.0.0"
+      PORT: "3000"
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@sqliteanything:5432/usl-web
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
+      BETTER_AUTH_URL: http://127.0.0.1:3000
+      DOWNLOAD_TICKET_SECRET: ${DOWNLOAD_TICKET_SECRET}
+      INTERNAL_SECRET: ${INTERNAL_SECRET}
+      DATA_TOKEN: ${DATA_TOKEN}
+      VITE_APP_NAME: Universal Semantic Layer
+      ETL_SERVICE_URL: http://etl-api:8000
+      DW_SERVICE_URL: http://dw-api:8001
+      OOTB_SERVICE_URL: http://ootb-api:8002
+      ONTOLOGY_API_URL: http://storage-api:8080
+      SEED_ONTOLOGY: "true"
+    depends_on:
+      sqliteanything:
+        condition: service_healthy
+      web-init:
+        condition: service_completed_successfully
+      storage-api:
+        condition: service_healthy
+      ootb-api:
+        condition: service_healthy
+      etl-api:
+        condition: service_healthy
+      dw-api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--no-verbose",
+          "--tries=1",
+          "--spider",
+          "http://127.0.0.1:3000/api/health",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 18
+      start_period: 20s
+    restart: unless-stopped
+
 volumes:
   usl_storage_api_target:
   usl_etl_workbooks:

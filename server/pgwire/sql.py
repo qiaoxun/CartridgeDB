@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import json
 import re
 import sqlite3
 import time
@@ -885,13 +887,22 @@ def rewrite_sql(sql: str, param_count: int | None = None,
         if (char.isalpha() or char in '_"') and (
                 index == 0 or not _is_ident_char(sql[index - 1])
                 and sql[index - 1] != "."):
-            if sql[index:index + len("information_schema.columns")].lower() == "information_schema.columns":
-                after = index + len("information_schema.columns")
-                if after >= length or not _is_ident_char(sql[after]):
-                    out.append("_pgwire_info_columns")
-                    index = after
-                    continue
-            replaced = False
+            for info_src, info_dst in (
+                ("information_schema.columns", "_pgwire_info_columns"),
+                ("information_schema.tables", "_pgwire_info_tables"),
+                ("information_schema.schemata", "_pgwire_info_schemata"),
+            ):
+                if sql[index:index + len(info_src)].lower() == info_src:
+                    after = index + len(info_src)
+                    if after >= length or not _is_ident_char(sql[after]):
+                        out.append(info_dst)
+                        index = after
+                        replaced = True
+                        break
+            else:
+                replaced = False
+            if replaced:
+                continue
             for prefix in ("pg_catalog.", "public."):
                 if sql[index:index + len(prefix)].lower() == prefix:
                     after = index + len(prefix)
@@ -1005,21 +1016,40 @@ def _pop_cast_operand(prefix: str) -> tuple[str, str]:
                             "then", "else", "case", "where", "select", "from"}:
                 start = fn_start
         return prefix[:start], prefix[start:end]
-    if last in ("'", '"'):
-        quote = last
+    if last == "'":
         pos = end - 2
         while pos >= 0:
-            if prefix[pos] == quote:
-                if pos > 0 and prefix[pos - 1] == quote:
+            if prefix[pos] == "'":
+                if pos > 0 and prefix[pos - 1] == "'":
                     pos -= 2
                     continue
                 return prefix[:pos], prefix[pos:end]
             pos -= 1
         return prefix[:end], ""
     start = end
-    while start > 0 and (_is_ident_char(prefix[start - 1])
-                         or prefix[start - 1] in ".$"):
-        start -= 1
+    while start > 0:
+        if prefix[start - 1] == '"':
+            pos = start - 2
+            while pos >= 0:
+                if prefix[pos] == '"':
+                    if pos > 0 and prefix[pos - 1] == '"':
+                        pos -= 2
+                        continue
+                    break
+                pos -= 1
+            if pos < 0:
+                return prefix[:end], ""
+            start = pos
+        else:
+            prev = start
+            while start > 0 and _is_ident_char(prefix[start - 1]):
+                start -= 1
+            if start == prev:
+                break
+        if start > 0 and prefix[start - 1] == ".":
+            start -= 1
+            continue
+        break
     return prefix[:start], prefix[start:end]
 
 
@@ -1041,7 +1071,11 @@ def _read_pg_cast_type(sql: str, start: int) -> tuple[str, int] | None:
                 pos = after
                 break
     if matched is None:
-        m = re.match(r'[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?', sql[pos:])
+        m = re.match(
+            r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)'
+            r'(?:\.(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*))?',
+            sql[pos:],
+        )
         if m is None:
             return None
         matched = m.group(0)
@@ -1518,11 +1552,11 @@ def param_indexes(sql: str) -> list[int]:
 
 #: 比较运算符（用于从 ``WHERE col = $1`` 推断参数类型）
 _COMPARE_RE_BEFORE = re.compile(
-    r"(?is)(?:^|[\s(,])[A-Za-z_][A-Za-z0-9_$]*"
-    r"(?:\.[A-Za-z_][A-Za-z0-9_$]*)?\s*(?:=|<>|!=|<=|>=|<|>|like|ilike)\s*$")
+    r'(?is)(?:^|[\s(,])(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+    r'(?:\.(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*))?\s*(?:=|<>|!=|<=|>=|<|>|like|ilike)\s*$')
 _COMPARE_RE_AFTER = re.compile(
-    r"(?is)^\s*(?:=|<>|!=|<=|>=|<|>)\s*"
-    r"([A-Za-z_][A-Za-z0-9_$]*)(?:\.[A-Za-z_][A-Za-z0-9_$]*)?\s*(?![\(])")
+    r'(?is)^\s*(?:=|<>|!=|<=|>=|<|>)\s*'
+    r'((?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)(?:\.(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*))?)\s*(?![\(])')
 
 
 def _column_oid(name: str, flat: dict[str, tuple[int, int, int]]) -> int:
@@ -1534,8 +1568,9 @@ def _insert_param_oid(sql: str, start: int,
                       flat: dict[str, tuple[int, int, int]]) -> int:
     """``INSERT INTO t(a,b) VALUES ($1,$2)``：按位置把参数映射到列类型。"""
     match = re.match(
-        r"(?is)^\s*insert\s+into\s+[A-Za-z_][\w$.\"]*\s*\(([^)]*)\)\s*"
-        r"values\s*\(([^)]*)\)", sql)
+        r'(?is)^\s*insert\s+into\s+'
+        r'(?:"(?:""|[^"])+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"(?:""|[^"])+"|[A-Za-z_][\w$]*))?'
+        r'\s*\(([^)]*)\)\s*values\s*\(([^)]*)\)', sql)
     if match is None:
         return 0
     columns = [_unquote_ident(part.strip()) for part in match.group(1).split(",")]
@@ -1558,6 +1593,17 @@ def _param_oid_from_context(sql: str, start: int, end: int,
     """根据参数出现的位置猜一个 PG 类型 OID；猜不出回 0（调用方按文本处理）。"""
     before = sql[:start]
     after = sql[end:]
+
+    # lhs = ANY ($1) -> array parameter OID (TEXT[] by default, INT4[]/INT8[] if int col)
+    any_match = re.search(
+        r'(?is)("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)\s*=\s*ANY\s*\(\s*$', before)
+    if any_match is not None:
+        col_oid = _column_oid(_unquote_ident(any_match.group(1).split(".")[-1]), flat)
+        if col_oid in (types.INT2, types.INT4):
+            return 1007
+        if col_oid == types.INT8:
+            return 1016
+        return 1009
 
     # $1::VARCHAR / $9::INTEGER / $7::JSONB
     pg_cast_match = re.match(r"\s*::\s*", after)
@@ -1586,11 +1632,12 @@ def _param_oid_from_context(sql: str, start: int, end: int,
         if oid:
             return oid
 
-    # WHERE col = $1 / $1 = col
+    # WHERE col = $1 / SET "col" = $1 / $1 = col
     if _COMPARE_RE_BEFORE.search(before):
         identifier = re.search(
-            r"(?is)([A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)?)"
-            r"\s*(?:=|<>|!=|<=|>=|<|>|like|ilike)\s*$", before)
+            r'(?is)((?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+            r'(?:\.(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*))?)'
+            r'\s*(?:=|<>|!=|<=|>=|<|>|like|ilike)\s*$', before)
         if identifier is not None:
             oid = _column_oid(identifier.group(1), flat)
             if oid:
@@ -2113,6 +2160,15 @@ def _infer_type(expr: str, flat: dict[str, tuple[int, int, int]],
             return types.value_type(value_hint)
         return types.TEXT, -1, -1
 
+    if re.match(r"(?is)^(?:not\s+)?exists\s*\(", text):
+        return types.BOOL, types.size_of(types.BOOL), -1
+
+    if "::" in text:
+        rewritten = _rewrite_pg_casts(text)
+        if rewritten != text:
+            text = rewritten
+            lower = text.lower()
+
     if lower.startswith("cast"):
         open_index = text.find("(")
         parsed = _call_args(text, open_index) if open_index >= 0 else None
@@ -2152,10 +2208,13 @@ def _infer_type(expr: str, flat: dict[str, tuple[int, int, int]],
     if lower in ("current_time", "localtime"):
         return types.TIME, types.size_of(types.TIME), -1
 
-    simple = re.fullmatch(r'(?is)"?([A-Za-z_][A-Za-z0-9_$]*)"?'
-                          r'(?:\.\s*"?([A-Za-z_][A-Za-z0-9_$]*)"?)?', text)
+    simple = re.fullmatch(
+        r'(?is)(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+        r'(?:\s*\.\s*(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)){0,2}',
+        text,
+    )
     if simple is not None:
-        column = (simple.group(2) or simple.group(1)).lower()
+        column = _unquote_ident(text.split(".")[-1]).lower()
         if column in flat:
             return flat[column]
         return types.TEXT, -1, -1
@@ -2209,6 +2268,8 @@ def _function_type(name: str, args: list[str],
     if name in ("pg_backend_pid", "pg_is_in_recovery", "pg_notify"):
         return integer if name != "pg_is_in_recovery" else (
             types.BOOL, types.size_of(types.BOOL), -1)
+    if name in ("pg_try_advisory_lock", "pg_advisory_unlock"):
+        return types.BOOL, types.size_of(types.BOOL), -1
     if name in ("json", "json_build_object", "json_build_array", "to_json",
                 "json_object", "json_array"):
         return types.JSON, -1, -1
@@ -2278,6 +2339,22 @@ def infer_columns(original: str, conn: sqlite3.Connection, description,
     names = [str(item[0]) if item[0] is not None else "" for item in (description or [])]
     if not names:
         return []
+    # PostgreSQL names an unaliased col::type / CAST(col AS type) after col,
+    # while SQLite exposes the whole CAST("t"."col"  AS TEXT) expression.
+    _cast_col_re = re.compile(
+        r'(?is)^CAST\s*\(\s*'
+        r'((?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+        r'(?:\s*\.\s*(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)){0,2})'
+        r'\s+AS\s+[^()]+\)$'
+    )
+    cleaned_names: list[str] = []
+    for n in names:
+        m = _cast_col_re.match(n.strip())
+        if m is not None:
+            cleaned_names.append(_unquote_ident(m.group(1).split(".")[-1]))
+        else:
+            cleaned_names.append(n)
+    names = cleaned_names
     parts = _split_select(original)
     ordered_tables, flat = _schema(conn, _tables_in(table_sql or original))
     rows = rows or []
@@ -2514,6 +2591,44 @@ class Session:
         self._trigger_fn_cols: dict[str, str] = {}
         self.conn.create_function("pg_table_is_visible", 1, lambda _oid: 1)
         self.conn.create_function("pg_advisory_unlock_all", 0, lambda: None)
+        self.conn.create_function("pg_advisory_lock", 1, lambda _k: None)
+        self.conn.create_function("pg_advisory_lock", 2, lambda _a, _b: None)
+        self.conn.create_function("pg_advisory_unlock", 1, lambda _k: 1)
+        self.conn.create_function("pg_advisory_unlock", 2, lambda _a, _b: 1)
+        self.conn.create_function("pg_try_advisory_lock", 1, lambda _k: 1)
+        self.conn.create_function("pg_try_advisory_lock", 2, lambda _a, _b: 1)
+
+        def _hashtextextended(value, seed=0):
+            data = "" if value is None else str(value)
+            seed_bytes = int(seed or 0).to_bytes(8, "little", signed=True)
+            digest = hashlib.blake2b(data.encode("utf-8"), digest_size=8, key=seed_bytes).digest()
+            return int.from_bytes(digest, "little", signed=True)
+
+        self.conn.create_function("hashtextextended", 2, _hashtextextended)
+
+        def _pg_eq_any(lhs, rhs):
+            if lhs is None or rhs is None:
+                return 0
+            raw = str(rhs).strip()
+            items: list[str]
+            if raw.startswith("{") and raw.endswith("}"):
+                inner = raw[1:-1].strip()
+                items = [
+                    part.strip().strip('"')
+                    for part in inner.split(",")
+                    if part.strip()
+                ] if inner else []
+            elif raw.startswith("[") and raw.endswith("]"):
+                try:
+                    parsed = json.loads(raw)
+                    items = [str(x) for x in parsed] if isinstance(parsed, list) else [raw]
+                except ValueError:
+                    items = [raw]
+            else:
+                items = [raw]
+            return 1 if str(lhs) in items else 0
+
+        self.conn.create_function("_pg_eq_any", 2, _pg_eq_any)
 
         def _regtype_oid(value):
             if value is None:
@@ -2632,9 +2747,13 @@ class Session:
         if first_keyword(clean) == "comment":
             return Result(tag="COMMENT")
         if kind == "create":
+            if re.match(r"(?is)^\s*create\s+type\s+\S+\s+as\s+enum\s*\(", clean):
+                return Result(tag="CREATE TYPE")
             handled = self._maybe_trigger_or_fn(clean)
             if handled is not None:
                 return handled
+        if kind == "ddl" and re.match(r"(?is)^\s*alter\s+type\s+\S+\s+add\s+value\b", clean):
+            return Result(tag="ALTER TYPE")
         if kind == "ddl" and re.match(r"(?is)^\s*drop\s+trigger\b", clean):
             return self._drop_trigger(clean)
         if kind == "unsupported":
@@ -3004,9 +3123,63 @@ class Session:
                 "", sql)
         # Rewrite SELECT DISTINCT ON (k) <proj> FROM <rest> [ORDER BY <ord>]
         sql = _rewrite_distinct_on(sql)
+        # SQLite requires LIMIT -1 before a standalone OFFSET clause (Prisma emits OFFSET $1).
+        if "offset" in sql.lower():
+            off_pos = _find_top_keyword(sql, "offset")
+            if off_pos >= 0 and _find_top_keyword(sql[:off_pos], "limit") < 0:
+                sql = sql[:off_pos] + "LIMIT -1 " + sql[off_pos:]
+        # Strip PostgreSQL row-level locking clauses (single-writer SQLite).
+        sql = re.sub(
+            r"(?is)\bFOR\s+UPDATE(?:\s+(?:SKIP\s+LOCKED|NOWAIT))?\b",
+            "",
+            sql,
+        )
+        # Rewrite PostgreSQL DELETE FROM t [AS a] USING u WHERE cond for SQLite.
+        del_using = re.search(
+            r'(?is)\bDELETE\s+FROM\s+((?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)'
+            r'(?:\s+(?:AS\s+)?(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*))?)'
+            r'\s+USING\s+(.*?)\s+WHERE\s+(.*)$',
+            sql,
+        )
+        if del_using is not None:
+            ret_pos = _find_top_keyword(del_using.group(3), "returning")
+            if ret_pos >= 0:
+                cond = del_using.group(3)[:ret_pos].strip()
+                ret_tail = " " + del_using.group(3)[ret_pos:].strip()
+            else:
+                cond = del_using.group(3).strip()
+                ret_tail = ""
+            sql = (
+                sql[:del_using.start()]
+                + f"DELETE FROM {del_using.group(1)} WHERE EXISTS "
+                + f"(SELECT 1 FROM {del_using.group(2).strip()} WHERE {cond})"
+                + ret_tail
+            )
+        # SQLite rejects table alias prefixes (e.g. job."id") inside UPDATE ... RETURNING.
+        upd_alias = re.search(
+            r'(?is)\bUPDATE\s+(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)'
+            r'\s+(?:AS\s+)?("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)\s+SET\b',
+            sql,
+        )
+        if upd_alias is not None:
+            ret_pos = _find_top_keyword(sql, "returning")
+            if ret_pos >= 0:
+                alias_raw = _unquote_ident(upd_alias.group(1))
+                ret_part = sql[ret_pos:]
+                ret_part = re.sub(
+                    r'(?i)(?:"' + re.escape(alias_raw) + r'"|\b' + re.escape(alias_raw) + r')\s*\.\s*',
+                    "",
+                    ret_part,
+                )
+                sql = sql[:ret_pos] + ret_part
         compat = apply_compat(sql, self)
         compat = _rewrite_pg_casts(compat)
         compat = _rewrite_any_array(compat)
+        compat = re.sub(
+            r'(?is)("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)\s*=\s*ANY\s*\(\s*(\$\d+)\s*\)',
+            r'_pg_eq_any(\1, \2)',
+            compat,
+        )
         compat = _rewrite_values_table_alias(compat)
         compat = _rewrite_serial_pk(compat)
         compat = normalize_casts(compat)
@@ -3039,14 +3212,19 @@ class Session:
         columns: list[Column] | None = None
         rows: list[tuple] = []
         try:
+            changes_before = self.conn.total_changes
             cursor = self.conn.execute(exec_sql, values)
             if cursor.description is not None:
                 rows = cursor.fetchall()
                 rowcount = len(rows)
                 columns = infer_columns(sql, self.conn, cursor.description, rows,
                                         param_oids, table_sql=exec_sql)
+            elif cursor.rowcount is not None and cursor.rowcount >= 0:
+                rowcount = cursor.rowcount
             else:
-                rowcount = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+                # SQLite returns rowcount == -1 for WITH ... DELETE/UPDATE;
+                # use total_changes delta so CommandComplete matches reality.
+                rowcount = max(0, self.conn.total_changes - changes_before)
             if implicit:
                 self.conn.execute("COMMIT")
         except sqlite3.Error as exc:
@@ -3060,6 +3238,40 @@ class Session:
 
     def _run_ddl(self, sql: str, params, param_oids) -> Result:
         exec_sql, order = self._prepare(sql, params)
+        # Split PostgreSQL multi-action ALTER TABLE t action1, action2, ... into
+        # individual SQLite ALTER TABLE statements (preserving single-statement atomicity).
+        alter_head = re.match(
+            r'(?is)^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?'
+            r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)\s+(.*)$',
+            exec_sql,
+        )
+        if alter_head is not None and not params:
+            raw_table = alter_head.group(1)
+            actions = [a.strip() for a in _split_top_commas(alter_head.group(2)) if a.strip()]
+            if len(actions) > 1 and all(
+                re.match(r"(?is)^(?:ADD|DROP|ALTER|RENAME)\b", a) for a in actions
+            ):
+                implicit = self.tx_status == "I"
+                if implicit:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for action in actions:
+                        self._run_ddl_single(
+                            f"ALTER TABLE {raw_table} {action}", (), [], manage_tx=False)
+                    if implicit:
+                        self.conn.execute("COMMIT")
+                except Exception:
+                    if implicit:
+                        try:
+                            self.conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    raise
+                return Result(tag="ALTER TABLE")
+        return self._run_ddl_single(exec_sql, params, order)
+
+    def _run_ddl_single(self, exec_sql: str, params, order: list[int],
+                        *, manage_tx: bool = True) -> Result:
         # PostgreSQL ALTER TABLE forms SQLite cannot execute directly.
         if re.match(r"(?is)^\s*ALTER\s+TABLE\s+", exec_sql):
             if re.match(
@@ -3157,7 +3369,7 @@ class Session:
                 return Result(tag="ALTER TABLE")
             exec_sql = f"ALTER TABLE {raw_table} ADD COLUMN {raw_col} {rest}"
         values = [params[position - 1] for position in order]
-        implicit = self.tx_status == "I"
+        implicit = manage_tx and self.tx_status == "I"
         if implicit:
             self.conn.execute("BEGIN IMMEDIATE")
         try:
@@ -3171,7 +3383,7 @@ class Session:
                 except sqlite3.Error:
                     pass
             raise _sqlite_error(exc) from None
-        return Result(tag=_ddl_tag(sql))
+        return Result(tag=_ddl_tag(exec_sql))
 
     def _run_maintenance(self, sql: str) -> Result:
         head = first_keyword(sql)
@@ -3224,7 +3436,8 @@ class Session:
                 ret_expr = clean[ret_pos + len("returning"):].strip()
                 target_match = re.match(
                     r'(?is)^\s*(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+'
-                    r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)',
+                    r'((?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*)'
+                    r'(?:\s*\.\s*(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_$]*))?)',
                     clean,
                 )
                 if target_match is not None and ret_expr:

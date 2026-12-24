@@ -230,8 +230,34 @@ class PgWireMiddleware(Middleware):
                 "name TEXT PRIMARY KEY, created TEXT)")
             # 旧数据目录里的 pg_catalog 视图是静态的，启动时重建以包含模式
             for view in ("pg_tables", "pg_class", "pg_namespace",
-                         "pg_database", "pg_type", "_pgwire_info_columns"):
+                         "pg_database", "pg_type", "_pgwire_info_columns",
+                         "_pgwire_info_schemata", "_pgwire_info_tables"):
                 conn.execute(f"DROP VIEW IF EXISTS {view}")
+            conn.execute(
+                "CREATE VIEW _pgwire_info_schemata AS "
+                "SELECT CAST('pg_catalog' AS TEXT) AS catalog_name, "
+                "CAST('public' AS TEXT) AS schema_name, "
+                "CAST('postgres' AS TEXT) AS schema_owner "
+                "UNION ALL SELECT CAST('pg_catalog' AS TEXT), "
+                "CAST('pg_catalog' AS TEXT), CAST('postgres' AS TEXT) "
+                "UNION ALL SELECT CAST('pg_catalog' AS TEXT), "
+                "CAST(name AS TEXT), CAST('postgres' AS TEXT) FROM _pgwire_schemas")
+            conn.execute(
+                "CREATE VIEW _pgwire_info_tables AS "
+                "SELECT "
+                "CAST(CASE WHEN instr(m.name, '.') > 0 "
+                "THEN substr(m.name, 1, instr(m.name, '.') - 1) ELSE 'public' END AS TEXT) "
+                "AS table_schema, "
+                "CAST(CASE WHEN instr(m.name, '.') > 0 "
+                "THEN substr(m.name, instr(m.name, '.') + 1) ELSE m.name END AS TEXT) "
+                "AS table_name, "
+                "CAST(CASE m.type WHEN 'table' THEN 'BASE TABLE' ELSE 'VIEW' END AS TEXT) "
+                "AS table_type "
+                "FROM sqlite_master AS m "
+                "WHERE m.type IN ('table', 'view') "
+                "AND m.name NOT LIKE 'sqlite_%' "
+                "AND substr(m.name, 1, 8) <> '_pgwire_' "
+                "AND m.name NOT IN ('pg_tables', 'pg_class', 'pg_namespace', 'pg_database', 'pg_type')")
             type_selects = " UNION ALL ".join(
                 f"SELECT {oid} AS oid, '{tname}' AS typname, 11 AS typnamespace, "
                 f"{types.size_of(oid)} AS typlen, 'b' AS typtype, ',' AS typdelim, "
