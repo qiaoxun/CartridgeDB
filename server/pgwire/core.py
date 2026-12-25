@@ -404,7 +404,9 @@ class PgWireMiddleware(Middleware):
                 "WHEN 'TIMESTAMP' THEN 'timestamp without time zone' "
                 "ELSE lower(COALESCE(NULLIF(p.type, ''), 'text')) END AS TEXT) AS data_type, "
                 "CAST(CASE WHEN p.\"notnull\" = 1 THEN 'NO' ELSE 'YES' END AS TEXT) AS is_nullable, "
-                "CAST(p.dflt_value AS TEXT) AS column_default "
+                "CAST(p.dflt_value AS TEXT) AS column_default, "
+                "CAST(NULL AS INTEGER) AS numeric_precision, "
+                "CAST(NULL AS INTEGER) AS numeric_scale "
                 "FROM sqlite_master AS m "
                 "JOIN pragma_table_info(m.name) AS p "
                 "WHERE m.type IN ('table', 'view') "
@@ -522,6 +524,125 @@ class _Portal:
         self.done = False
 
 
+_COPY_STDIN_RE = re.compile(
+    r'(?is)^\s*COPY\s+'
+    r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)(?:\.\s*'
+    r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*))?'
+    r'(?:\s*\(([^()]*)\))?\s+FROM\s+STDIN\s*;?\s*$'
+)
+
+
+def _sqlite_table_name(table_sql: str) -> str:
+    """把 ``"a"."b"`` / ``a.b`` 形式的限定名换成 SQLite 实际表名 ``"a.b"``。
+
+    sa 把带 schema 的表存成点号相连的单个表名；COPY 的行写入绕过
+    _prepare 的限定名解析，需要自己换名。
+    """
+    m = re.fullmatch(
+        r'(?is)\s*("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)\.\s*'
+        r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)\s*',
+        table_sql)
+    if m is None:
+        return table_sql.strip()
+
+    def _unq(part: str) -> str:
+        part = part.strip()
+        if part.startswith('"') and part.endswith('"'):
+            return part[1:-1].replace('""', '"')
+        return part
+
+    return '"' + _unq(m.group(1)) + "." + _unq(m.group(2)) + '"'
+
+
+class _CopyInState:
+    """COPY FROM STDIN 进行中的状态（目标表、目标列、已缓冲的文本数据）。
+
+    simple=True 表示客户端走简单查询协议：CopyDone 之后由服务端补发
+    ReadyForQuery（扩展协议则等客户端的 Sync）。
+    """
+
+    __slots__ = ("table_sql", "columns", "buffer", "simple")
+
+    def __init__(self, table_sql: str, columns: list[str],
+                 simple: bool = False) -> None:
+        self.table_sql = table_sql
+        self.columns = columns
+        self.buffer = bytearray()
+        self.simple = simple
+
+
+def _parse_copy_text(data: bytes) -> list[list[str | None]]:
+    r"""解析 PG COPY 文本格式：\t 分列，\n 分行，\N 为 NULL。
+
+    转义：\\ → \，\b\f\n\r\t\v 为对应控制字符，\NNN 八进制。
+    """
+    rows: list[list[str | None]] = []
+    fields: list[str | None] = []
+    field = bytearray()
+    is_null = False
+    index = 0
+    length = len(data)
+
+    def close_field() -> None:
+        nonlocal field, is_null
+        if is_null and not field:
+            fields.append(None)
+        else:
+            fields.append(field.decode("utf-8"))
+        field = bytearray()
+        is_null = False
+
+    while index < length:
+        char = data[index]
+        if char == 0x5C:  # 反斜杠转义
+            index += 1
+            if index >= length:
+                break
+            esc = data[index]
+            if esc == 0x4E and not field and not is_null:  # \N → NULL 字段
+                is_null = True
+                index += 1
+                continue
+            simple = {0x62: 8, 0x66: 12, 0x6E: 10, 0x72: 13,
+                      0x74: 9, 0x76: 11, 0x5C: 0x5C}
+            if esc in simple:
+                field.append(simple[esc])
+                index += 1
+                continue
+            if 0x30 <= esc <= 0x37:  # 八进制 \NNN
+                value = esc - 0x30
+                for _ in range(2):
+                    if (index + 1 < length and 0x30 <= data[index + 1] <= 0x37):
+                        index += 1
+                        value = value * 8 + (data[index] - 0x30)
+                    else:
+                        break
+                field.append(value)
+                index += 1
+                continue
+            # 未知转义按字面量
+            field.append(esc)
+            index += 1
+            continue
+        if char == 0x09:  # \t 列分隔
+            close_field()
+            index += 1
+            continue
+        if char == 0x0A:  # \n 行分隔
+            close_field()
+            rows.append(fields)
+            fields = []
+            index += 1
+            continue
+        field.append(char)
+        index += 1
+    if fields or field or is_null:
+        # 末尾没有换行的残行（客户端未按行发送）
+        close_field()
+        rows.append(fields)
+    return rows
+
+
 class PgWireHandler(Handler):
     """一条 PostgreSQL 客户端连接。"""
 
@@ -540,6 +661,7 @@ class PgWireHandler(Handler):
         self.statements: dict[str, _Statement] = {}
         self.portals: dict[str, _Portal] = {}
         self.skip_until_sync = False
+        self.copy_in: _CopyInState | None = None
         self._out = bytearray()
         self._fatal_sent = False
 
@@ -672,7 +794,7 @@ class PgWireHandler(Handler):
         try:
             conn = sqlite3.connect(db_path, isolation_level=None,
                                    check_same_thread=False)
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
@@ -832,6 +954,8 @@ class PgWireHandler(Handler):
             raise PgError("0A000", "不支持 FunctionCall（快速函数调用）",
                           severity="FATAL")
         if mtype in (b"d", b"c", b"f"):
+            if self.copy_in is not None:
+                return self._handle_copy_data(mtype, payload)
             raise PgError("0A000", "不支持 COPY 数据消息", severity="FATAL")
         raise PgError(PROTOCOL_VIOLATION,
                       f"未知的前端消息类型：{mtype!r}", severity="FATAL")
@@ -856,6 +980,13 @@ class PgWireHandler(Handler):
             return
         for statement in statements:
             try:
+                if self.session is not None and _COPY_STDIN_RE.match(statement):
+                    # 简单查询协议的 COPY FROM STDIN（psycopg copy 默认走这里）。
+                    # CopyInResponse 之后立即交还循环：后续 d/c 报文由
+                    # _dispatch 的 COPY 分支处理，末尾的 ReadyForQuery 不发。
+                    self._begin_copy_in(statement, None, simple=True)
+                    self._flush()
+                    return
                 result = self.session.execute(statement)
             except PgError as exc:
                 self.session.record_error()
@@ -948,6 +1079,11 @@ class PgWireHandler(Handler):
                 raise PgError("26000", f"预处理语句不存在：{name!r}")
             oids = [oid if oid > 0 else types.TEXT for oid in statement.oids]
             self._write(wire.parameter_description(oids))
+            if _COPY_STDIN_RE.match(statement.sql):
+                # COPY FROM STDIN 没有结果集：回 NoData，让客户端继续 Bind/Execute
+                # 进入 COPY IN 子协议（session.classify 会把 copy 判为不支持）
+                self._write(wire.no_data())
+                return
             columns = self.session.describe(statement.sql, statement.oids)
             if columns is None:
                 self._write(wire.no_data())
@@ -960,6 +1096,9 @@ class PgWireHandler(Handler):
         if portal is None:
             raise PgError("34000", f"门户不存在：{name!r}")
         if portal.columns is None:
+            if _COPY_STDIN_RE.match(portal.statement.sql):
+                self._write(wire.no_data())
+                return
             portal.columns = self.session.describe(
                 portal.statement.sql, portal.statement.oids)
         if portal.columns is None:
@@ -980,6 +1119,13 @@ class PgWireHandler(Handler):
         if portal is None:
             raise PgError("34000", f"门户不存在：{name!r}")
         if portal.result is None and not portal.done:
+            copy_match = _COPY_STDIN_RE.match(portal.statement.sql)
+            if copy_match is not None:
+                if portal.values:
+                    raise PgError("0A000",
+                                  "COPY FROM STDIN 不支持参数（psycopg 文本 COPY 不带参数）")
+                self._start_copy_in(portal, copy_match)
+                return
             portal.result = self.session.execute(
                 portal.statement.sql, portal.values, portal.statement.oids)
         result = portal.result
@@ -1037,6 +1183,85 @@ class PgWireHandler(Handler):
             return list(codes)
         raise PgError(PROTOCOL_VIOLATION,
                       f"结果格式码数量 {len(codes)} 与列数 {count} 不一致")
+
+    # ------------------------------------------------------------ COPY IN
+
+    def _start_copy_in(self, portal: _Portal, match: re.Match) -> None:
+        """响应 ``COPY ... FROM STDIN``：回 CopyInResponse，切换到 COPY IN 模式。"""
+        self._begin_copy_in(portal.statement.sql, match.group(1), simple=False)
+        portal.done = True
+
+    def _begin_copy_in(self, sql: str, columns_sql: str | None,
+                       *, simple: bool) -> None:
+        """解析 COPY 目标表/列，写 CopyInResponse，进入 COPY IN 子协议。"""
+        name_match = re.match(
+            r'(?is)^\s*COPY\s+'
+            r'((?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)(?:\.\s*'
+            r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*))?)',
+            sql)
+        if name_match is None:
+            raise PgError(INTERNAL_ERROR, "COPY 语句解析失败")
+        # 目标表名保留限定形式，只换成 SQLite 的点号实际表名
+        table_sql = _sqlite_table_name(name_match.group(1))
+        if columns_sql:
+            columns = [
+                part.strip().strip('"').replace('""', '"')
+                for part in columns_sql.split(",") if part.strip()
+            ]
+        else:
+            columns = [
+                row[1]
+                for row in self.session.conn.execute(
+                    f"PRAGMA table_info({table_sql})").fetchall()
+            ]
+            if not columns:
+                raise PgError("42P01", f"COPY 目标表不存在：{table_sql!r}")
+        self.copy_in = _CopyInState(table_sql, columns, simple=simple)
+        self._write(wire.copy_in_response(len(columns)))
+
+    def _handle_copy_data(self, mtype: bytes, payload: bytes) -> bool:
+        """COPY IN 子协议：d=数据块，c=CopyDone（灌库并回 CommandComplete），f=取消。
+
+        行直接写入当前客户端事务（sqlite isolation_level=None，外层
+        BEGIN/COMMIT 由会话/客户端管理），不在子协议里自行提交。
+        """
+        if mtype == b"d":
+            self.copy_in.buffer.extend(payload)
+            return True
+        if mtype == b"f":
+            message = payload[:-1].decode("utf-8", "replace") if payload else ""
+            self.copy_in = None
+            raise PgError("57014", f"COPY 被客户端取消：{message}")
+        # b"c" — CopyDone
+        state = self.copy_in
+        self.copy_in = None
+        rows = _parse_copy_text(bytes(state.buffer))
+        columns = state.columns
+        table = state.table_sql
+        col_list = ", ".join(f'"{col.replace(chr(34), chr(34) * 2)}"'
+                             for col in columns)
+        placeholders = ", ".join("?" for _ in columns)
+        insert_sql = (f"INSERT INTO {table} ({col_list}) "
+                      f"VALUES ({placeholders})")
+        conn = self.session.conn
+        written = 0
+        for row in rows:
+            if len(row) != len(columns):
+                raise PgError("22P04",
+                              f"COPY 行列数不符：期望 {len(columns)}，"
+                              f"实际 {len(row)}")
+            try:
+                conn.execute(insert_sql, row)
+            except sqlite3.Error as exc:
+                raise PgError(INTERNAL_ERROR,
+                              f"COPY 写入失败：{exc}") from None
+            written += 1
+        self._write(wire.command_complete(f"COPY {written}"))
+        if state.simple:
+            # 简单查询协议没有 Sync：CopyDone 之后由服务端收尾
+            self._write(wire.ready_for_query(
+                self.session.tx_status if self.session else "I"))
+        return True
 
     def _handle_close(self, payload: bytes) -> None:
         kind, name = wire.parse_close(payload)

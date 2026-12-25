@@ -77,6 +77,7 @@ VERSION_TEXT = "PostgreSQL 16.2 (SQLiteAnything 1.0) on x86_64-pc-windows"
 DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024
 
 _INT16 = struct.Struct("!h")
+_INT16_BE_U = struct.Struct("!H")
 _INT32 = struct.Struct("!i")
 _UINT32 = struct.Struct("!I")
 _INT64 = struct.Struct("!q")
@@ -399,6 +400,19 @@ def close_complete() -> bytes:
 
 def no_data() -> bytes:
     return _message(b"n", b"")
+
+
+def copy_in_response(num_columns: int, formats: list[int] | None = None) -> bytes:
+    """``G``：进入 COPY IN 子协议。
+
+    布局是 Int8 总格式（0=文本）+ Int16 列数 + 每列 Int16（0=文本 1=二进制）。
+    """
+    codes = formats if formats is not None else [0] * num_columns
+    body = bytearray(b"\x00")                      # Int8: overall text format
+    body += _INT16_BE_U.pack(len(codes))
+    for code in codes:
+        body += _INT16_BE_U.pack(int(code))
+    return _message(b"G", bytes(body))
 
 
 def portal_suspended() -> bytes:

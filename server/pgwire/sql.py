@@ -2194,7 +2194,8 @@ def apply_compat(sql: str, session: "Session") -> str:
             rest = _substitute(parts.rest, session)
             if not changed and rest == parts.rest:
                 return sql
-            return parts.prefix + ", ".join(rendered) + rest
+            # rest 从顶层 FROM（或字符串末尾）起，补一个分隔空格
+            return parts.prefix + ", ".join(rendered) + " " + rest
     return _substitute(sql, session)
 
 
@@ -3401,6 +3402,23 @@ class Session:
             sql = f"{temp_ctas.group(1)} {temp_ctas.group(3)}"
         if re.match(r"(?is)^\s*CREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\b", sql):
             sql = re.sub(r"(?is)\s+WITH\s+NO\s+DATA\s*$", " LIMIT 0", sql)
+        # Rewrite PostgreSQL CREATE [TEMP] TABLE t (LIKE other) [ON COMMIT DROP]
+        # (psycopg bulk staging: api_data_loader 的 _bulk_insert_via_copy)。
+        # LIKE 的表名保持原样（schema 限定的名字由统一的限定名解析处理——
+        # 带 schema 的表在 SQLite 里是 "schema.table" 形式的实际表名）。
+        like_table = re.match(
+            r'(?is)^(\s*CREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\s+'
+            r'(?:IF\s+NOT\s+EXISTS\s+)?'
+            r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*))'
+            r'\s*\(\s*LIKE\s+'
+            r'((?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)(?:\.\s*'
+            r'(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*))?)\s*\)'
+            r'(?:\s+ON\s+COMMIT\s+DROP)?\s*$',
+            sql,
+        )
+        if like_table is not None:
+            sql = (f"{like_table.group(1)} AS SELECT * FROM {like_table.group(3)} "
+                   f"LIMIT 0")
         # Rewrite SELECT DISTINCT ON (k) <proj> FROM <rest> [ORDER BY <ord>]
         sql = _rewrite_distinct_on(sql)
         # SQLite LIKE is ASCII case-insensitive; rewrite ILIKE outside literals/comments.
@@ -3437,6 +3455,22 @@ class Session:
                 + f"(SELECT 1 FROM {del_using.group(2).strip()} WHERE {cond})"
                 + ret_tail
             )
+        # PG 允许 INSERT ... SELECT ... ON CONFLICT；SQLite 要求 SELECT 以 WHERE
+        # 结尾才能接 upsert 子句（否则把 ON CONFLICT 当成 SELECT 语法报 DO 处错误）。
+        # loader 的批量暂存路径（_bulk_insert_via_copy）正是这种语句。
+        if first_keyword(sql) == "insert":
+            conflict_index = _find_top_keyword(sql, "conflict")
+            before = sql[:conflict_index].rstrip().lower() if conflict_index > 0 else ""
+            if before.endswith("on"):
+                sel_index = _find_top_keyword(sql, "select")
+                if 0 <= sel_index < conflict_index:
+                    between = sql[sel_index:conflict_index]
+                    if _find_top_keyword(between, "where") < 0:
+                        head = sql[:conflict_index].rstrip()
+                        # head 以 "... ON" 结尾：WHERE true 插到 ON 之前，
+                        # 保持 ON CONFLICT 关键字对不被拆开
+                        sql = (head[:-2].rstrip() + " WHERE true ON "
+                               + sql[conflict_index:])
         # SQLite rejects table alias prefixes (e.g. job."id") inside UPDATE ... RETURNING.
         upd_alias = re.search(
             r'(?is)\bUPDATE\s+(?:"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)'
