@@ -137,6 +137,16 @@ def _parse_datetime(value, timezone: dt.timezone) -> dt.datetime | None:
     return parsed
 
 
+def _cast_datetime(value, timezone: dt.timezone) -> str | None:
+    parsed = _parse_datetime(value, timezone)
+    return None if parsed is None else _format_datetime(parsed)
+
+
+def _cast_date(value, timezone: dt.timezone) -> str | None:
+    parsed = _parse_datetime(value, timezone)
+    return None if parsed is None else parsed.strftime("%Y-%m-%d")
+
+
 def _unix_datetime(value, timezone: dt.timezone) -> dt.datetime | None:
     try:
         seconds = float(value)
@@ -530,6 +540,12 @@ class DorisSession:
         self._register_function("NOW", 0, self._current_timestamp)
         self._register_function("CURRENT_TIMESTAMP", 0, self._current_timestamp)
         self._register_function("DORIS_CURRENT_TIMESTAMP", 0, self._current_timestamp)
+        self._register_function(
+            "DORIS_CAST_DATETIME", 1,
+            lambda value: _cast_datetime(value, self._timezone))
+        self._register_function(
+            "DORIS_CAST_DATE", 1,
+            lambda value: _cast_date(value, self._timezone))
         self._register_function(
             "FROM_UNIXTIME", -1,
             lambda *args: _from_unixtime(

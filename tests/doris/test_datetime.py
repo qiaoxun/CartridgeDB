@@ -220,6 +220,26 @@ class DorisDateTimeTest(unittest.TestCase):
         finally:
             session.close()
 
+    def test_cast_as_datetime_and_date_preserves_full_value(self) -> None:
+        session = self.make_session()
+        try:
+            result = session.execute(
+                "SELECT CAST('2026-06-17T09:11:15.242+00:00' AS DATETIME), "
+                "CAST('2026-12-25 06:59:48.547086+00' AS DATETIMEV2(6)), "
+                "CAST('2026-06-17T09:11:15.242+00:00' AS DATE), "
+                "CAST(CAST('2026-06-17T09:11:15Z' AS DATETIME) AS DATE), "
+                "CAST(NULL AS DATETIME), CAST('not-a-date' AS DATETIME)")
+            self.assertEqual(result.rows, [(
+                "2026-06-17 17:11:15.242000",
+                "2026-12-25 14:59:48.547086",
+                "2026-06-17",
+                "2026-06-17",
+                None,
+                None,
+            )])
+        finally:
+            session.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -3515,6 +3515,68 @@ def _rewrite_update_statement(session: DorisSession, statement: str) -> str:
     return _apply_replacements(statement, replacements)
 
 
+def _rewrite_datetime_casts(statement: str) -> str:
+    """Rewrite ``CAST(expr AS DATETIME/DATE)`` so SQLite doesn't truncate to numeric year."""
+    tokens = _tokens(statement)
+    replacements: list[tuple[int, int, str]] = []
+    index = 0
+    datetime_types = {"DATETIME", "DATETIMEV2", "TIMESTAMP", "TIMESTAMPV2"}
+    date_types = {"DATE", "DATEV2"}
+    while index < len(tokens) - 1:
+        token = tokens[index]
+        if (token.kind != "word" or token.value.upper() != "CAST"
+                or tokens[index + 1].value != "("):
+            index += 1
+            continue
+        depth = 0
+        closing = None
+        as_index = None
+        for candidate in range(index + 1, len(tokens)):
+            current = tokens[candidate]
+            if current.value == "(":
+                depth += 1
+            elif current.value == ")":
+                depth -= 1
+                if depth == 0:
+                    closing = candidate
+                    break
+            elif (depth == 1 and current.kind == "word"
+                  and current.value.upper() == "AS"):
+                as_index = candidate
+        if closing is None or as_index is None or as_index + 1 >= closing:
+            index += 1
+            continue
+        type_token = tokens[as_index + 1]
+        if type_token.kind != "word":
+            index += 1
+            continue
+        type_name = type_token.value.upper()
+        type_end = as_index + 2
+        if (type_end + 2 < closing
+                and tokens[type_end].value == "("
+                and tokens[type_end + 1].value.isdigit()
+                and tokens[type_end + 2].value == ")"):
+            type_end += 3
+        if type_end != closing:
+            index += 1
+            continue
+        if type_name in datetime_types:
+            func = "DORIS_CAST_DATETIME"
+        elif type_name in date_types:
+            func = "DORIS_CAST_DATE"
+        else:
+            index += 1
+            continue
+        inner = statement[tokens[index + 1].end:tokens[as_index].start].strip()
+        replacements.append((
+            token.start,
+            tokens[closing].end,
+            f"{func}({_rewrite_datetime_casts(inner)})",
+        ))
+        index = closing + 1
+    return _apply_replacements(statement, replacements)
+
+
 def _rewrite_datetime_units(statement: str) -> str:
     tokens = _tokens(statement)
     replacements = []
@@ -3740,7 +3802,8 @@ def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
         else:
             replacements.append((token.start, token.end, "DORIS_CURRENT_TIMESTAMP()"))
     rewritten = _rewrite_datetime_units(
-        _apply_replacements(rewritten, replacements))
+        _rewrite_datetime_casts(
+            _apply_replacements(rewritten, replacements)))
     if first_keyword(statement) == "UPDATE":
         rewritten = _rewrite_largeint_update_literals(session, rewritten)
         rewritten = _rewrite_update_statement(session, rewritten)
@@ -5784,8 +5847,10 @@ def _infer_expression_type(expression: str, tables, aliases) -> str | None:
     if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", expression):
         return "DOUBLE"
     if head in {"NOW", "CURRENT_TIMESTAMP", "DORIS_CURRENT_TIMESTAMP",
-                "DATE_TRUNC", "TIMESTAMPADD"}:
+                "DORIS_CAST_DATETIME", "DATE_TRUNC", "TIMESTAMPADD"}:
         return "DATETIME"
+    if head == "DORIS_CAST_DATE":
+        return "DATE"
     if head in {"LEFT", "RIGHT"}:
         if len(tokens) > 1 and tokens[1].value == "(":
             arguments, _ = _parenthesized(expression, tokens[1].start)

@@ -980,6 +980,18 @@ class DorisProtocolTest(unittest.TestCase):
                 formatted = client.execute(
                     format_id, [0, "%Y-%m-%d %H:%i:%s"])
                 self.assertEqual(formatted.rows, [["1969-12-31 18:30:00"]])
+
+                client.query("CREATE DATABASE dt_cast_db")
+                client.init_db("dt_cast_db")
+                client.query(
+                    "CREATE TABLE equipment AS "
+                    "SELECT CAST('2026-06-17T09:11:15.242+00:00' AS DATETIME) AS created_time, "
+                    "CAST('2026-06-17T09:11:15.242+00:00' AS DATE) AS created_date")
+                load_id, _ = client.prepare(
+                    "SELECT created_time, created_date FROM equipment")
+                loaded = client.execute(load_id, [])
+                self.assertEqual(loaded.rows, [[
+                    "2026-06-17 03:41:15.242000", "2026-06-17"]])
             finally:
                 client.close()
 
