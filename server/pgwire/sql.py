@@ -1204,6 +1204,73 @@ def _rewrite_any_array(sql: str) -> str:
     return "".join(out)
 
 
+def _rewrite_standalone_offset(sql: str) -> str:
+    """Insert ``LIMIT -1`` before any standalone ``OFFSET`` clause (including subqueries)."""
+    out: list[str] = []
+    index = 0
+    length = len(sql)
+    has_limit = [False]
+    while index < length:
+        char = sql[index]
+        if char == "'":
+            end = _single_quote_end(sql, index)
+            out.append(sql[index:end])
+            index = end
+            continue
+        if char == '"':
+            end = _double_quote_end(sql, index)
+            out.append(sql[index:end])
+            index = end
+            continue
+        if char == "$":
+            end = _dollar_quote_end(sql, index)
+            if end is not None:
+                out.append(sql[index:end])
+                index = end
+                continue
+            out.append(char)
+            index += 1
+            continue
+        if char == "-" and index + 1 < length and sql[index + 1] == "-":
+            end = _line_comment_end(sql, index)
+            out.append(sql[index:end])
+            index = end
+            continue
+        if char == "/" and index + 1 < length and sql[index + 1] == "*":
+            end = _block_comment_end(sql, index)
+            out.append(sql[index:end])
+            index = end
+            continue
+        if char == "(":
+            has_limit.append(False)
+            out.append(char)
+            index += 1
+            continue
+        if char == ")":
+            if len(has_limit) > 1:
+                has_limit.pop()
+            out.append(char)
+            index += 1
+            continue
+        if char.isalpha() or char == "_":
+            end = index + 1
+            while end < length and (sql[end].isalnum() or sql[end] in "_$"):
+                end += 1
+            word = sql[index:end]
+            low = word.lower()
+            if low == "limit":
+                has_limit[-1] = True
+            elif low == "offset" and not has_limit[-1]:
+                out.append("LIMIT -1 ")
+                has_limit[-1] = True
+            out.append(word)
+            index = end
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
 def _rewrite_ilike(sql: str) -> str:
     """Rewrite PostgreSQL ``ILIKE`` keyword to SQLite ``LIKE`` outside literals/comments."""
     out: list[str] = []
@@ -3339,11 +3406,10 @@ class Session:
         # SQLite LIKE is ASCII case-insensitive; rewrite ILIKE outside literals/comments.
         if "ilike" in sql.lower():
             sql = _rewrite_ilike(sql)
-        # SQLite requires LIMIT -1 before a standalone OFFSET clause (Prisma emits OFFSET $1).
+        # SQLite requires LIMIT -1 before a standalone OFFSET clause (Prisma emits OFFSET $1,
+        # including inside subqueries for count()).
         if "offset" in sql.lower():
-            off_pos = _find_top_keyword(sql, "offset")
-            if off_pos >= 0 and _find_top_keyword(sql[:off_pos], "limit") < 0:
-                sql = sql[:off_pos] + "LIMIT -1 " + sql[off_pos:]
+            sql = _rewrite_standalone_offset(sql)
         # Strip PostgreSQL row-level locking clauses (single-writer SQLite).
         sql = re.sub(
             r"(?is)\bFOR\s+UPDATE(?:\s+(?:SKIP\s+LOCKED|NOWAIT))?\b",

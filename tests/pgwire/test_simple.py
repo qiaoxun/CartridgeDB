@@ -453,6 +453,25 @@ class SimpleQueryTest(unittest.TestCase):
         off_rows = self.client.query(
             "SELECT id, flag FROM prisma_t ORDER BY id OFFSET 1").texts()
         self.assertEqual(off_rows, [["b", "t"]])
+        # Standalone OFFSET inside subquery (Prisma count())
+        cnt_rows = self.client.query(
+            'SELECT COUNT(*) AS "_count$_all" FROM '
+            '(SELECT id FROM prisma_t WHERE state = \'ready\' OFFSET 0) AS "sub"'
+        ).texts()
+        self.assertEqual(cnt_rows, [["1"]])
+        # Outer standalone OFFSET after inner LIMIT subquery
+        outer_off = self.client.query(
+            "SELECT id FROM prisma_t "
+            "WHERE id <> (SELECT id FROM prisma_t ORDER BY id LIMIT 1) "
+            "ORDER BY id OFFSET 0"
+        ).texts()
+        self.assertEqual(outer_off, [["b"]])
+        # Subquery with LIMIT + OFFSET and literal 'OFFSET 1' stay valid
+        lim_off = self.client.query(
+            "SELECT COUNT(*) FROM "
+            "(SELECT 'OFFSET 1' AS s FROM prisma_t LIMIT 1 OFFSET 1) AS sub"
+        ).texts()
+        self.assertEqual(lim_off, [["1"]])
         # String 'false' stored in BOOLEAN column formats as 'f' (not Python truthy 't')
         flag_a = self.client.query(
             "SELECT flag FROM prisma_t WHERE id = 'a'").first_text()
