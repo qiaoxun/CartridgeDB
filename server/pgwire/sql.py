@@ -891,6 +891,9 @@ def rewrite_sql(sql: str, param_count: int | None = None,
                 ("information_schema.columns", "_pgwire_info_columns"),
                 ("information_schema.tables", "_pgwire_info_tables"),
                 ("information_schema.schemata", "_pgwire_info_schemata"),
+                ("information_schema.table_constraints", "_pgwire_info_table_constraints"),
+                ("information_schema.key_column_usage", "_pgwire_info_key_column_usage"),
+                ("information_schema.constraint_column_usage", "_pgwire_info_constraint_column_usage"),
             ):
                 if sql[index:index + len(info_src)].lower() == info_src:
                     after = index + len(info_src)
@@ -1199,6 +1202,130 @@ def _rewrite_any_array(sql: str) -> str:
         out.append(char)
         index += 1
     return "".join(out)
+
+
+def _rewrite_ilike(sql: str) -> str:
+    """Rewrite PostgreSQL ``ILIKE`` keyword to SQLite ``LIKE`` outside literals/comments."""
+    out: list[str] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char in ("'", '"'):
+            end = _quoted_end(sql, index)
+            out.append(sql[index:end])
+            index = end
+            continue
+        if char == "-" and index + 1 < length and sql[index + 1] == "-":
+            end = _line_comment_end(sql, index)
+            out.append(sql[index:end])
+            index = end
+            continue
+        if char == "/" and index + 1 < length and sql[index + 1] == "*":
+            end = _block_comment_end(sql, index)
+            out.append(sql[index:end])
+            index = end
+            continue
+        if char in ("i", "I") and (index == 0 or not _is_ident_char(sql[index - 1])):
+            if sql[index:index + 5].lower() == "ilike" and (
+                index + 5 >= length or not _is_ident_char(sql[index + 5])
+            ):
+                out.append("LIKE")
+                index += 5
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _split_do_stmts(body: str) -> list[str]:
+    """Tokenize a PL/pgSQL BEGIN...END body into IF/ELSE/END IF/DDL items."""
+    items: list[str] = []
+    for raw in split_statements(body):
+        text = raw.strip()
+        while text:
+            # Split leading IF ... THEN / ELSE / END IF keywords that precede a statement.
+            end_if = re.match(r"(?is)^END\s+IF\b\s*(.*)$", text)
+            if end_if is not None:
+                items.append("END IF")
+                text = end_if.group(1).strip()
+                continue
+            else_m = re.match(r"(?is)^ELSE\b\s*(.*)$", text)
+            if else_m is not None:
+                items.append("ELSE")
+                text = else_m.group(1).strip()
+                continue
+            if_m = re.match(r"(?is)^IF\s+(NOT\s+)?EXISTS\s*\(", text)
+            if if_m is not None:
+                open_idx = text.find("(", if_m.start())
+                parsed = _call_args(text, open_idx)
+                if parsed is None:
+                    return ["__UNSUPPORTED__"]
+                sub_query = text[open_idx + 1:parsed[1] - 1].strip()
+                rest = text[parsed[1]:].strip()
+                then_m = re.match(r"(?is)^THEN\b\s*(.*)$", rest)
+                if then_m is None:
+                    return ["__UNSUPPORTED__"]
+                neg = "NOT " if if_m.group(1) else ""
+                items.append(f"__IF__:{neg}{sub_query}")
+                text = then_m.group(1).strip()
+                continue
+            items.append(text)
+            break
+    return items
+
+
+def _parse_do_stmts(items: list[str]) -> list[tuple] | None:
+    """Parse tokenized DO items into a strict AST of IF/EXISTS + safe DDL nodes."""
+    pos = 0
+
+    def parse_block(stop_on_else: bool) -> list[tuple] | None:
+        nonlocal pos
+        nodes: list[tuple] = []
+        while pos < len(items):
+            item = items[pos]
+            if item == "END IF" or (stop_on_else and item == "ELSE"):
+                return nodes
+            if item.startswith("__IF__:"):
+                payload = item[len("__IF__:"):]
+                if payload.startswith("NOT "):
+                    negated = True
+                    query = payload[4:].strip()
+                else:
+                    negated = False
+                    query = payload.strip()
+                if first_keyword(query) != "select":
+                    return None
+                pos += 1
+                then_nodes = parse_block(stop_on_else=True)
+                if then_nodes is None or pos >= len(items):
+                    return None
+                else_nodes: list[tuple] = []
+                if items[pos] == "ELSE":
+                    pos += 1
+                    parsed_else = parse_block(stop_on_else=False)
+                    if parsed_else is None or pos >= len(items):
+                        return None
+                    else_nodes = parsed_else
+                if items[pos] != "END IF":
+                    return None
+                pos += 1
+                nodes.append(("if", negated, query, then_nodes, else_nodes))
+                continue
+            if re.match(
+                r"(?is)^(?:ALTER\s+TABLE|CREATE\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|DROP\s+INDEX)\b",
+                item,
+            ):
+                nodes.append(("ddl", item))
+                pos += 1
+                continue
+            return None
+        return nodes
+
+    result = parse_block(stop_on_else=False)
+    if result is None or pos != len(items):
+        return None
+    return result
 
 
 def _rewrite_distinct_on(sql: str) -> str:
@@ -2268,7 +2395,7 @@ def _function_type(name: str, args: list[str],
     if name in ("pg_backend_pid", "pg_is_in_recovery", "pg_notify"):
         return integer if name != "pg_is_in_recovery" else (
             types.BOOL, types.size_of(types.BOOL), -1)
-    if name in ("pg_try_advisory_lock", "pg_advisory_unlock"):
+    if name in ("pg_try_advisory_lock", "pg_try_advisory_xact_lock", "pg_advisory_unlock"):
         return types.BOOL, types.size_of(types.BOOL), -1
     if name in ("json", "json_build_object", "json_build_array", "to_json",
                 "json_object", "json_array"):
@@ -2589,6 +2716,7 @@ class Session:
         self.settings["client_encoding"] = self.client_encoding
         self.settings["session_authorization"] = self.user
         self._trigger_fn_cols: dict[str, str] = {}
+        self._on_commit_drop: list[str] = []
         self.conn.create_function("pg_table_is_visible", 1, lambda _oid: 1)
         self.conn.create_function("pg_advisory_unlock_all", 0, lambda: None)
         self.conn.create_function("pg_advisory_lock", 1, lambda _k: None)
@@ -2597,6 +2725,10 @@ class Session:
         self.conn.create_function("pg_advisory_unlock", 2, lambda _a, _b: 1)
         self.conn.create_function("pg_try_advisory_lock", 1, lambda _k: 1)
         self.conn.create_function("pg_try_advisory_lock", 2, lambda _a, _b: 1)
+        self.conn.create_function("pg_advisory_xact_lock", 1, lambda _k: None)
+        self.conn.create_function("pg_advisory_xact_lock", 2, lambda _a, _b: None)
+        self.conn.create_function("pg_try_advisory_xact_lock", 1, lambda _k: 1)
+        self.conn.create_function("pg_try_advisory_xact_lock", 2, lambda _a, _b: 1)
 
         def _hashtextextended(value, seed=0):
             data = "" if value is None else str(value)
@@ -2746,6 +2878,10 @@ class Session:
             return self._drop_schema(clean)
         if first_keyword(clean) == "comment":
             return Result(tag="COMMENT")
+        if first_keyword(clean) == "do":
+            handled = self._maybe_exec_do_block(clean)
+            if handled is not None:
+                return handled
         if kind == "create":
             if re.match(r"(?is)^\s*create\s+type\s+\S+\s+as\s+enum\s*\(", clean):
                 return Result(tag="CREATE TYPE")
@@ -2790,6 +2926,17 @@ class Session:
         self.tx_status = "T"
         return Result(tag="BEGIN")
 
+    def _drop_temp_on_commit(self) -> None:
+        if not self._on_commit_drop:
+            return
+        names = list(dict.fromkeys(self._on_commit_drop))
+        self._on_commit_drop.clear()
+        for name in names:
+            try:
+                self.conn.execute(f"DROP TABLE IF EXISTS temp.{_quote_ident(name)}")
+            except sqlite3.Error:
+                pass
+
     def _commit(self) -> Result:
         if self.tx_status == "I":
             return Result(tag="COMMIT", notice="当前没有事务在进行中",
@@ -2797,9 +2944,11 @@ class Session:
         if self.tx_status == "E":
             self._sqlite("ROLLBACK")
             self.tx_status = "I"
+            self._drop_temp_on_commit()
             return Result(tag="ROLLBACK")
         self._sqlite("COMMIT")
         self.tx_status = "I"
+        self._drop_temp_on_commit()
         return Result(tag="COMMIT")
 
     def _rollback(self) -> Result:
@@ -2808,6 +2957,7 @@ class Session:
                           notice_code=NO_ACTIVE_SQL_TRANSACTION)
         self._sqlite("ROLLBACK")
         self.tx_status = "I"
+        self._drop_temp_on_commit()
         return Result(tag="ROLLBACK")
 
     def _savepoint_name(self, sql: str, keyword: str) -> str:
@@ -3017,6 +3167,40 @@ class Session:
 
     # ------------------------------------------------------------ 不支持清单
 
+    def _maybe_exec_do_block(self, sql: str) -> Result | None:
+        """Execute strictly idempotent DO $$ BEGIN IF [NOT] EXISTS ... END IF; END $$ DDL blocks.
+
+        Any block containing unsupported PL/pgSQL (DECLARE, RAISE, loops, DML, etc.)
+        returns None so _reject_unsupported() raises SQLSTATE 0A000.
+        """
+        m = re.match(
+            r"(?is)^\s*DO\s+(?:LANGUAGE\s+[A-Za-z_][A-Za-z0-9_]*\s+)?"
+            r"\$([A-Za-z_][A-Za-z0-9_]*|)\$(.*)\$\1\$\s*$",
+            sql,
+        )
+        if m is None:
+            return None
+        inner = strip_comments(m.group(2)).strip()
+        body_m = re.match(r"(?is)^BEGIN\s+(.*)\s+END\s*;?\s*$", inner)
+        if body_m is None:
+            return None
+        stmts = _split_do_stmts(body_m.group(1).strip())
+        ast = _parse_do_stmts(stmts)
+        if ast is None:
+            return None
+        self._run_do_ast(ast)
+        return Result(tag="DO")
+
+    def _run_do_ast(self, nodes: list[tuple]) -> None:
+        for node in nodes:
+            if node[0] == "ddl":
+                self.execute(node[1])
+            elif node[0] == "if":
+                _kind, negated, query, then_nodes, else_nodes = node
+                has_rows = bool(self.execute(query).rows)
+                cond = (not has_rows) if negated else has_rows
+                self._run_do_ast(then_nodes if cond else else_nodes)
+
     def _maybe_trigger_or_fn(self, sql: str) -> Result | None:
         fn_match = re.match(
             r"(?is)^\s*create\s+(?:or\s+replace\s+)?function\s+"
@@ -3121,8 +3305,40 @@ class Session:
             sql = re.sub(
                 r"(?is)\bUSING\s+(?:GIN|GIST|BTREE|HASH|BRIN|SPGIST)\b\s*",
                 "", sql)
+            # SQLite requires an explicit index name on CREATE [UNIQUE] INDEX ON tbl (...)
+            unnamed_idx = re.match(
+                r'(?is)^(\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?)ON\s+'
+                r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_.]*)\s*\((.*)\)\s*$',
+                sql,
+            )
+            if unnamed_idx is not None:
+                tbl_key = _unquote_ident(unnamed_idx.group(2).split(".")[-1])
+                cols_key = unnamed_idx.group(3)
+                suffix = hashlib.blake2b(
+                    f"{tbl_key}:{cols_key}".encode("utf-8"), digest_size=5
+                ).hexdigest()
+                idx_name = _quote_ident(f"_pgw_idx_{tbl_key}_{suffix}")
+                sql = (
+                    f"{unnamed_idx.group(1)}{idx_name} ON "
+                    f"{unnamed_idx.group(2)} ({cols_key})"
+                )
+        # Rewrite PostgreSQL CREATE TEMP TABLE t ON COMMIT DROP AS SELECT ... WITH NO DATA
+        temp_ctas = re.match(
+            r'(?is)^(\s*CREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\s+'
+            r'(?:IF\s+NOT\s+EXISTS\s+)?'
+            r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*))'
+            r'\s+ON\s+COMMIT\s+DROP\s+(.*)$',
+            sql,
+        )
+        if temp_ctas is not None:
+            sql = f"{temp_ctas.group(1)} {temp_ctas.group(3)}"
+        if re.match(r"(?is)^\s*CREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\b", sql):
+            sql = re.sub(r"(?is)\s+WITH\s+NO\s+DATA\s*$", " LIMIT 0", sql)
         # Rewrite SELECT DISTINCT ON (k) <proj> FROM <rest> [ORDER BY <ord>]
         sql = _rewrite_distinct_on(sql)
+        # SQLite LIKE is ASCII case-insensitive; rewrite ILIKE outside literals/comments.
+        if "ilike" in sql.lower():
+            sql = _rewrite_ilike(sql)
         # SQLite requires LIMIT -1 before a standalone OFFSET clause (Prisma emits OFFSET $1).
         if "offset" in sql.lower():
             off_pos = _find_top_keyword(sql, "offset")
@@ -3237,7 +3453,15 @@ class Session:
         return Result(columns=columns, rows=rows, tag=_write_tag(sql, rowcount))
 
     def _run_ddl(self, sql: str, params, param_oids) -> Result:
+        on_commit_drop = re.match(
+            r'(?is)^\s*CREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\s+'
+            r'(?:IF\s+NOT\s+EXISTS\s+)?'
+            r'("(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)\s+ON\s+COMMIT\s+DROP\b',
+            sql,
+        )
         exec_sql, order = self._prepare(sql, params)
+        if on_commit_drop is not None:
+            self._on_commit_drop.append(_unquote_ident(on_commit_drop.group(1)))
         # Split PostgreSQL multi-action ALTER TABLE t action1, action2, ... into
         # individual SQLite ALTER TABLE statements (preserving single-statement atomicity).
         alter_head = re.match(

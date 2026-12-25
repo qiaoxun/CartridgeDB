@@ -231,7 +231,10 @@ class PgWireMiddleware(Middleware):
             # 旧数据目录里的 pg_catalog 视图是静态的，启动时重建以包含模式
             for view in ("pg_tables", "pg_class", "pg_namespace",
                          "pg_database", "pg_type", "_pgwire_info_columns",
-                         "_pgwire_info_schemata", "_pgwire_info_tables"):
+                         "_pgwire_info_schemata", "_pgwire_info_tables",
+                         "_pgwire_info_table_constraints",
+                         "_pgwire_info_key_column_usage",
+                         "_pgwire_info_constraint_column_usage"):
                 conn.execute(f"DROP VIEW IF EXISTS {view}")
             conn.execute(
                 "CREATE VIEW _pgwire_info_schemata AS "
@@ -258,6 +261,104 @@ class PgWireMiddleware(Middleware):
                 "AND m.name NOT LIKE 'sqlite_%' "
                 "AND substr(m.name, 1, 8) <> '_pgwire_' "
                 "AND m.name NOT IN ('pg_tables', 'pg_class', 'pg_namespace', 'pg_database', 'pg_type')")
+            _tbl_filter = (
+                "m.type = 'table' "
+                "AND m.name NOT LIKE 'sqlite_%' "
+                "AND substr(m.name, 1, 8) <> '_pgwire_' "
+                "AND m.name NOT IN ('pg_tables', 'pg_class', 'pg_namespace', 'pg_database', 'pg_type')"
+            )
+            _sch_expr = (
+                "CAST(CASE WHEN instr(m.name, '.') > 0 "
+                "THEN substr(m.name, 1, instr(m.name, '.') - 1) ELSE 'public' END AS TEXT)"
+            )
+            _tbl_expr = (
+                "CAST(CASE WHEN instr(m.name, '.') > 0 "
+                "THEN substr(m.name, instr(m.name, '.') + 1) ELSE m.name END AS TEXT)"
+            )
+            _fk_sch_expr = (
+                "CAST(CASE WHEN instr(fk.\"table\", '.') > 0 "
+                "THEN substr(fk.\"table\", 1, instr(fk.\"table\", '.') - 1) ELSE 'public' END AS TEXT)"
+            )
+            _fk_tbl_expr = (
+                "CAST(CASE WHEN instr(fk.\"table\", '.') > 0 "
+                "THEN substr(fk.\"table\", instr(fk.\"table\", '.') + 1) ELSE fk.\"table\" END AS TEXT)"
+            )
+            conn.execute(
+                "CREATE VIEW _pgwire_info_table_constraints AS "
+                f"SELECT DISTINCT CAST('pg_catalog' AS TEXT) AS constraint_catalog, "
+                f"{_sch_expr} AS constraint_schema, "
+                f"CAST({_tbl_expr} || '_pkey' AS TEXT) AS constraint_name, "
+                f"CAST('pg_catalog' AS TEXT) AS table_catalog, "
+                f"{_sch_expr} AS table_schema, {_tbl_expr} AS table_name, "
+                f"CAST('PRIMARY KEY' AS TEXT) AS constraint_type "
+                f"FROM sqlite_master AS m JOIN pragma_table_info(m.name) AS p "
+                f"WHERE {_tbl_filter} AND p.pk > 0 "
+                "UNION ALL "
+                f"SELECT DISTINCT CAST('pg_catalog' AS TEXT), {_sch_expr}, "
+                f"CAST(il.name AS TEXT), CAST('pg_catalog' AS TEXT), "
+                f"{_sch_expr}, {_tbl_expr}, CAST('UNIQUE' AS TEXT) "
+                f"FROM sqlite_master AS m JOIN pragma_index_list(m.name) AS il "
+                f"WHERE {_tbl_filter} AND il.\"unique\" = 1 AND il.origin = 'u' "
+                "UNION ALL "
+                f"SELECT DISTINCT CAST('pg_catalog' AS TEXT), {_sch_expr}, "
+                f"CAST({_tbl_expr} || '_fkey_' || fk.id AS TEXT), CAST('pg_catalog' AS TEXT), "
+                f"{_sch_expr}, {_tbl_expr}, CAST('FOREIGN KEY' AS TEXT) "
+                f"FROM sqlite_master AS m JOIN pragma_foreign_key_list(m.name) AS fk "
+                f"WHERE {_tbl_filter}"
+            )
+            conn.execute(
+                "CREATE VIEW _pgwire_info_key_column_usage AS "
+                f"SELECT CAST('pg_catalog' AS TEXT) AS constraint_catalog, "
+                f"{_sch_expr} AS constraint_schema, "
+                f"CAST({_tbl_expr} || '_pkey' AS TEXT) AS constraint_name, "
+                f"CAST('pg_catalog' AS TEXT) AS table_catalog, "
+                f"{_sch_expr} AS table_schema, {_tbl_expr} AS table_name, "
+                f"CAST(p.name AS TEXT) AS column_name, "
+                f"CAST(p.pk AS INTEGER) AS ordinal_position "
+                f"FROM sqlite_master AS m JOIN pragma_table_info(m.name) AS p "
+                f"WHERE {_tbl_filter} AND p.pk > 0 "
+                "UNION ALL "
+                f"SELECT CAST('pg_catalog' AS TEXT), {_sch_expr}, "
+                f"CAST(il.name AS TEXT), CAST('pg_catalog' AS TEXT), "
+                f"{_sch_expr}, {_tbl_expr}, CAST(ii.name AS TEXT), "
+                f"CAST(ii.seqno + 1 AS INTEGER) "
+                f"FROM sqlite_master AS m "
+                f"JOIN pragma_index_list(m.name) AS il "
+                f"JOIN pragma_index_info(il.name) AS ii "
+                f"WHERE {_tbl_filter} AND il.\"unique\" = 1 AND il.origin = 'u' "
+                "UNION ALL "
+                f"SELECT CAST('pg_catalog' AS TEXT), {_sch_expr}, "
+                f"CAST({_tbl_expr} || '_fkey_' || fk.id AS TEXT), CAST('pg_catalog' AS TEXT), "
+                f"{_sch_expr}, {_tbl_expr}, CAST(fk.\"from\" AS TEXT), "
+                f"CAST(fk.seq + 1 AS INTEGER) "
+                f"FROM sqlite_master AS m JOIN pragma_foreign_key_list(m.name) AS fk "
+                f"WHERE {_tbl_filter}"
+            )
+            conn.execute(
+                "CREATE VIEW _pgwire_info_constraint_column_usage AS "
+                f"SELECT CAST('pg_catalog' AS TEXT) AS table_catalog, "
+                f"{_sch_expr} AS table_schema, {_tbl_expr} AS table_name, "
+                f"CAST(p.name AS TEXT) AS column_name, "
+                f"CAST('pg_catalog' AS TEXT) AS constraint_catalog, "
+                f"{_sch_expr} AS constraint_schema, "
+                f"CAST({_tbl_expr} || '_pkey' AS TEXT) AS constraint_name "
+                f"FROM sqlite_master AS m JOIN pragma_table_info(m.name) AS p "
+                f"WHERE {_tbl_filter} AND p.pk > 0 "
+                "UNION ALL "
+                f"SELECT CAST('pg_catalog' AS TEXT), {_sch_expr}, {_tbl_expr}, "
+                f"CAST(ii.name AS TEXT), CAST('pg_catalog' AS TEXT), "
+                f"{_sch_expr}, CAST(il.name AS TEXT) "
+                f"FROM sqlite_master AS m "
+                f"JOIN pragma_index_list(m.name) AS il "
+                f"JOIN pragma_index_info(il.name) AS ii "
+                f"WHERE {_tbl_filter} AND il.\"unique\" = 1 AND il.origin = 'u' "
+                "UNION ALL "
+                f"SELECT CAST('pg_catalog' AS TEXT), {_fk_sch_expr}, {_fk_tbl_expr}, "
+                f"CAST(fk.\"to\" AS TEXT), CAST('pg_catalog' AS TEXT), "
+                f"{_sch_expr}, CAST({_tbl_expr} || '_fkey_' || fk.id AS TEXT) "
+                f"FROM sqlite_master AS m JOIN pragma_foreign_key_list(m.name) AS fk "
+                f"WHERE {_tbl_filter}"
+            )
             type_selects = " UNION ALL ".join(
                 f"SELECT {oid} AS oid, '{tname}' AS typname, 11 AS typnamespace, "
                 f"{types.size_of(oid)} AS typlen, 'b' AS typtype, ',' AS typdelim, "

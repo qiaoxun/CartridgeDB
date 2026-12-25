@@ -281,6 +281,34 @@ class SimpleQueryTest(unittest.TestCase):
         upd = self.client.query("UPDATE mig_t SET tag = '{\"x\":1}' WHERE id = 1")
         self.assertEqual(upd.tags, ["UPDATE 1"])
         self.assertEqual(upd.columns, [])
+        # CREATE TEMP TABLE ... ON COMMIT DROP AS SELECT ... WITH NO DATA + unnamed UNIQUE INDEX
+        self.client.query("CREATE TABLE snap_t (id TEXT PRIMARY KEY, val TEXT)")
+        self.client.query("INSERT INTO snap_t VALUES ('k1', 'v1'), ('k2', 'v2')")
+        for _ in range(2):
+            self.assertEqual(self.client.query("BEGIN").error, {})
+            self.assertEqual(
+                self.client.query(
+                    'CREATE TEMP TABLE "_snap_keys" ON COMMIT DROP AS '
+                    'SELECT "id" FROM "snap_t" WITH NO DATA'
+                ).error, {})
+            self.assertEqual(
+                self.client.query(
+                    'CREATE UNIQUE INDEX ON "_snap_keys" ("id")'
+                ).error, {})
+            self.assertEqual(
+                self.client.query(
+                    'INSERT INTO "_snap_keys" ("id") VALUES (\'k1\') '
+                    'ON CONFLICT DO NOTHING'
+                ).error, {})
+            del_snap = self.client.query(
+                'DELETE FROM "snap_t" AS target WHERE NOT EXISTS ('
+                'SELECT 1 FROM "_snap_keys" AS incoming '
+                'WHERE incoming."id" = target."id")'
+            )
+            self.assertEqual(del_snap.error, {})
+            self.assertEqual(self.client.query("COMMIT").error, {})
+        self.assertEqual(
+            self.client.query("SELECT id FROM snap_t").texts(), [["k1"]])
         # Materialized view + DISTINCT ON
         self.assertEqual(
             self.client.query(
@@ -291,6 +319,35 @@ class SimpleQueryTest(unittest.TestCase):
             self.client.query("SELECT id FROM mv_mig").first_text(), "1")
         self.assertEqual(
             self.client.query("DROP MATERIALIZED VIEW IF EXISTS mv_mig").error, {})
+        # Safe idempotent DO $$ BEGIN IF [NOT] EXISTS (...) ... END IF; END $$;
+        self.client.query("CREATE TABLE do_t (id TEXT PRIMARY KEY, description TEXT)")
+        do_ok = self.client.query("""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='do_t' AND column_name='domain_id') THEN
+                    ALTER TABLE do_t ADD COLUMN domain_id VARCHAR(100) DEFAULT '';
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='do_t' AND column_name='node_description') THEN
+                    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='do_t' AND column_name='description') THEN
+                        ALTER TABLE do_t RENAME COLUMN description TO node_description;
+                    ELSE
+                        ALTER TABLE do_t ADD COLUMN node_description TEXT DEFAULT '';
+                    END IF;
+                END IF;
+            END $$;
+        """)
+        self.assertEqual(do_ok.error, {})
+        cols = [r[0] for r in self.client.query(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'do_t' ORDER BY ordinal_position").texts()]
+        self.assertEqual(cols, ["id", "node_description", "domain_id"])
+        # ILIKE rewrite
+        self.client.query("INSERT INTO do_t(id, domain_id) VALUES ('x1', 'Alpha')")
+        self.assertEqual(
+            self.client.query("SELECT id FROM do_t WHERE domain_id ILIKE '%alp%'").first_text(), "x1")
+        # Arbitrary/unsafe DO $$ block must still fail explicitly with 0A000
+        do_bad = self.client.query("DO $$ BEGIN RAISE EXCEPTION 'boom'; END $$;")
+        self.assertEqual(do_bad.error.get("C"), "0A000")
 
     def test_pg_tables_minimal_view(self) -> None:
         self.client.query("CREATE TABLE demo(id INTEGER)")
@@ -314,10 +371,38 @@ class SimpleQueryTest(unittest.TestCase):
             ["amount", "double precision"],
             ["active", "boolean"],
         ])
-        self.client.query('INSERT INTO "public"."sync_demo" VALUES (1, 2.5, true)')
+        self.client.query(
+            'INSERT INTO "public"."sync_demo" VALUES (1, 2.5, true)')
         rows = self.client.query(
             'SELECT "id", "amount" FROM "public"."sync_demo"').texts()
         self.assertEqual(rows, [["1", "2.5"]])
+        # information_schema.{table_constraints,key_column_usage,constraint_column_usage}
+        self.client.query(
+            "CREATE TABLE tc_parent(id INTEGER PRIMARY KEY)")
+        self.client.query(
+            "CREATE TABLE tc_child(id INTEGER PRIMARY KEY, "
+            "code TEXT UNIQUE, pid INTEGER REFERENCES tc_parent(id))")
+        pks = self.client.query(
+            "SELECT tc.constraint_name, kcu.column_name "
+            "FROM information_schema.table_constraints tc "
+            "JOIN information_schema.key_column_usage kcu "
+            "ON tc.constraint_name = kcu.constraint_name "
+            "AND tc.table_schema = kcu.table_schema "
+            "WHERE tc.table_schema = 'public' AND tc.table_name = 'tc_child' "
+            "AND tc.constraint_type = 'PRIMARY KEY' "
+            "ORDER BY kcu.ordinal_position").texts()
+        self.assertEqual(pks, [["tc_child_pkey", "id"]])
+        fks = self.client.query(
+            "SELECT kcu.column_name, ccu.table_name, ccu.column_name "
+            "FROM information_schema.table_constraints tc "
+            "JOIN information_schema.key_column_usage kcu "
+            "ON tc.constraint_name = kcu.constraint_name "
+            "AND tc.table_schema = kcu.table_schema "
+            "JOIN information_schema.constraint_column_usage ccu "
+            "ON ccu.constraint_name = tc.constraint_name "
+            "AND ccu.constraint_schema = tc.constraint_schema "
+            "WHERE tc.table_name = 'tc_child' AND tc.constraint_type = 'FOREIGN KEY'").texts()
+        self.assertEqual(fks, [["pid", "tc_parent", "id"]])
 
     def test_prisma_and_web_compat_primitives(self) -> None:
         # information_schema.{tables,schemata}
@@ -345,6 +430,13 @@ class SimpleQueryTest(unittest.TestCase):
             "SELECT pg_advisory_unlock(hashtextextended('ontology', 0)) AS unlocked")
         self.assertEqual(unlock_res.columns[0].oid, 16)
         self.assertEqual(unlock_res.first_text(), "t")
+        self.assertEqual(
+            self.client.query(
+                "SELECT pg_advisory_xact_lock(hashtextextended('etl', 0))").error, {})
+        try_xact = self.client.query(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('etl', 0)) AS locked")
+        self.assertEqual(try_xact.columns[0].oid, 16)
+        self.assertEqual(try_xact.first_text(), "t")
         # Multi-action ALTER TABLE splitting
         self.assertEqual(
             self.client.query(

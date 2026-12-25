@@ -246,13 +246,14 @@ services:
     container_name: usl-sa-web
     ports:
       - "127.0.0.1:3000:3000"
+      - "127.0.0.1:5174:5173"
     environment:
       NODE_ENV: development
       HOST: "0.0.0.0"
       PORT: "3000"
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@sqliteanything:5432/usl-web
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
-      BETTER_AUTH_URL: http://127.0.0.1:3000
+      BETTER_AUTH_URL: http://localhost:3000
       DOWNLOAD_TICKET_SECRET: ${DOWNLOAD_TICKET_SECRET}
       INTERNAL_SECRET: ${INTERNAL_SECRET}
       DATA_TOKEN: ${DATA_TOKEN}
