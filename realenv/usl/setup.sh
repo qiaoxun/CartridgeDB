@@ -58,7 +58,7 @@ for line in Path(".env").read_text(encoding="utf-8").splitlines():
 config = {
     "version": 1,
     "server": {"bind": "0.0.0.0", "log": "", "verbose": False},
-    "ui": {"enabled": False, "port": 8080},
+    "ui": {"enabled": True, "port": 8090},
     "activeProject": "usl",
     "projects": [
         {

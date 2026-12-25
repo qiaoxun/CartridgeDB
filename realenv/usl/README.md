@@ -16,6 +16,7 @@ docker compose up -d --build
 All generated files (`.env`, `config.jsonc`, `pat_signing_key.pem`, `data/`) are gitignored.
 
 ## Ports (all bound to `127.0.0.1` only)
+- `8090` — SQLiteAnything dashboard (`#/pgwire`, `#/doris`, read-only SQL)
 - `5174` — `web` Vite UI (maps to container `5173`, proxies `/api` and `/proxy` to `3000`)
 - `3000` — `web` API (Better Auth + tRPC + `/proxy/{ootb,etl,dw,storage-api}`)
 - `5433` — `pgwire` (`postgres`, `bi_semantic_dw`, `usl-web`, `etl_metadata`, `etl_data`, `ootb_catalog`, `dw`)
