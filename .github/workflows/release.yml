@@ -63,7 +63,7 @@ jobs:
           fail_on_unmatched_files: true
 
   macos-arm64:
-    runs-on: macos-14  # Apple Silicon
+    runs-on: macos-15  # Apple Silicon（macos-13/14 已退役）
     env:
       PYTHONIOENCODING: utf-8
     steps:
@@ -109,7 +109,7 @@ jobs:
           fail_on_unmatched_files: true
 
   macos-x86_64:
-    runs-on: macos-13  # Intel
+    runs-on: macos-15-intel  # Intel（最后一个 Intel 镜像代次）
     env:
       PYTHONIOENCODING: utf-8
     steps:
