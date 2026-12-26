@@ -135,7 +135,8 @@ python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件�
 | 协议接入层 | 每种中间件一个 TCP/HTTP 监听器，负责编解码、命令语义与错误码            |
 | 存储层   | SQLite（WAL），一中间件一库文件，按项目隔离目录                   |
 | 控制面   | 主控进程 + Web 控制台 + `config.jsonc`，负责启停、端口、鉴权与多项目 |
-| 交付层   | 源码运行或 PyInstaller 单文件 exe，绿色启动                 |
+| 桌面壳   | `server/desktop.py`：pywebview 窗口 + 托盘，关窗不停车（[docs/desktop.md](docs/desktop.md)） |
+| 交付层   | 源码运行、Windows exe / macOS dmg（PyInstaller，默认桌面窗口形态） |
 
 新增一个中间件 = 新增一种协议实现，架构说明见各中间件文档第 6 节。
 
@@ -160,12 +161,21 @@ python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件�
 
 | 方式          | 适合谁              | 需要准备     |
 | ----------- | ---------------- | -------- |
-| 直接下载 exe 运行 | 演示、分发、不想装 Python | 无        |
+| 直接下载桌面版运行   | 演示、分发、不想装 Python | 无        |
 | 下载源码并运行     | 开发、调试、二次开发与贡献    | Python 3 |
 
-#### 方式一：直接下载 exe 运行
+#### 方式一：直接下载桌面版运行
 
-从 Releases 页面下载 `CartridgeDB-vX.Y.Z.exe`，双击即可——等价于执行 `serve`。首次运行会在 exe 同目录生成 `config.jsonc` / `data/` / `logs/`，不写注册表、不依赖安装路径；整个目录拷走就是备份和迁移。也可以按 5.3 自己打包。
+从 Releases 页面下载对应平台的产物：Windows `CartridgeDB-vX.Y.Z.exe`、macOS
+`CartridgeDB-vX.Y.Z-arm64.dmg`（Apple Silicon）或 `-x86_64.dmg`（Intel）。
+双击打开的是一个**桌面窗口 + 托盘**（等价于 `serve --window`）：关窗只是隐藏，
+服务照常；托盘「退出」才停车。浏览器控制台 `http://127.0.0.1:8080/` 照常可用，
+CI/无桌面场景用 `serve --no-window` 切回旧行为。
+
+首次运行 Windows 在 exe 同目录、macOS 在 `~/Library/Application Support/CartridgeDB/`
+生成 `config.jsonc` / `data/` / `logs/`；整个目录拷走就是备份和迁移。未签名的
+macOS 包首次打开需右键 →「打开」，详见 [docs/desktop.md](docs/desktop.md)。
+也可以按 5.3 自己打包。
 
 #### 方式二：下载源码并运行
 
@@ -190,11 +200,13 @@ pymongo.MongoClient("mongodb://127.0.0.1:27017").demo.users.insert_one({"name": 
 | 形态       | 怎么做                                                        | 适用                             |
 | -------- | ---------------------------------------------------------- | ------------------------------ |
 | 一条命令起全部  | `python main.py serve`，读 `config.jsonc`                    | 日常开发                           |
+| 桌面窗口 + 托盘 | `python main.py serve --window`（双击 exe 默认）                | 不想开终端；关窗不停车，托盘退出 |
+| 旧控制台行为   | `python main.py serve --no-window`                         | CI、无桌面环境、容器                    |
 | 一进程多项目   | 设置页「项目 → 新建项目」：每项目一套端口 + 数据目录                              | 同时开发几个项目，互不污染                  |
 | 临时换控制台端口 | `python main.py serve --ui 8081`                           | 8080 被占用，或多份配置并行               |
 | 只开控制台    | 在设置页停掉全部服务                                                 | 管理项目/端口/配置；中间件页显示「服务未启动」，可一键启动 |
 | 换一份配置    | `python main.py serve --config other.jsonc`                | CI、演示、多环境                      |
-| 打包发布 exe | 双击 `build-release.cmd`，或 `python scripts/build_release.py` | 分发给没有 Python 的机器               |
+| 打包发布     | 双击 `build-release.cmd`，或 `python scripts/build_release.py` | 分发给没有 Python 的机器               |
 | 动手练习     | `jupyter lab notebooks/`                                   | 每中间件一本：连接 → 元数据 → 数据           |
 
 端口、鉴权、数据目录都在 `config.jsonc` 和 Web 设置页里管，命令行只保留
@@ -289,6 +301,7 @@ python -m tests.realenv.run_compare --json realenv/compare.json
 | 文档                                               | 内容                                           |
 | ------------------------------------------------ | -------------------------------------------- |
 | [docs/config.md](docs/config.md)                 | `config.jsonc`：多项目、服务选项、迁移                   |
+| [docs/desktop.md](docs/desktop.md)               | 桌面版：窗口与托盘、`--window/--no-window`、Gatekeeper 与数据目录 |
 | [docs/completeness.md](docs/completeness.md)     | 十三个中间件的能力完整度与边界一览（机器可读版 `completeness.json`） |
 | [docs/mysql.md](docs/mysql.md)                   | MySQL 5.7 / 8.0：协议、SQL 支持、双版本差异与边界           |
 | [docs/doris.md](docs/doris.md)                   | DorisCompat v1：协议、分析 SQL、复杂类型与明确边界          |

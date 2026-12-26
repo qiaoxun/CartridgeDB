@@ -56,7 +56,9 @@ class KafkaTestServer:
             "consumer_timeout_ms": 5000,
             "session_timeout_ms": 6000,
             "heartbeat_interval_ms": 1000,
-            "request_timeout_ms": 5000,
+            # Kafka 规范要求 request_timeout > session_timeout（老客户端不校验，
+            # 新版 kafka-python 与真实 broker 都会拒绝）
+            "request_timeout_ms": 30000,
             "client_id": "test-consumer",
         }
         params.update(kwargs)

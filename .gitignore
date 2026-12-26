@@ -17,3 +17,6 @@ dist/
 *.zip
 # 本地生成的运行配置（首次启动会自动创建）
 config.jsonc
+# 本地多实例的运行目录（第二实例的配置与数据）
+my-sa-config/
+my-sa-data/

@@ -53,11 +53,18 @@ def free_port() -> int:
 
 
 def can_bind(port: int) -> bool:
-    """端口现在能否被监听（与 ``serve`` 预检同口径：Windows 用独占绑定）。"""
+    """端口现在能否被监听（与 ``serve`` 预检同口径：Windows 用独占绑定）。
+
+    POSIX 上要带 ``SO_REUSEADDR``：serve 的 :func:`server.daemon.new_listener`
+    就带它，重启时能越过优雅关闭留下的 TIME_WAIT；不带的话 macOS 会把
+    ``bind`` 误报成 EADDRINUSE，测的不是「能不能重新监听」而是「有没有 TIME_WAIT」。
+    """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         if os.name == "nt":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
         return True
     except OSError:

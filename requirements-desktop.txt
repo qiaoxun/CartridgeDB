@@ -1,0 +1,17 @@
+# 桌面模式的客户端侧依赖（服务端核心仍是零依赖，见 README 原则一）
+# 只在 --window 模式 / 双击 exe 时用到；serve 在没装这些包时自动回退控制台模式。
+#
+#   pip install -r requirements-desktop.txt
+
+# 桌面窗口：系统 WebView 壳（Windows: WebView2；macOS: WKWebView）
+pywebview>=5.0
+
+# 托盘图标与菜单
+pystray>=0.19
+
+# pystray 画图标需要 Pillow
+Pillow>=10.0
+
+# Windows 后端需要 .NET 桥（pywebview 的 WebView2 后端依赖它；macOS 的
+# pyobjc 由 pywebview 自动带入，无需在此列出）。
+pythonnet>=3.0; sys_platform == "win32"

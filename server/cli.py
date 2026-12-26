@@ -21,6 +21,7 @@ import time
 import webbrowser
 from pathlib import Path
 
+from . import desktop
 from .config import (
     DEFAULT_CONFIG, PROJECT_SERVICES, Config, ConfigError, browser_url, load,
 )
@@ -228,13 +229,18 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="CartridgeDB" if is_frozen() else "python main.py serve",
         description="拉起 Web 控制台（另加配置里随 serve 自启动的服务）；端口与参数都在配置和 Web 设置页里管理",
         epilog="示例: CartridgeDB serve --ui 8081；CartridgeDB serve --force；"
-               "双击 exe 等价于 serve")
+               "双击 exe 等价于 serve --window（桌面窗口 + 托盘）")
     parser.add_argument("--config", default=None, metavar="FILE",
                         help="配置文件，默认项目根目录的 config.jsonc；缺失时自动生成/迁移")
     parser.add_argument("--ui", type=int, default=None, metavar="PORT",
                         help="临时覆盖 Web 控制台端口（只影响本次启动，不写回配置）")
     parser.add_argument("--force", action="store_true",
                         help="控制台端口被占用时先结束占用进程（只作用于控制台）")
+    parser.add_argument("--window", action="store_true",
+                        help="窗口模式：原生窗口 + 托盘（双击 exe 默认就是它）")
+    parser.add_argument("--no-window", action="store_true",
+                        help="禁用窗口模式，保持控制台行为（CI / 无桌面环境；"
+                             "源码运行不加参数时本来就是控制台模式）")
     return parser
 
 
@@ -268,9 +274,18 @@ def serve(argv: list[str]) -> int:
         log("WARN", "[serve] 当前使用旧 app.ini 只读兼容模式；建议删除 app.ini 让 "
                     "serve 自动生成 config.jsonc，或在 Web 设置页里保存")
 
+    # 窗口模式：--window / --no-window 显式优先，frozen（双击 exe）默认开启；
+    # 桌面依赖没装时回退控制台模式，行为与今天一致
+    window_mode = desktop.resolve_window_mode(args.window, args.no_window)
+    if window_mode and not desktop.available():
+        log("WARN", "[serve] 桌面依赖未安装（pip install -r requirements-desktop.txt），"
+                    "回退控制台模式")
+        window_mode = False
+
     bind = cfg.bind
     ui_port = args.ui if args.ui is not None else cfg.ui_port
-    ui_enabled = cfg.ui_enabled or args.ui is not None
+    # 窗口必须有控制台页面可加载：配置里 ui 关着也临时打开（只影响本次启动）
+    ui_enabled = cfg.ui_enabled or args.ui is not None or window_mode
 
     # 只认 config.jsonc 里 enabled=true（随 serve 自启动）的服务；其余留给设置页手动启动
     auto_targets: list[tuple[str, str, int]] = []
@@ -283,11 +298,25 @@ def serve(argv: list[str]) -> int:
         parser.error("没有要启动的服务：在 config.jsonc 里打开 ui.enabled，"
                      "或在设置页给服务打开自启动")
 
+    if window_mode and desktop.running_console(bind, ui_port):
+        # 已有一份 CartridgeDB 在跑：不再重复起服务（端口会撞），只开窗口接管
+        log("INFO", f"[serve] 检测到 {bind}:{ui_port} 已有一份 CartridgeDB 在跑，"
+                    "直接接管窗口，本进程不再重复起服务")
+        desktop.run_attach(bind, ui_port)
+        return 0
+
     if ui_enabled:
         # 控制台是唯一「必须起来」的东西，端口被占就交给用户处理；--force 也只作用于它
         if args.force:
             _force_free(bind, [("控制台", ui_port)])
-        if not _check_ports(bind, [("控制台", ui_port)]):
+        if window_mode:
+            # frozen 没有 stderr 可看，端口冲突直接弹窗说明
+            try:
+                probe(bind, ui_port)
+            except OSError as exc:
+                desktop.run_error("控制台端口被占用", _explain(bind, ui_port, exc))
+                return 1
+        elif not _check_ports(bind, [("控制台", ui_port)]):
             return 1
     for project in cfg.projects:
         log("INFO", f"[serve] 项目 {project.name}（{project.id}）数据目录: "
@@ -302,9 +331,14 @@ def serve(argv: list[str]) -> int:
                 snapshot = supervisor.start_ui(ui_port, boot=True)
             except ServiceError as exc:
                 log("ERROR", f"[ui] {exc.message}")
+                if window_mode:
+                    desktop.run_error("控制台启动失败", [exc.message])
                 return 1
             actual = (snapshot.get("server") or {}).get("uiPortActual") or ui_port
-            _open_browser(browser_url(bind, actual))
+            if window_mode:
+                log("INFO", f"[ui] 窗口即将加载 {browser_url(bind, actual)}")
+            else:
+                _open_browser(browser_url(bind, actual))
         booted = 0
         for project_id, name, port in auto_targets:
             try:
@@ -321,8 +355,12 @@ def serve(argv: list[str]) -> int:
         if not ui_enabled and not booted:
             log("ERROR", "[serve] 没有服务启动成功，退出")
             return 1
-        log("INFO", "[serve] 按 Ctrl+C 停止")
-        threading.Event().wait()
+        if window_mode:
+            # 阻塞到托盘「退出」/ 窗口销毁为止；服务停止由下面的 finally 统一做
+            desktop.run_window(supervisor, bind, actual)
+        else:
+            log("INFO", "[serve] 按 Ctrl+C 停止")
+            threading.Event().wait()
     except KeyboardInterrupt:
         log("INFO", "[serve] 收到 Ctrl+C，正在停止")
     finally:

@@ -1,11 +1,14 @@
-"""发布脚本的单元测试：版本递增、版本资源、sha256。"""
+"""发布脚本的单元测试：版本递增、版本资源、sha256、桌面模式参数。"""
 from __future__ import annotations
 
 import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.build_release import bump_version, sha256, write_version_file
+from scripts.build_release import (
+    DESKTOP_EXCLUDES, HIDDEN_IMPORTS, bump_version, parse_args, sha256,
+    write_version_file,
+)
 
 
 class ReleaseVersionTests(unittest.TestCase):
@@ -35,6 +38,23 @@ class ReleaseVersionTests(unittest.TestCase):
                 sha256(path),
                 "9309dfaac4e0d943b716fd276866d9589291b6333c464ba7ed0aaae924f01718",
             )
+
+
+class ReleaseModeTests(unittest.TestCase):
+    """桌面版默认；console 模式排除桌面依赖。"""
+
+    def test_default_mode_is_windowed(self):
+        self.assertEqual(parse_args([]).mode, "windowed")
+
+    def test_console_mode_selected(self):
+        self.assertEqual(parse_args(["--mode", "console"]).mode, "console")
+
+    def test_desktop_module_is_bundled(self):
+        self.assertIn("server.desktop", HIDDEN_IMPORTS)
+
+    def test_console_mode_excludes_desktop_dependencies(self):
+        for module in DESKTOP_EXCLUDES:
+            self.assertNotIn(module, HIDDEN_IMPORTS)
 
 
 if __name__ == "__main__":  # pragma: no cover

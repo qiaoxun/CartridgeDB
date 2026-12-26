@@ -5,6 +5,7 @@
     python main.py serve                       # 读 config.jsonc（缺失时自动生成/迁移）
     python main.py serve --config other.jsonc  # 换一份配置
     python main.py serve --ui 8081             # 临时覆盖控制台端口
+    python main.py serve --window              # 桌面窗口 + 托盘（双击 exe 默认）
     python main.py serve help                  # 查看参数
 
 端口、鉴权、项目等都在 ``config.jsonc`` 和启动后的 Web 设置页里管理。
@@ -23,12 +24,15 @@ def usage() -> str:
     return "\n".join([
         "用法: CartridgeDB-v<版本>.exe [serve] [--config config.jsonc] [--ui 8080] [--force]",
         "      python main.py serve [--config config.jsonc] [--ui 8080] [--force]",
+        "                         [--window | --no-window]",
         "      CartridgeDB-v<版本>.exe --version",
         "",
         "  serve   启动 Web 设置页（另起 config.jsonc 里随 serve 自启动的服务）",
         "          （默认 http://127.0.0.1:8080/ ，端口见 config.jsonc 的 ui）",
+        "  --window      桌面窗口 + 托盘；关闭窗口只是隐藏，托盘「退出」才停服务",
+        "  --no-window   禁用窗口模式，保持控制台行为（CI / 无桌面环境）",
         "",
-        "双击 exe（不带参数）等价于 serve；--help 查看本说明。",
+        "双击 exe（不带参数）等价于 serve --window；--help 查看本说明。",
     ])
 
 
