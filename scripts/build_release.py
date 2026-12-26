@@ -273,12 +273,18 @@ def smoke_test(exe: Path) -> None:
                     if response.status != 200 or len(response.read()) < 500:
                         raise RuntimeError(f"静态资源异常：{asset}（ui/ 可能没打进去）")
             # UI 是先起的，服务是随后逐个起的：轮询到 11 个都 running 为止。
+            # 轮询里的单次 HTTP 异常只算「还没好」，不能炸掉整个冒烟
+            # （Windows runner 的 HTTP 栈对 localhost 偶发 socket 超时）。
             running = 0
             overview_deadline = time.monotonic() + 20
             while time.monotonic() < overview_deadline:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/overview",
-                                            timeout=5) as response:
-                    overview = json.loads(response.read().decode("utf-8"))
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/overview",
+                                                timeout=5) as response:
+                        overview = json.loads(response.read().decode("utf-8"))
+                except (OSError, ValueError):
+                    time.sleep(0.3)
+                    continue
                 running = sum(1 for item in overview["data"]["middleware"]
                               if item["running"])
                 if running == len(services):
@@ -287,9 +293,12 @@ def smoke_test(exe: Path) -> None:
             if running != len(services):
                 raise RuntimeError(f"只启动了 {running}/{len(services)} 个中间件，"
                                    "检查 PyInstaller hidden-import 或启动日志")
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/completeness",
-                                        timeout=5) as response:
-                completeness = json.loads(response.read().decode("utf-8"))
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/completeness",
+                                            timeout=5) as response:
+                    completeness = json.loads(response.read().decode("utf-8"))
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"/api/completeness 读取失败：{exc}") from exc
             if not completeness["data"].get("middlewares"):
                 raise RuntimeError("docs/completeness.json 没打进去")
         finally:
