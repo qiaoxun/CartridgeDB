@@ -1,4 +1,4 @@
-"""SQLiteAnything 练习场共用工具：连接参数、健康检查、可选自启动。
+"""CartridgeDB 练习场共用工具：连接参数、健康检查、可选自启动。
 
 ``notebooks/`` 下每本笔记本的第一格都会调用 :func:`require`：
 端口已经在监听就什么都不做；没开就按 ``config.jsonc`` 的配置把服务拉起来。

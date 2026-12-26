@@ -528,7 +528,7 @@ class DorisSession:
         self._registered_functions: set[str] = set()
         self._register_function("DATABASE", 0, lambda: self.database)
         self._register_function("LAST_INSERT_ID", 0, lambda: self.last_insert_id)
-        self._register_function("VERSION", 0, lambda: "DorisCompat v1 (SQLiteAnything)")
+        self._register_function("VERSION", 0, lambda: "DorisCompat v1 (CartridgeDB)")
         self._register_function("LENGTH", 1, doris_length)
         self._register_function("LEFT", 2, left)
         self._register_function("RIGHT", 2, right)

@@ -69,7 +69,7 @@ class S3Middleware(Middleware):
         self.max_body = _config_int(config, "max_body", MAX_BODY_BYTES)
         self.clock_skew = _config_int(config, "clock_skew", DEFAULT_CLOCK_SKEW)
         #: ListBuckets / ACL 里回显的 owner（单用户本地服务）。
-        self.owner = {"id": "sqliteany", "display_name": "SQLiteAnything"}
+        self.owner = {"id": "sqliteany", "display_name": "CartridgeDB"}
         self.started = time.time()
         self.stopping = threading.Event()
         self._lock = threading.Lock()

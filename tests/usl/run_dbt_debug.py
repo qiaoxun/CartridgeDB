@@ -1,4 +1,4 @@
-"""Run the unchanged USL dbt Doris connection check against SQLiteAnything."""
+"""Run the unchanged USL dbt Doris connection check against CartridgeDB."""
 from __future__ import annotations
 
 import argparse
@@ -93,7 +93,7 @@ def _wait_ready(process: subprocess.Popen, port: int, log_path: Path) -> None:
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(
-                f"SQLiteAnything exited with status {process.returncode}.\n"
+                f"CartridgeDB exited with status {process.returncode}.\n"
                 f"{log_path.read_text(errors='replace')}"
             )
         if _tcp_ready(port):
@@ -267,7 +267,7 @@ def run(args: argparse.Namespace) -> int:
             if process_log.exists():
                 details = process_log.read_text(errors="replace")
                 if details:
-                    print(f"SQLiteAnything log:\n{details}", file=sys.stderr)
+                    print(f"CartridgeDB log:\n{details}", file=sys.stderr)
             return 1
         finally:
             if process is not None and process.poll() is None:

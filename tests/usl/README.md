@@ -1,10 +1,10 @@
 # Manual USL dbt-Doris connection check
 
-`run_dbt_debug.py` checks whether the **unchanged** `dbt-doris` adapter in the local USL DW image can connect to SQLiteAnything's Doris-compatible endpoint. It runs dbt's `debug --target doris` command only. A pass verifies the dbt project/profile checks and the adapter connection check; it does not run USL models, validate query compatibility, or claim distributed Doris behavior.
+`run_dbt_debug.py` checks whether the **unchanged** `dbt-doris` adapter in the local USL DW image can connect to CartridgeDB's Doris-compatible endpoint. It runs dbt's `debug --target doris` command only. A pass verifies the dbt project/profile checks and the adapter connection check; it does not run USL models, validate query compatibility, or claim distributed Doris behavior.
 
 ## Run
 
-From the SQLiteAnything repository root:
+From the CartridgeDB repository root:
 
 ```sh
 python tests/usl/run_dbt_debug.py
@@ -19,14 +19,14 @@ python tests/usl/run_dbt_debug.py \
   --port 19030
 ```
 
-By default, the script uses that USL checkout, the existing `universal-semantic-layer-dw-api:latest` image, and a randomly selected free local TCP port. Docker and the image must already be available. The container must resolve `host.docker.internal` to the host running SQLiteAnything.
+By default, the script uses that USL checkout, the existing `universal-semantic-layer-dw-api:latest` image, and a randomly selected free local TCP port. Docker and the image must already be available. The container must resolve `host.docker.internal` to the host running CartridgeDB.
 
 ## What it does
 
-1. Writes a temporary Doris-only SQLiteAnything config with `bind: 0.0.0.0`, a generated root password, temporary data, and a temporary process log. It starts `python main.py serve` from this repository.
-2. Waits for the selected Doris port and creates `salesforce_bronze` through SQLiteAnything's existing raw MySQL test client. No separate database client is installed or invoked.
+1. Writes a temporary Doris-only CartridgeDB config with `bind: 0.0.0.0`, a generated root password, temporary data, and a temporary process log. It starts `python main.py serve` from this repository.
+2. Waits for the selected Doris port and creates `salesforce_bronze` through CartridgeDB's existing raw MySQL test client. No separate database client is installed or invoked.
 3. Runs the selected image with `docker run --rm --network bridge`, mounts `${USL_ROOT}/dw/dbt_project` at `/usl/dbt_project` **read-only**, and invokes `dbt debug --target doris`. The project/profile locations point to that mount. dbt's target and logs go under `/tmp` inside the disposable container. The connection uses `host.docker.internal`, the selected port, and the generated credentials.
-4. Stops the SQLiteAnything process and removes only the harness's temporary files. Docker removes the one-shot container. It does not edit the USL checkout or repository files.
+4. Stops the CartridgeDB process and removes only the harness's temporary files. Docker removes the one-shot container. It does not edit the USL checkout or repository files.
 
 The run passes only when `profiles.yml file [OK found and valid]`, `dbt_project.yml file [OK found and valid]`, and `Connection test: [OK connection ok]` appear without another failed check. If dbt's only failed check is the git dependency check and its diagnostic says Git is unavailable, the script reports an environment warning and succeeds for connection compatibility. Any Doris connection failure or other failed dbt check fails the run.
 

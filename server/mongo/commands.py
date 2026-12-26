@@ -616,7 +616,7 @@ _UNIMPLEMENTED = (
 
 def _unimplemented(ctx: Context, cmd: dict) -> dict[str, Any]:
     name = command_name(cmd)
-    raise Unsupported(f"命令 {name} 未实现（SQLiteAnything 明确不支持）")
+    raise Unsupported(f"命令 {name} 未实现（CartridgeDB 明确不支持）")
 
 
 for _name in _UNIMPLEMENTED:

@@ -25,15 +25,15 @@ class ReleaseVersionTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertIn("filevers=(2, 3, 4, 0)", text)
             self.assertIn("StringStruct('FileVersion', '2.3.4-rc1')", text)
-            self.assertIn("OriginalFilename', 'SQLiteAnything-v2.3.4-rc1.exe'", text)
+            self.assertIn("OriginalFilename', 'CartridgeDB-v2.3.4-rc1.exe'", text)
 
     def test_sha256(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "x.bin"
-            path.write_bytes(b"SQLiteAnything")
+            path.write_bytes(b"CartridgeDB")
             self.assertEqual(
                 sha256(path),
-                "26205f9923f2b0c7d7dad533ed5192c43769c17e050701116b43e5b6dfa04ab8",
+                "9309dfaac4e0d943b716fd276866d9589291b6333c464ba7ed0aaae924f01718",
             )
 
 

@@ -1,14 +1,14 @@
-# Plan: Run USL (`docker-compose.single-postgres.deploy.yml`) on SQLiteAnything
+# Plan: Run USL (`docker-compose.single-postgres.deploy.yml`) on CartridgeDB
 
 Date: 2026-12-24
 Source reference: `/Users/joeyqiao/bot/projects/universal-semantic-layer/docker-compose.single-postgres.deploy.yml` (strictly read-only)
 
 ## Goal
 
-Run the 5 core USL application services from `docker-compose.single-postgres.deploy.yml` (`storage-api`, `ootb-api`, `etl-api`, `dw-api`, `web`) against a single containerized **SQLiteAnything** instance replacing `postgres`, `doris-fe`, and `doris-be`, while keeping:
+Run the 5 core USL application services from `docker-compose.single-postgres.deploy.yml` (`storage-api`, `ootb-api`, `etl-api`, `dw-api`, `web`) against a single containerized **CartridgeDB** instance replacing `postgres`, `doris-fe`, and `doris-be`, while keeping:
 
 - `/Users/joeyqiao/bot/projects/universal-semantic-layer` strictly **read-only / unchanged**
-- SQLiteAnything server strictly **zero third-party dependencies** (Python stdlib + SQLite only)
+- CartridgeDB server strictly **zero third-party dependencies** (Python stdlib + SQLite only)
 - Honest local/single-node dev semantics (non-TLS, loopback-only host ports, fake secrets, no distributed Doris equivalence claims)
 
 ## Agreed Design Decisions
@@ -16,10 +16,10 @@ Run the 5 core USL application services from `docker-compose.single-postgres.dep
 | Topic | Decision |
 |---|---|
 | Service scope | All 5 core services in `deploy.yml`: `storage-api`, `ootb-api`, `etl-api`, `dw-api`, `web` (the 3 undeployed backends `ot-extractor`, `parser`, `da-api` stay out of scope, matching `deploy.yml`). |
-| Topology | Single SQLiteAnything container (`python:3.12-slim`, zero pip installs) replacing `postgres`, `doris-fe`, and `doris-be`. Uses already-local `universal-semantic-layer-*:latest` images. |
+| Topology | Single CartridgeDB container (`python:3.12-slim`, zero pip installs) replacing `postgres`, `doris-fe`, and `doris-be`. Uses already-local `universal-semantic-layer-*:latest` images. |
 | Compose location | `realenv/usl/` (matches existing `realenv/` layout and TODO §0.1). |
 | `pgwire` multi-DB / multi-user | **Opt-in** `databases` + `users` configuration in `config.jsonc` routing each logical database (`usl-web`, `etl_metadata`, `etl_data`, `ootb_catalog`, `dw`, plus `bi_semantic_dw`) to `<data_dir>/pgwire/<db>.db` on port `5432`. Default single-file `pgwire.db` behavior remains unchanged for existing configs/tests. |
-| `pgwire` ↔ `doris` catalog | Both run inside the same SQLiteAnything container, so `pg_etl_data` connects to `127.0.0.1:5432/etl_data` over loopback with zero weakening of `allowed_pg_hosts`. |
+| `pgwire` ↔ `doris` catalog | Both run inside the same CartridgeDB container, so `pg_etl_data` connects to `127.0.0.1:5432/etl_data` over loopback with zero weakening of `allowed_pg_hosts`. |
 | `memory_block` (port `8040`) | Kept loopback-only and disabled by default in Compose; enable only via an explicit dev-only forwarder when testing `linkedFactors` / `cross-verify`. |
 | Bootstrap | Auto-provision configured `pgwire` databases/users from `config.jsonc`, plus a one-shot init step creating Doris `ontology` DB and `pg_etl_data` catalog (pointing at `127.0.0.1:5432/etl_data`). |
 | `storage-api` PAT key | Generate a gitignored throwaway dev RSA key in `realenv/usl/` (via `openssl`) and mount read-only to `/run/secrets/pat_signing_key.pem` so PAT/JWKS endpoints work out of the box. |
@@ -58,7 +58,7 @@ Inside sqliteanything container:
 
 ## Phased Implementation Plan
 
-### Phase 1 — SQLiteAnything container, opt-in multi-DB `pgwire`, `realenv/usl/`, and `storage-api`
+### Phase 1 — CartridgeDB container, opt-in multi-DB `pgwire`, `realenv/usl/`, and `storage-api`
 
 **Files to add/change:**
 - `Dockerfile` (minimal `python:3.12-slim`, stdlib only, runs `python main.py serve --config ...`)

@@ -1,16 +1,16 @@
-# SQLiteAnything
+# CartridgeDB
 
 **一个 Python 进程 + 几个 SQLite 文件，顶掉本地开发要装的一整排中间件。**
 
 ## 1. 项目名称
 
-**SQLiteAnything** —— 一个"十三合一"的中间件卡带。
-
-名字取自两篇文章的说法：*Postgres for everything*、*SQLite for everything*。既然一个 SQLite 文件就能解决大部分问题，那就把常用中间件全部装进同一个程序里。
+**CartridgeDB** —— 一个"十三合一"的中间件卡带：像游戏卡带一样插进主机就能跑，
+一个进程把 PG、MySQL、Doris、Redis、Mongo、ES、Neo4j、S3、Kafka、MQTT、Nacos、
+Qdrant、Milvus 全部仿真出来。
 
 ## 2. 项目描述
 
-SQLiteAnything 把十三种常用中间件打包进一个进程：启动后按需拉起一个个**真协议端口**（握手、帧格式、错误码都按真实实现来，不是函数级 mock），每种中间件的数据落在自己的 `.db` 文件里（WAL 模式）。
+CartridgeDB 把十三种常用中间件打包进一个进程：启动后按需拉起一个个**真协议端口**（握手、帧格式、错误码都按真实实现来，不是函数级 mock），每种中间件的数据落在自己的 `.db` 文件里（WAL 模式）。
 
 它有一个主控程序提供 Web 控制台，你可以在页面上自由启用、停用任意中间件，改端口、建多套互不干扰的项目环境。服务端只用 Python 标准库 + SQLite，零第三方依赖；客户端侧的官方驱动一行代码都不用改，连默认端口就能读写。
 
@@ -66,7 +66,7 @@ python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件�
 
 为了跑通一个 demo，传统做法得在本机装好 Redis、MongoDB、Elasticsearch、Neo4j、MinIO、Kafka、Nacos。每一个都有版本、端口、账号、内存占用和一份安装文档。
 
-| 传统方式                  | SQLiteAnything             |
+| 传统方式                  | CartridgeDB             |
 | --------------------- | -------------------------- |
 | 逐个下载、安装、启动、配置中间件      | 一条命令起控制台，13 个中间件在页面上按需一键启动 |
 | 同事 clone 完仓库，第一件事是配环境 | clone 完直接读代码、直接跑           |
@@ -165,12 +165,12 @@ python main.py serve          # 起控制台 http://127.0.0.1:8080/，中间件�
 
 #### 方式一：直接下载 exe 运行
 
-从 Releases 页面下载 `SQLiteAnything-vX.Y.Z.exe`，双击即可——等价于执行 `serve`。首次运行会在 exe 同目录生成 `config.jsonc` / `data/` / `logs/`，不写注册表、不依赖安装路径；整个目录拷走就是备份和迁移。也可以按 5.3 自己打包。
+从 Releases 页面下载 `CartridgeDB-vX.Y.Z.exe`，双击即可——等价于执行 `serve`。首次运行会在 exe 同目录生成 `config.jsonc` / `data/` / `logs/`，不写注册表、不依赖安装路径；整个目录拷走就是备份和迁移。也可以按 5.3 自己打包。
 
 #### 方式二：下载源码并运行
 
 ```bash
-cd SQLiteAnything
+cd CartridgeDB
 python main.py serve
 ```
 
@@ -211,9 +211,9 @@ python scripts\build_release.py --bump patch
 产物：
 
 ```text
-dist/SQLiteAnything-v1.0.0.exe
-dist/SQLiteAnything-v1.0.0.sha256
-dist/SQLiteAnything-v1.0.0.zip
+dist/CartridgeDB-v1.0.0.exe
+dist/CartridgeDB-v1.0.0.sha256
+dist/CartridgeDB-v1.0.0.zip
 ```
 
 版本号只在 `server/version.py` 维护；exe 双击等价于 `serve`。打包脚本会自动做一次"全部中间件启动 +
@@ -304,6 +304,10 @@ python -m tests.realenv.run_compare --json realenv/compare.json
 
 如果你也曾为了跑通一个 demo 在本机开一排容器——这个项目就是为你写的。
 
-## 6. 许可
+## 6. 许可与致谢
 
 [MIT License](LICENSE)。
+
+本项目衍生自 [topcss/SQLiteAnything](https://github.com/topcss/SQLiteAnything)（MIT），
+在其基础上扩展了 PostgreSQL/Doris 协议兼容层、Prisma 7 支持、Web 控制台与测试体系。
+感谢原作者 topcss 的出色工作。

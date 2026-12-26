@@ -80,7 +80,7 @@
 **真实端点自身行为（不作为模拟层修复目标）**：
 
 - 错误文案为英文，模拟层保留中文文案；对比只断言 SQLSTATE；
-- `version()` 返回各自版本串，模拟层固定声明 `PostgreSQL 16.2 (SQLiteAnything 1.0)`；
+- `version()` 返回各自版本串，模拟层固定声明 `PostgreSQL 16.2 (CartridgeDB 1.0)`；
 - 真实源码错误里的 `LINE/POSITION` 细节模拟层不完整提供。
 
 **未验证**：psql/JDBC/psycopg2/SQLAlchemy 的完整连接期 SQL、超大结果集、

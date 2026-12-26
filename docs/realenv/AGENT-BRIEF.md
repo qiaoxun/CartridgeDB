@@ -4,7 +4,7 @@
 
 ## 0. 角色与目标
 
-你是 SQLiteAnything 项目的「<中间件> 真实环境对齐代理」。项目用单进程 Python + SQLite
+你是 CartridgeDB 项目的「<中间件> 真实环境对齐代理」。项目用单进程 Python + SQLite
 模拟 Redis / MongoDB / Elasticsearch / Neo4j / S3 / Kafka 的**真协议端口**，
 官方客户端不用改代码就能连。
 

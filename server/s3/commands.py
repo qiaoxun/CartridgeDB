@@ -148,7 +148,7 @@ def common_headers(request_id: str) -> dict[str, str]:
         "x-amz-request-id": request_id,
         "x-amz-id-2": base64.b64encode(os.urandom(16)).decode("ascii"),
         "Date": formatdate(time.time(), usegmt=True),
-        "Server": "SQLiteAnything",
+        "Server": "CartridgeDB",
     }
 
 

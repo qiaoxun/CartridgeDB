@@ -32,7 +32,7 @@
 | 1 | 多行 `INSERT` 的 `LAST_INSERT_ID()` | 返回**第一行**的自增值（`1`） | 原先返回最后一行（`2`）；改为按 `affected` 回推第一行 |
 | 2 | `DECIMAL` 文本表示 | `1.50`（按列小数位补零） | 原先 `1.5`；改为按列的 `decimals` 格式化 |
 | 3 | 结果列类型 | `DECIMAL`/`DATETIME` 由声明类型决定 | 原先只按 Python 值推断（变成 `DOUBLE`/字符串）；改为优先查 `information_schema` 声明类型 |
-| 4 | `@@version_comment` | `MySQL Community Server (GPL)` / `- GPL` | 原先 `SQLiteAnything`；改为按版本返回 MySQL 文案 |
+| 4 | `@@version_comment` | `MySQL Community Server (GPL)` / `- GPL` | 原先 `CartridgeDB`；改为按版本返回 MySQL 文案 |
 | 5 | `ON DUPLICATE KEY UPDATE` 未列出的列 | 保留原值 | 原先是 `INSERT OR REPLACE`（整行覆盖）；改为 `ON CONFLICT(<PK/唯一键>) DO UPDATE` |
 | 6 | `caching_sha2` 空密码 | 直接回 OK | 原先仍发 `AuthMoreData(0x03)`，PyMySQL 报序号错误；改为空 token 直接 OK |
 | 7 | `TRUNCATE` 非自增表 | 正常 | 原先固定删 `sqlite_sequence`，表不存在时报错；改为先探测再删 |

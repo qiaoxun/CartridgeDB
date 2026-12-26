@@ -46,7 +46,7 @@ from .sql import (
     with_sql_limits,
 )
 
-SERVER_VERSION = f"5.7.99-DorisCompat-v1-SQLiteAnything-{__version__}"
+SERVER_VERSION = f"5.7.99-DorisCompat-v1-CartridgeDB-{__version__}"
 AUTH_PLUGIN = auth.MYSQL_NATIVE_PASSWORD
 SERVER_CAPABILITIES = wire.SERVER_CAPABILITIES & ~(
     wire.CLIENT_PS_MULTI_RESULTS

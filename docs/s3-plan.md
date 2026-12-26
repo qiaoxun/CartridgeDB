@@ -340,7 +340,7 @@ XML/二进制响应；所有 `S3Error`/`AuthError` 转 `error_xml`，未知异�
 x-amz-request-id: <16 hex>
 x-amz-id-2: <base64 随机>
 Date: <RFC1123>
-Server: SQLiteAnything
+Server: CartridgeDB
 ```
 
 `core.py`：

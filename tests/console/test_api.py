@@ -22,7 +22,7 @@ class StaticTests(ConsoleCase):
         status, headers, body = self.server.request("GET", "/")
         self.assertEqual(status, 200)
         self.assertIn("text/html", headers["content-type"])
-        self.assertIn(b"SQLiteAnything Console", body)
+        self.assertIn(b"CartridgeDB Console", body)
         self.assertIn(b"/assets/app.js", body)
 
     def test_assets_are_served(self):
@@ -60,7 +60,7 @@ class OverviewTests(ConsoleCase):
         status, payload = self.server.api("GET", "/api/overview")
         self.assertEqual(status, 200)
         data = payload["data"]
-        self.assertEqual(data["name"], "SQLiteAnything")
+        self.assertEqual(data["name"], "CartridgeDB")
         names = {item["name"] for item in data["middleware"]}
         self.assertIn("s3", names)
         self.assertIn("nacos", names)

@@ -217,7 +217,7 @@ class PgClient:
             ("user", self.user),
             ("database", self.database),
             ("client_encoding", "UTF8"),
-            ("application_name", "SQLiteAnything-DorisCompat"),
+            ("application_name", "CartridgeDB-DorisCompat"),
         ]
         body = struct.pack("!I", PROTOCOL_VERSION)
         for key, value in params:

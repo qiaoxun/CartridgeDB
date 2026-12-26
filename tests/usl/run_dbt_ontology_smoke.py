@@ -1,4 +1,4 @@
-"""Run the supported unchanged USL dbt_ontology slice against SQLiteAnything."""
+"""Run the supported unchanged USL dbt_ontology slice against CartridgeDB."""
 from __future__ import annotations
 
 import argparse
@@ -322,7 +322,7 @@ def _wait_ready(process: subprocess.Popen, port: int, log_path: Path) -> None:
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(
-                f"SQLiteAnything exited with status {process.returncode}.\n"
+                f"CartridgeDB exited with status {process.returncode}.\n"
                 f"{log_path.read_text(encoding='utf-8', errors='replace')}"
             )
         if _tcp_ready(port):
@@ -577,7 +577,7 @@ def run(args: argparse.Namespace) -> int:
                 details = process_log.read_text(encoding="utf-8", errors="replace")
                 if details:
                     print(
-                        redact_secrets(f"SQLiteAnything log:\n{details}", secrets_to_hide),
+                        redact_secrets(f"CartridgeDB log:\n{details}", secrets_to_hide),
                         file=sys.stderr,
                     )
             exit_code = 1
@@ -593,7 +593,7 @@ def run(args: argparse.Namespace) -> int:
                 _stop_process(server_process)
             except Exception as exc:  # noqa: BLE001 - report cleanup failure cleanly
                 cleanup_errors.append(
-                    redact_secrets(f"Cleanup step failed (stop SQLiteAnything server): {exc}", secrets_to_hide)
+                    redact_secrets(f"Cleanup step failed (stop CartridgeDB server): {exc}", secrets_to_hide)
                 )
 
             if before_status is not None:

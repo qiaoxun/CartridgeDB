@@ -1,4 +1,4 @@
-"""SQLiteAnything release 打包：一条命令生成带版本号的单文件 exe。
+"""CartridgeDB release 打包：一条命令生成带版本号的单文件 exe。
 
 用法（在项目根目录执行）::
 
@@ -9,9 +9,9 @@
 
 产物::
 
-    dist/SQLiteAnything-v1.0.0.exe
-    dist/SQLiteAnything-v1.0.0.sha256
-    dist/SQLiteAnything-v1.0.0.zip
+    dist/CartridgeDB-v1.0.0.exe
+    dist/CartridgeDB-v1.0.0.sha256
+    dist/CartridgeDB-v1.0.0.zip
 
 设计要点：
 
@@ -75,7 +75,7 @@ def force_utf8_stdio() -> None:
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="打包 SQLiteAnything 单文件 exe（带版本号）",
+        description="打包 CartridgeDB 单文件 exe（带版本号）",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("--version", default=None,
@@ -125,12 +125,12 @@ def write_version_file(path: Path, version: str) -> None:
   kids=[
     StringFileInfo([
       StringTable('040904B0', [
-        StringStruct('CompanyName', 'SQLiteAnything'),
-        StringStruct('FileDescription', 'SQLiteAnything - all-in-one middleware server'),
+        StringStruct('CompanyName', 'CartridgeDB'),
+        StringStruct('FileDescription', 'CartridgeDB - all-in-one middleware server'),
         StringStruct('FileVersion', '{version}'),
-        StringStruct('InternalName', 'SQLiteAnything'),
-        StringStruct('OriginalFilename', 'SQLiteAnything-v{version}.exe'),
-        StringStruct('ProductName', 'SQLiteAnything'),
+        StringStruct('InternalName', 'CartridgeDB'),
+        StringStruct('OriginalFilename', 'CartridgeDB-v{version}.exe'),
+        StringStruct('ProductName', 'CartridgeDB'),
         StringStruct('ProductVersion', '{version}')
       ])
     ]),
@@ -238,7 +238,7 @@ def smoke_test(exe: Path) -> None:
                 raise RuntimeError(f"等待 {health} 超时：{last_error}")
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as response:
                 page = response.read(512).decode("utf-8", "replace")
-            if "SQLiteAnything Console" not in page:
+            if "CartridgeDB Console" not in page:
                 raise RuntimeError("首页不是控制台 HTML（ui/ 可能没打进去）")
             for asset in ("/assets/app.js", "/assets/app.css", "/assets/icons.js"):
                 with urllib.request.urlopen(
@@ -270,20 +270,20 @@ def smoke_test(exe: Path) -> None:
 
 
 def make_zip(exe: Path, version: str, output: Path) -> Path:
-    zip_path = output / f"SQLiteAnything-v{version}.zip"
-    readme = f"""SQLiteAnything v{version}
+    zip_path = output / f"CartridgeDB-v{version}.zip"
+    readme = f"""CartridgeDB v{version}
 ==============================
 
-1. 双击 SQLiteAnything-v{version}.exe 启动（等价于 serve）。
+1. 双击 CartridgeDB-v{version}.exe 启动（等价于 serve）。
 2. 首次运行会在 exe 同目录生成：
    - config.jsonc（端口、项目、鉴权）
    - data/（每个中间件一个 .db）
    - logs/serve.log
 3. 浏览器打开 http://127.0.0.1:8080/ （端口见 config.jsonc 的 ui.port）。
 4. 命令行：
-   SQLiteAnything-v{version}.exe --version
-   SQLiteAnything-v{version}.exe serve --ui 8081
-   SQLiteAnything-v{version}.exe serve --force
+   CartridgeDB-v{version}.exe --version
+   CartridgeDB-v{version}.exe serve --ui 8081
+   CartridgeDB-v{version}.exe serve --force
 
 安全提示：控制台默认只监听 127.0.0.1，且直接读写 SQLite 文件；不要暴露公网。
 """
@@ -325,7 +325,7 @@ def main(argv=None) -> int:
         shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
 
-    exe_stem = f"SQLiteAnything-v{version}"
+    exe_stem = f"CartridgeDB-v{version}"
     exe_path = output / (f"{exe_stem}.exe" if os.name == "nt" else exe_stem)
     for stale in (exe_path,
                   output / f"{exe_stem}.sha256",
@@ -353,7 +353,7 @@ def main(argv=None) -> int:
         command += ["--hidden-import", module]
     command.append(str(ROOT / "main.py"))
 
-    print(f"[release] 打包 SQLiteAnything v{version}")
+    print(f"[release] 打包 CartridgeDB v{version}")
     print("[release] " + " ".join(command))
     started = time.perf_counter()
     result = subprocess.run(command, cwd=ROOT)

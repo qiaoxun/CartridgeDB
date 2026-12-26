@@ -3,9 +3,9 @@
 目标：一条命令/双击一个脚本，产出：
 
 ```text
-dist/SQLiteAnything-v1.0.0.exe
-dist/SQLiteAnything-v1.0.0.sha256
-dist/SQLiteAnything-v1.0.0.zip
+dist/CartridgeDB-v1.0.0.exe
+dist/CartridgeDB-v1.0.0.sha256
+dist/CartridgeDB-v1.0.0.zip
 ```
 
 exe 是 PyInstaller `--onefile` 单文件，内置 Python 运行时、`ui/` 静态资源和
@@ -68,7 +68,7 @@ python scripts\build_release.py --no-smoke      :: 跳过启动冒烟
 ## 4. 首次运行目录
 
 ```text
-SQLiteAnything-v1.0.0.exe
+CartridgeDB-v1.0.0.exe
 config.jsonc        # 首次启动自动生成
 data/               # 每个中间件一个 .db
 logs/serve.log
@@ -80,11 +80,11 @@ exe 放在只读目录（如 `Program Files`）时，配置/数据写不进去�
 ## 5. 运行参数
 
 ```bat
-SQLiteAnything-v1.0.0.exe --version
-SQLiteAnything-v1.0.0.exe                       :: 双击等价于 serve
-SQLiteAnything-v1.0.0.exe --ui 8081             :: 等价于 serve --ui 8081
-SQLiteAnything-v1.0.0.exe serve --config D:\sa\config.jsonc
-SQLiteAnything-v1.0.0.exe serve --force         :: 端口被占时结束占用进程（危险）
+CartridgeDB-v1.0.0.exe --version
+CartridgeDB-v1.0.0.exe                       :: 双击等价于 serve
+CartridgeDB-v1.0.0.exe --ui 8081             :: 等价于 serve --ui 8081
+CartridgeDB-v1.0.0.exe serve --config D:\sa\config.jsonc
+CartridgeDB-v1.0.0.exe serve --force         :: 端口被占时结束占用进程（危险）
 ```
 
 默认控制台：`http://127.0.0.1:8080/`。
@@ -95,7 +95,7 @@ SQLiteAnything-v1.0.0.exe serve --force         :: 端口被占时结束占用�
 
 ```bat
 signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 ^
-  /a dist\SQLiteAnything-v1.0.0.exe
+  /a dist\CartridgeDB-v1.0.0.exe
 ```
 
 签名后重新生成 sha256 与 zip，或把签名步骤接在 `build_release.py` 之后。

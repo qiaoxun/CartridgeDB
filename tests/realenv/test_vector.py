@@ -1,4 +1,4 @@
-"""Qdrant 双目标对比：同一份用例跑真实 Qdrant 1.20.3 与 SQLiteAnything 模拟层。
+"""Qdrant 双目标对比：同一份用例跑真实 Qdrant 1.20.3 与 CartridgeDB 模拟层。
 
 真实端点默认 ``127.0.0.1:16333``（官方 Windows 二进制，存储目录
 ``D:\\realenv\\qdrant``）；模拟层由 :class:`ParityCase` 起子进程、

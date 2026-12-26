@@ -395,12 +395,12 @@ export async function render(root, ctx) {
       <section class="settings-pane ${state.active === "about" ? "" : "hidden"}"
                data-pane-body="about">
         <h2 class="settings-heading">关于</h2>
-        <p class="settings-sub">SQLiteAnything 把一个 Python 服务 + SQLite 变成一排中间件的真协议端口；
+        <p class="settings-sub">CartridgeDB 把一个 Python 服务 + SQLite 变成一排中间件的真协议端口；
         多项目共用进程，各自一套端口与数据目录。</p>
         <div class="settings-card">
           <div class="settings-about">
             <dl class="settings-kv">
-              <dt>控制台</dt><dd>SQLiteAnything Console · 1.0</dd>
+              <dt>控制台</dt><dd>CartridgeDB Console · 1.0</dd>
               <dt>项目</dt><dd>${formatNumber((data.projects || []).length)} 个（当前 ${esc(project.name || "")}）</dd>
               <dt>配置文件</dt><dd class="mono">${esc(server.configPath || "")}</dd>
               <dt>当前数据目录</dt><dd class="mono">${esc(project.data || "")}</dd>

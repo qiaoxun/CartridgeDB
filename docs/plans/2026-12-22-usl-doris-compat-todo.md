@@ -1,10 +1,10 @@
 # USL ↔ DorisCompat Compatibility TODO
 
-**Goal:** Run unchanged `universal-semantic-layer` Doris workloads against SQLiteAnything by implementing their observable requirements in DorisCompat.
+**Goal:** Run unchanged `universal-semantic-layer` Doris workloads against CartridgeDB by implementing their observable requirements in DorisCompat.
 
 **Execution rule:** Complete tasks in order. Dispatch a fresh implementation subagent for each checkbox group, require tests first, run a separate code-review subagent, fix findings, then commit that task before starting the next one.
 
-**External repository rule:** `/Users/joeyqiao/bot/projects/universal-semantic-layer` is read-only. Do not create, modify, or commit files there. Integration fixtures and Compose files belong in SQLiteAnything.
+**External repository rule:** `/Users/joeyqiao/bot/projects/universal-semantic-layer` is read-only. Do not create, modify, or commit files there. Integration fixtures and Compose files belong in CartridgeDB.
 
 **Compatibility boundary:** Implement faithful local behavior where SQLite can provide the same client-visible result. Distributed storage, replicas, FE/BE scheduling, and high availability cannot be made real inside SQLite; expose only the single-node responses USL observes, and document the missing distributed guarantees.
 
@@ -28,7 +28,7 @@
 
 **Current smoke result:** dbt 1.10.18 / dbt-doris 1.0.0 on the unchanged DW image passed profile, project, and Doris connection checks. The image lacks Git, so the runner reports that dependency check as a warning only after the database connection marker succeeds. This tests adapter connectivity, not dbt compile/materialization or USL storage-api behavior.
 
-**Acceptance:** A full Compose/integration harness must validate, touch only SQLiteAnything files and temporary artifacts, and record failures without hiding unsupported behavior.
+**Acceptance:** A full Compose/integration harness must validate, touch only CartridgeDB files and temporary artifacts, and record failures without hiding unsupported behavior.
 
 ## Milestone 1 — MySQL session and wire blockers
 
@@ -120,7 +120,7 @@ Named constraints are stored in the additive SQLite catalog and rendered by `SHO
 - [x] Preserve key model, constraints, auto-increment sequence, comments, data, and catalog metadata.
 - [x] Roll back the complete rebuild on any SQLite or catalog failure.
 
-Scope: key/AUTO_INCREMENT/named UNIQUE columns cannot be modified. Narrowing, cross-storage conversions, removing a DEFAULT, and using MODIFY to drop a column remain unsupported. This milestone validates the SQL behavior with SQLiteAnything-owned tests only; it does not modify or execute the external USL repository.
+Scope: key/AUTO_INCREMENT/named UNIQUE columns cannot be modified. Narrowing, cross-storage conversions, removing a DEFAULT, and using MODIFY to drop a column remain unsupported. This milestone validates the SQL behavior with CartridgeDB-owned tests only; it does not modify or execute the external USL repository.
 
 ### 2.6 Table rename and swap
 
@@ -274,7 +274,7 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 - [x] Integrate with `BITMAP_AGG(entity_id)` and the local USL-shaped guided-scan query.
 - [x] Preserve project isolation and reject missing/expired blocks, dynamic TVF syntax, and all write/DDL use.
 
-**Current acceptance:** SQLiteAnything-owned HTTP, SQL, prepared, quota, concurrency, restart-cleanup, and bitmap-guided-scan tests pass. Unchanged USL deep multi-hop and linked-factor scoring tests remain unrun because remote/container memory-block access is intentionally not enabled without a trusted TLS bridge.
+**Current acceptance:** CartridgeDB-owned HTTP, SQL, prepared, quota, concurrency, restart-cleanup, and bitmap-guided-scan tests pass. Unchanged USL deep multi-hop and linked-factor scoring tests remain unrun because remote/container memory-block access is intentionally not enabled without a trusted TLS bridge.
 
 ## Milestone 7 — FE facade and administrative compatibility
 
@@ -346,7 +346,7 @@ Local scope: `BITMAP` maps to a checked SQLite BLOB using versioned `SABM1` seri
 
 ### 9.5 Regression and documentation
 
-- [x] Run all SQLiteAnything Doris, MySQL, console, e2e, packaging, and security tests. *(Full `python3 -m pytest -q`: `3210 passed, 537 skipped, 916 subtests passed`; zero failures in DorisCompat [402 tests], MySQL, pgwire, console, server, or USL. Remaining `13 failed / 81 errors` are missing optional client packages [`elasticsearch`, `neo4j`, `redis`, `pymongo`, `kafka`, `paho`] plus 1 unrelated `tests/e2e/test_s3.py::S3LifecycleE2E::test_c08_stop_and_release_port` port-release failure.)*
+- [x] Run all CartridgeDB Doris, MySQL, console, e2e, packaging, and security tests. *(Full `python3 -m pytest -q`: `3210 passed, 537 skipped, 916 subtests passed`; zero failures in DorisCompat [402 tests], MySQL, pgwire, console, server, or USL. Remaining `13 failed / 81 errors` are missing optional client packages [`elasticsearch`, `neo4j`, `redis`, `pymongo`, `kafka`, `paho`] plus 1 unrelated `tests/e2e/test_s3.py::S3LifecycleE2E::test_c08_stop_and_release_port` port-release failure.)*
 - [x] Run clean-volume and repeated-run USL acceptance tests. *(`run_storage_api_smoke.py` passed 2/2 clean-volume runs; `run_dbt_ontology_smoke.py` passed 2/2 subsequent clean-volume runs [`20/20` in `0.80s`/`0.86s` + `--full-refresh` swap in `0.42s`], noting one transient early exit without dbt summary line immediately following the `storage-api` runs.)*
 - [x] Update `docs/doris.md`, `docs/completeness.json`, `docs/completeness.md`, and real-environment reports after each supported milestone. *(Fixed 4 stale statements in `docs/doris.md`: `BITMAP` 100k `parse_bitmap` cap, local `BITMAP` support wording, opt-in TLSv1.2+, and local `memory_block` HTTP API wording; synced `docs/completeness.json` [`tests: 402`], `docs/completeness.md`, and `docs/realenv/doris.md`.)*
 - [x] Keep distributed-only Doris behavior explicitly documented as local emulation rather than production equivalence.

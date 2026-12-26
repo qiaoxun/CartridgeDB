@@ -1,4 +1,4 @@
-"""Kafka 双目标 parity：真实 Kafka 3.9.1（KRaft 单 broker）vs SQLiteAnything 模拟层。
+"""Kafka 双目标 parity：真实 Kafka 3.9.1（KRaft 单 broker）vs CartridgeDB 模拟层。
 
 同一份用例在 ``SQLITEANY_E2E_TARGET=real`` 下连 127.0.0.1:19092，在 ``sim`` 下
 连自动拉起的模拟层子进程。断言只写 **kafka-python 客户端可观察到的协议行为**：

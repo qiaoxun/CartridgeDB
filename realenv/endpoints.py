@@ -56,7 +56,7 @@ PG_DATABASE = os.environ.get("SQLITEANY_REAL_PG_DATABASE", "postgres")
 MYSQL_USER = os.environ.get("SQLITEANY_REAL_MYSQL_USER", "root")
 MYSQL_PASSWORD = os.environ.get("SQLITEANY_REAL_MYSQL_PASSWORD", "root")
 
-#: ``tests/realenv`` 里用来选择目标：``real``（真实容器）或 ``sim``（SQLiteAnything）
+#: ``tests/realenv`` 里用来选择目标：``real``（真实容器）或 ``sim``（CartridgeDB）
 TARGET = os.environ.get("SQLITEANY_E2E_TARGET", "sim").strip().lower()
 
 ALL = {

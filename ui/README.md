@@ -1,4 +1,4 @@
-# SQLiteAnything Web 控制台（`ui/`）
+# CartridgeDB Web 控制台（`ui/`）
 
 一个**无构建步骤、离线可用**的单页应用：深色侧栏 + 页面路由 + 原生 ES Module。
 它由 `python main.py serve` 启动（端口见 `config.jsonc` 的 `ui.port`，默认 8080），

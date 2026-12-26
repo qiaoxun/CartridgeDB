@@ -45,7 +45,7 @@ XSI_XMLNS = "http://www.w3.org/2001/XMLSchema-instance"
 MAX_BODY_BYTES = 1024 * 1024
 #: 默认 owner：本地单用户场景，ID 与 DisplayName 相同即可。
 DEFAULT_OWNER_ID = "sqliteany"
-DEFAULT_OWNER_NAME = "SQLiteAnything"
+DEFAULT_OWNER_NAME = "CartridgeDB"
 #: CompleteMultipartUpload 允许的分片编号范围。
 MIN_PART_NUMBER = 1
 MAX_PART_NUMBER = 10000

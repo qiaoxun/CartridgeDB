@@ -460,7 +460,7 @@ def _split_top(text: str, separator: str = ",") -> list[str]:
 
 _SYSTEM_VARIABLES = {
     "version": None,  # 动态
-    "version_comment": "SQLiteAnything",
+    "version_comment": "CartridgeDB",
     "version_compile_os": "Win64" if __import__("os").name == "nt" else "Linux",
     "version_compile_machine": "x86_64",
     "character_set_client": "utf8mb4",

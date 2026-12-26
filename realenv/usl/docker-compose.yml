@@ -1,5 +1,5 @@
 # Local dev/integration Compose stack running unchanged USL services against
-# a single SQLiteAnything container replacing postgres, doris-fe, and doris-be.
+# a single CartridgeDB container replacing postgres, doris-fe, and doris-be.
 #
 # Run `./setup.sh` first to generate `.env`, `config.jsonc`, and the throwaway
 # `pat_signing_key.pem`. All host ports bind 127.0.0.1 only (non-TLS local dev).

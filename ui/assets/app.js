@@ -1,4 +1,4 @@
-// SQLiteAnything Web Console 外壳：侧栏、路由、主题、刷新。
+// CartridgeDB Web Console 外壳：侧栏、路由、主题、刷新。
 import { api } from "./api.js";
 import { icon } from "./icons.js";
 import { esc, openModal, showError, toast } from "./ui.js";
@@ -82,7 +82,7 @@ function setTitle(title, subtitle = "") {
   const node = document.getElementById("topbar-title");
   if (!node) return;
   node.innerHTML = esc(title) + (subtitle ? ` <span class="muted">/ ${esc(subtitle)}</span>` : "");
-  document.title = `${title} · SQLiteAnything`;
+  document.title = `${title} · CartridgeDB`;
 }
 
 // ---------------------------------------------------------------- 外壳
@@ -99,7 +99,7 @@ function shellHTML() {
       <div class="brand">
         <div class="brand-mark">${icon("database", 24)}</div>
         <div class="brand-text">
-          <div class="brand-name">SQLiteAnything</div>
+          <div class="brand-name">CartridgeDB</div>
           <div class="brand-sub" id="brand-sub">单文件 · 多中间件</div>
         </div>
       </div>
@@ -359,10 +359,10 @@ function refreshCurrent() {
 
 function showHelp() {
   openModal({
-    title: "关于 SQLiteAnything 控制台",
+    title: "关于 CartridgeDB 控制台",
     body: `
       <div class="soft" style="font-size:13px;line-height:1.75">
-        <p style="margin-top:0">这是 SQLiteAnything 的本地 Web 控制台：直接读写当前项目的
+        <p style="margin-top:0">这是 CartridgeDB 的本地 Web 控制台：直接读写当前项目的
         <code class="mono">data/</code> 下 SQLite 文件，不经过业务协议端口。顶部切换项目；
         「设置」里可以启停服务、改端口、新建项目，改动写回 <code class="mono">config.jsonc</code>。</p>
         <p><b>当前可用的控制台</b></p>

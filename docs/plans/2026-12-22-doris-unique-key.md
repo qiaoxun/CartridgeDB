@@ -421,7 +421,7 @@ python -m unittest discover -s tests -t .
 
 Then test the USL subset without starting real Doris:
 
-1. Start SQLiteAnything with pgwire and DorisCompat enabled on a Docker-reachable local configuration.
+1. Start CartridgeDB with pgwire and DorisCompat enabled on a Docker-reachable local configuration.
 2. Point a USL `dw-api` test client at those protocol endpoints.
 3. Run a fixture that writes a source PostgreSQL table, uses USL's `DorisSync` to copy it, and verifies the result through PyMySQL.
 4. Run `ontology-storage` startup only after adding `UPDATE`/`DELETE` compatibility; then use the representative metadata schema test above as the pre-start gate.

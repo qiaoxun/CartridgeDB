@@ -143,7 +143,7 @@ _INT_KEYS = {"dbs", "default_partitions", "retention_ms", "memory_block_port",
 _FLOAT_KEYS = {"listener_min_timeout", "query_timeout_seconds", "writer_wait_timeout_seconds"}
 
 _HEADER = (
-    "// SQLiteAnything 配置（JSONC：支持 //、/* */ 注释与尾逗号）\n"
+    "// CartridgeDB 配置（JSONC：支持 //、/* */ 注释与尾逗号）\n"
     "// 本文件由 Web 设置页维护；设置页保存时会规范化重写，手写注释会丢失。\n"
 )
 

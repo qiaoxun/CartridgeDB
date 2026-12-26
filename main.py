@@ -1,4 +1,4 @@
-"""SQLiteAnything 入口：``python main.py serve``。
+"""CartridgeDB 入口：``python main.py serve``。
 
 真协议端口的实现在 ``server/`` 下，本文件只做转发::
 
@@ -21,9 +21,9 @@ if ROOT not in sys.path:
 
 def usage() -> str:
     return "\n".join([
-        "用法: SQLiteAnything-v<版本>.exe [serve] [--config config.jsonc] [--ui 8080] [--force]",
+        "用法: CartridgeDB-v<版本>.exe [serve] [--config config.jsonc] [--ui 8080] [--force]",
         "      python main.py serve [--config config.jsonc] [--ui 8080] [--force]",
-        "      SQLiteAnything-v<版本>.exe --version",
+        "      CartridgeDB-v<版本>.exe --version",
         "",
         "  serve   启动 Web 设置页（另起 config.jsonc 里随 serve 自启动的服务）",
         "          （默认 http://127.0.0.1:8080/ ，端口见 config.jsonc 的 ui）",
@@ -34,7 +34,7 @@ def usage() -> str:
 
 def _print_version() -> int:
     from server.version import __version__
-    print(f"SQLiteAnything {__version__}")
+    print(f"CartridgeDB {__version__}")
     return 0
 
 

@@ -165,7 +165,7 @@ class BucketTests(S3Case):
         resp = self.client.list_buckets()
         self.assertEqual(resp["Buckets"], [])
         self.assertEqual(resp["Owner"]["ID"], "sqliteany")
-        self.assertEqual(resp["Owner"]["DisplayName"], "SQLiteAnything")
+        self.assertEqual(resp["Owner"]["DisplayName"], "CartridgeDB")
 
     def test_create_and_list_buckets(self) -> None:
         first = self.new_bucket()
@@ -293,8 +293,8 @@ class ObjectTests(S3Case):
 
     def test_chinese_key(self) -> None:
         key = "中文/键 名.txt"
-        self.put(key, "你好 SQLiteAnything".encode("utf-8"))
-        self.assertEqual(self.read(key).decode("utf-8"), "你好 SQLiteAnything")
+        self.put(key, "你好 CartridgeDB".encode("utf-8"))
+        self.assertEqual(self.read(key).decode("utf-8"), "你好 CartridgeDB")
         listed = self.client.list_objects_v2(
             Bucket=self.use_bucket(), Prefix="中文/")
         self.assertEqual([item["Key"] for item in listed["Contents"]], [key])
@@ -1114,7 +1114,7 @@ class RawHttpTests(S3Case):
         self.assertEqual(len(request_id), 16)
         int(request_id, 16)  # 必须是 16 位 hex
         self.assertTrue(headers.get("x-amz-id-2"))
-        self.assertEqual(headers.get("server"), "SQLiteAnything")
+        self.assertEqual(headers.get("server"), "CartridgeDB")
         self.assertTrue(headers.get("date", "").endswith("GMT"))
 
     def test_bad_request_frame(self) -> None:
@@ -1298,7 +1298,7 @@ class S3ModuleContract(unittest.TestCase):
         self.assertEqual(middleware.clock_skew, 900)
         self.assertEqual(middleware.max_body, 64 * 1024 * 1024)
         self.assertEqual(middleware.owner,
-                         {"id": "sqliteany", "display_name": "SQLiteAnything"})
+                         {"id": "sqliteany", "display_name": "CartridgeDB"})
         self.assertTrue(middleware.path.endswith("s3.db"))
         self.assertTrue(os.path.exists(middleware.path))
 

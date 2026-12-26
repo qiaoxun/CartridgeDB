@@ -2,7 +2,7 @@
 
 用 Docker Compose 起 Redis / MongoDB / Elasticsearch / Neo4j / MinIO / Kafka / Nacos /
 PostgreSQL / Qdrant / Mosquitto / MySQL 5.7 / MySQL 8.0，
-与 SQLiteAnything 模拟层**端口错开**、同机并存。
+与 CartridgeDB 模拟层**端口错开**、同机并存。
 
 ```powershell
 .\realenv\start.ps1          # 起容器 + 官方客户端探活

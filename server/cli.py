@@ -225,9 +225,9 @@ def _open_browser(url: str) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="SQLiteAnything" if is_frozen() else "python main.py serve",
+        prog="CartridgeDB" if is_frozen() else "python main.py serve",
         description="拉起 Web 控制台（另加配置里随 serve 自启动的服务）；端口与参数都在配置和 Web 设置页里管理",
-        epilog="示例: SQLiteAnything serve --ui 8081；SQLiteAnything serve --force；"
+        epilog="示例: CartridgeDB serve --ui 8081；CartridgeDB serve --force；"
                "双击 exe 等价于 serve")
     parser.add_argument("--config", default=None, metavar="FILE",
                         help="配置文件，默认项目根目录的 config.jsonc；缺失时自动生成/迁移")

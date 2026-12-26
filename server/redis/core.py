@@ -20,7 +20,7 @@ from .engine import Engine, init_schema, now_ms
 from .util import check, check_min, parse_cursor, parse_int, wrong_args
 
 SERVER_VERSION = "7.2.4-sqlite"
-UNSUPPORTED = "ERR this command is not supported by SQLiteAnything yet"
+UNSUPPORTED = "ERR this command is not supported by CartridgeDB yet"
 
 #: 日志里不回显参数的敏感命令（密码可能出现在 AUTH / HELLO 里）
 _SECRET_COMMANDS = {b"AUTH", b"HELLO"}

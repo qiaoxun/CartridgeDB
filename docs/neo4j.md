@@ -1,4 +1,4 @@
-# Neo4j 兼容中间件（SQLiteAnything / neo4j）
+# Neo4j 兼容中间件（CartridgeDB / neo4j）
 
 > **配置/入口已更新**：`serve` 只读 `config.jsonc`（多项目），不再支持 `--redis` 等端口参数。
 > 本文命令里的 `--xxx PORT` / 鉴权开关请改为 `projects[].services.xxx.port` / `enabled` / 对应选项，
@@ -49,7 +49,7 @@ python main.py serve（端口见 config.jsonc 的 services.neo4j.port）7687
 
 ```
 [2026-12-01 16:06:01] [INFO] neo4j 兼容服务已监听 127.0.0.1:7687
-[2026-12-01 16:06:01] [INFO] 数据文件: E:\...\SQLiteAnything\data\neo4j.db
+[2026-12-01 16:06:01] [INFO] 数据文件: E:\...\CartridgeDB\data\neo4j.db
 [2026-12-01 16:06:01] [INFO] 按 Ctrl+C 停止
 [2026-12-01 16:06:02] [INFO] neo4j 忽略非 Bolt 探测连接 ('127.0.0.1', 37764)
 ```

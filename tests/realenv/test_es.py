@@ -1,4 +1,4 @@
-"""Elasticsearch 双目标 parity：同一份用例跑真实 ES 8.11 与 SQLiteAnything 模拟层。
+"""Elasticsearch 双目标 parity：同一份用例跑真实 ES 8.11 与 CartridgeDB 模拟层。
 
 从 ``tests/e2e/test_es.py`` 移植 M/D 组全部行为，以及 C 组里不依赖「服务端日志计数 /
 子进程停止重启」的协议行为（连接、关闭、重连、批量连接、裸 HTTP）。

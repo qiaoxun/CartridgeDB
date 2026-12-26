@@ -50,7 +50,7 @@ DORIS_DEMO_DATABASE = "sqliteanything_demo"
 DORIS_DEMO_TABLE = "demo_events"
 DORIS_DEMO_OWNER_TABLE = "_sqliteanything_doris_demo_owner"
 DORIS_DEMO_OWNER_TOKEN = "doris-demo-v1"
-DORIS_DEMO_OWNER_COMMENT = "SQLiteAnything Doris demo v1"
+DORIS_DEMO_OWNER_COMMENT = "CartridgeDB Doris demo v1"
 VECTOR_COLLECTION = "demo_concepts"
 S3_BUCKET = "demo-bucket"
 KAFKA_TOPIC = "demo-events"
@@ -564,7 +564,7 @@ def _nacos_seed(middleware):
             ephemeral=False, metadata={"version": "1.0.1", "role": "writer"})
         engine.publish_config(
             "", NACOS_GROUP, NACOS_DATA_ID,
-            "app.name=demo-detector\napp.owner=SQLiteAnything\n"
+            "app.name=demo-detector\napp.owner=CartridgeDB\n"
             "detector=ATLAS\nbeam_energy_tev=13.6\nfeature.demo=true\n",
             type_="properties", app_name="demo", tags="demo",
             src_user="console", src_ip="127.0.0.1")

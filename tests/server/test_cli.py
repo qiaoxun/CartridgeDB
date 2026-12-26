@@ -293,7 +293,7 @@ class ServeUiOnlyTest(unittest.TestCase):
                                     timeout=10) as response:
             body = json.load(response)
         self.assertTrue(body["ok"])
-        self.assertEqual(body["data"]["name"], "SQLiteAnything Console")
+        self.assertEqual(body["data"]["name"], "CartridgeDB Console")
 
     def test_ui_override_port(self):
         ui_port = free_port()

@@ -4,7 +4,7 @@
 
 - `D:\Data\images` 的 10 个镜像已导入本机 Docker Desktop，按 `realenv/docker-compose.yml`
   全部启动并 healthy（2026-12-04 首次为 7 个；2026-12-06 补齐 PostgreSQL / Qdrant / MQTT）。
-- 新建 `tests/realenv` 双目标对比套件：同一份用例分别跑真实容器与 SQLiteAnything 模拟层。
+- 新建 `tests/realenv` 双目标对比套件：同一份用例分别跑真实容器与 CartridgeDB 模拟层。
   共 **217 条**用例：**216 条两边结果完全一致**，1 条为按设计的 sim-only 能力守卫（真实侧 skip）。
 - 逐中间件修掉了模拟层与真实行为不一致的地方（见下表），模拟层原有 **179 条 e2e** 与
   **3242 条全量用例**全部通过（`OK (skipped=4)`）。

@@ -1,4 +1,4 @@
-# Redis 兼容中间件（SQLiteAnything / redis）
+# Redis 兼容中间件（CartridgeDB / redis）
 
 > **配置/入口已更新**：`serve` 只读 `config.jsonc`（多项目），不再支持 `--redis` 等端口参数。
 > 本文命令里的 `--xxx PORT` / 鉴权开关请改为 `projects[].services.xxx.port` / `enabled` / 对应选项，

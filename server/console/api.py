@@ -1,4 +1,4 @@
-"""SQLiteAnything Web 控制台的 JSON API 入口。
+"""CartridgeDB Web 控制台的 JSON API 入口。
 
 - ``/api/overview``：当前项目/端口/数据文件与中间件概要；
 - ``/api/metrics``：进程与各中间件的连接/请求/数据文件指标（性能监控页）；
@@ -118,7 +118,7 @@ def dispatch(middleware, request: Request) -> HttpResponse:
     path = request.path or "/"
     try:
         if path == "/api/health":
-            return ok({"name": "SQLiteAnything Console", "version": "1.0"})
+            return ok({"name": "CartridgeDB Console", "version": "1.0"})
         if path == "/api/overview":
             return ok(_overview(middleware))
         if path == "/api/metrics":
@@ -236,7 +236,7 @@ def _overview(middleware) -> dict:
             item["stats"] = nacos_summary
         items.append(item)
     return {
-        "name": "SQLiteAnything",
+        "name": "CartridgeDB",
         "tagline": "一个 Python 服务 + SQLite，顶掉一整排中间件",
         "dataDir": data_dir,
         "root": getattr(middleware, "root", ""),

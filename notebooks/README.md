@@ -1,6 +1,6 @@
 # 练习场（JupyterLab）
 
-`notebooks/` 是 SQLiteAnything 的可运行示例场：每个中间件一本笔记本，固定
+`notebooks/` 是 CartridgeDB 的可运行示例场：每个中间件一本笔记本，固定
 **连接 → 元数据 → 数据** 三层，用官方客户端直连真协议端口。它不是“模拟调用”，
 客户端发的是真实 wire 字节；被简化的是服务端语义（单机子集、SQLite 存储）。
 

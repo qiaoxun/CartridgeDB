@@ -191,7 +191,7 @@ class DorisConsoleTests(unittest.TestCase):
                 session.use_database("sqliteanything_demo")
                 session.execute("DROP TABLE demo_events")
                 session.execute(
-                    "CREATE TABLE demo_events (id INT COMMENT 'SQLiteAnything Doris demo v1') "
+                    "CREATE TABLE demo_events (id INT COMMENT 'CartridgeDB Doris demo v1') "
                     "DUPLICATE KEY(id)")
                 session.execute("INSERT INTO demo_events VALUES (88)")
                 session.execute("CREATE TABLE user_table (id INT) DUPLICATE KEY(id)")

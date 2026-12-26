@@ -1,4 +1,4 @@
-# Kafka 兼容中间件（SQLiteAnything / kafka）
+# Kafka 兼容中间件（CartridgeDB / kafka）
 
 > **配置/入口已更新**：`serve` 只读 `config.jsonc`（多项目），不再支持 `--redis` 等端口参数。
 > 本文命令里的 `--xxx PORT` / 鉴权开关请改为 `projects[].services.xxx.port` / `enabled` / 对应选项，
@@ -7,7 +7,7 @@
 
 ## 1. 概览
 
-SQLiteAnything 的 Kafka 端口把**单机单 broker** 的 Kafka wire protocol 做进一个 SQLite 文件：
+CartridgeDB 的 Kafka 端口把**单机单 broker** 的 Kafka wire protocol 做进一个 SQLite 文件：
 `kafka-python` 的 `KafkaProducer` / `KafkaConsumer` / `KafkaAdminClient` 改一个端口就能连，
 消息落 `data/kafka.db`，不装 JVM、不跑 KRaft、不起容器。
 

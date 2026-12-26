@@ -81,11 +81,11 @@ class SimpleQueryTest(unittest.TestCase):
         reply = self.client.query("SELECT version()")
         self.assertEqual(
             reply.first_text(),
-            "PostgreSQL 16.2 (SQLiteAnything 1.0) on x86_64-pc-windows")
+            "PostgreSQL 16.2 (CartridgeDB 1.0) on x86_64-pc-windows")
         self.assertEqual(reply.column("version").oid, 25)
         self.assertEqual(self.client.query("SELECT pg_catalog.version()")
                          .first_text(),
-                         "PostgreSQL 16.2 (SQLiteAnything 1.0) on x86_64-pc-windows")
+                         "PostgreSQL 16.2 (CartridgeDB 1.0) on x86_64-pc-windows")
 
     def test_cast_varchar_type_and_typmod(self) -> None:
         reply = self.client.query("SELECT CAST('test' AS VARCHAR(60))")

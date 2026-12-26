@@ -164,7 +164,7 @@ class SaveTest(_TempDirCase):
         out = os.path.join(self.dir, "saved.jsonc")
         save(cfg, out)
         text = open(out, encoding="utf-8").read()
-        self.assertTrue(text.startswith("// SQLiteAnything 配置"))
+        self.assertTrue(text.startswith("// CartridgeDB 配置"))
         self.assertNotIn("// 顶部注释", text)  # 规范化重写：注释会丢
 
         again = load(out)

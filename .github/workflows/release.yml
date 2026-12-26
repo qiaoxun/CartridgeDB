@@ -50,7 +50,7 @@ jobs:
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SQLiteAnything-v${{ steps.version.outputs.version }}
+          name: CartridgeDB-v${{ steps.version.outputs.version }}
           path: dist/*
           if-no-files-found: error
 

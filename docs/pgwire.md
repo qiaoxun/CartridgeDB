@@ -1,4 +1,4 @@
-# PostgreSQL 兼容中间件（SQLiteAnything / pgwire）
+# PostgreSQL 兼容中间件（CartridgeDB / pgwire）
 
 > **配置/入口已更新**：`serve` 只读 `config.jsonc`（多项目），不再支持 `--redis` 等端口参数。
 > 本文命令里的 `--xxx PORT` / 鉴权开关请改为 `projects[].services.xxx.port` / `enabled` / 对应选项，
@@ -24,7 +24,7 @@
 | 事务 | 一条连接一个 SQLite 连接；BEGIN/COMMIT/ROLLBACK/SAVEPOINT；ReadyForQuery 状态 `I/T/E` |
 | 数据文件 | `data/pgwire.db`（WAL），另有 `-wal`/`-shm` 两个伴生文件 |
 | 运行时依赖 | **零第三方依赖**（Python 3.14 标准库；服务端只用 `socket`/`sqlite3`/`struct`） |
-| 对外版本 | `PostgreSQL 16.2 (SQLiteAnything 1.0) on x86_64-pc-windows`（只影响客户端能力判断） |
+| 对外版本 | `PostgreSQL 16.2 (CartridgeDB 1.0) on x86_64-pc-windows`（只影响客户端能力判断） |
 | 默认端口 | `5432`（`app.ini` 的 `[pgwire] port` 或命令行可改） |
 | 单库 | 所有客户端的 database 名都落到同一个 `pgwire.db`（差异见第 10 节） |
 | 控制台 | `#/pgwire`：表清单、列结构、前 100 行预览、只读 SQL 试跑 |
@@ -654,7 +654,7 @@ SQLite 单写者。写事务尽量短；另一个连接长时间写事务会让�
 `55P03`，重试即可。读在 WAL 下不受影响。
 
 **Q5：为什么 `SELECT version()` 不是真实 PostgreSQL 的版本串？**
-这是声明版本：`PostgreSQL 16.2 (SQLiteAnything 1.0) on x86_64-pc-windows`，
+这是声明版本：`PostgreSQL 16.2 (CartridgeDB 1.0) on x86_64-pc-windows`，
 只用于让客户端判断协议能力，不对应真实 PG 服务。
 
 **Q6：`id::text` 为什么不支持？**

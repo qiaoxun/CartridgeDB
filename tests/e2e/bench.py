@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""E2E 性能基准：SQLiteAnything 五个端口 vs 真实单节点中间件。
+"""E2E 性能基准：CartridgeDB 五个端口 vs 真实单节点中间件。
 
 用途：给「功能与性能接近度」结论提供可复现数据，不作为 unittest 用例被 discover
 （文件名不带 ``test_`` 前缀）。
@@ -8,7 +8,7 @@
 
 - **同一台机器、同一套官方客户端、同一份负载**；每线程一个独立客户端，
   分别测「单线程延迟」与「8 线程吞吐」，报告 ops/s 与 p50/p95/p99；
-- SQLiteAnything 全部由 ``python main.py serve`` 子进程提供（临时 ``--data``，``--no-log``）；
+- CartridgeDB 全部由 ``python main.py serve`` 子进程提供（临时 ``--data``，``--no-log``）；
 - **真实对照**只对 Redis 做（本机装了 Redis 3.0.504，能同机对打）；
   Mongo/ES/Neo4j/S3 没有本地真实实例，报告里只用本脚本实测，量级对照引用公开基准并标注；
 - 预热若干次再计时；数据集规模写在 scenario 名里；失败场景记 error 继续跑。
@@ -713,7 +713,7 @@ def start_real_redis(tmp: str) -> tuple[subprocess.Popen, int]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="SQLiteAnything E2E 性能基准")
+    parser = argparse.ArgumentParser(description="CartridgeDB E2E 性能基准")
     parser.add_argument("--json", default=None, help="把结果写到 JSON 文件")
     parser.add_argument("--markdown", default=None, help="把 Markdown 表写到文件")
     parser.add_argument("--skip-real-redis", action="store_true",

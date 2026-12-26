@@ -1,6 +1,6 @@
 # Apache Doris 兼容服务（DorisCompat v1）
 
-SQLiteAnything 提供一个本地 Doris 兼容子集，使用 MySQL 文本协议监听端口 **9030**，数据存入每个项目自己的 `data/<项目>/doris.db`。它不是 Doris 集群，也不包含 FE/BE、分布式存储、Stream Load 或完整的 Doris SQL 引擎。DorisCompat 服务要求 **Python 3.11+**，以便在 SQLite 边界强制单值长度上限。
+CartridgeDB 提供一个本地 Doris 兼容子集，使用 MySQL 文本协议监听端口 **9030**，数据存入每个项目自己的 `data/<项目>/doris.db`。它不是 Doris 集群，也不包含 FE/BE、分布式存储、Stream Load 或完整的 Doris SQL 引擎。DorisCompat 服务要求 **Python 3.11+**，以便在 SQLite 边界强制单值长度上限。
 
 Doris 的 MySQL 协议查询端口默认是 9030；客户端连接示例见 [Doris 官方连接文档](https://doris.apache.org/docs/4.x/connection-integration/mysql-proto/)。
 
@@ -150,7 +150,7 @@ Doris 服务在 `services.doris` 中支持以下可选限制（默认值与原�
 - 多个逻辑数据库共存在一个项目的 `doris.db` 中；不同项目使用不同文件。
 - 支持 `CREATE/DROP DATABASE`、`SHOW DATABASES`、`USE`。未选库时访问未限定表名返回错误。
 - 支持 `DUPLICATE KEY` 和 `UNIQUE KEY` 表。Duplicate Key 的键列仅保留在元数据中，不作为唯一约束，重复键行都保留。Unique Key 仅接受标量键列：显式声明 `NULL` 会报错 1235，省略可空性时会与 Doris 一致按 `NOT NULL` 处理；普通 `INSERT` 对相同键执行本地 SQLite 原子整行替换。后续插入省略的非键列会取 SQLite 默认值或 `NULL`，不会保留旧行的值。
-- **本地 implicit-default 兼容行为：**仅对带显式目标列列表的 `INSERT ... VALUES` 与 `INSERT ... SELECT`，DorisCompat 会在 SQLite 执行前为被省略、无声明 `DEFAULT`、非 nullable 且非 `AUTO_INCREMENT` 的列补充确定性本地值：文本类（`VARCHAR`/`CHAR`/`STRING`/`TEXT`/`JSON*`/IP/`VARIANT`/`TIME`）为空字符串，整数/布尔/`YEAR` 为 `0`，浮点为 `0.0`，`DECIMAL*`/`LARGEINT` 为文本 `'0'`。`DATE`/`DATETIME` 或其他不能安全推断的必填类型会在写入前返回错误，不会写入部分行。显式列中的 `DEFAULT` 或 `NULL` 不会被改写；声明 DEFAULT、nullable、AUTO_INCREMENT 与 Unique Key 的既有行为不变。这是为未修改 USL 初始化脚本添加的 SQLiteAnything 本地兼容层，并不声称是通用 Doris 默认值规则。官方 Doris INSERT 语法允许目标列列表、`VALUES`（其中表达式可为 `DEFAULT`）和查询源；该层只在上述受限缺列情形补齐本地值，语义说明已据 [Doris INSERT 文档](https://doris.apache.org/docs/3.x/sql-manual/sql-statements/data-modification/DML/INSERT/) 转述。
+- **本地 implicit-default 兼容行为：**仅对带显式目标列列表的 `INSERT ... VALUES` 与 `INSERT ... SELECT`，DorisCompat 会在 SQLite 执行前为被省略、无声明 `DEFAULT`、非 nullable 且非 `AUTO_INCREMENT` 的列补充确定性本地值：文本类（`VARCHAR`/`CHAR`/`STRING`/`TEXT`/`JSON*`/IP/`VARIANT`/`TIME`）为空字符串，整数/布尔/`YEAR` 为 `0`，浮点为 `0.0`，`DECIMAL*`/`LARGEINT` 为文本 `'0'`。`DATE`/`DATETIME` 或其他不能安全推断的必填类型会在写入前返回错误，不会写入部分行。显式列中的 `DEFAULT` 或 `NULL` 不会被改写；声明 DEFAULT、nullable、AUTO_INCREMENT 与 Unique Key 的既有行为不变。这是为未修改 USL 初始化脚本添加的 CartridgeDB 本地兼容层，并不声称是通用 Doris 默认值规则。官方 Doris INSERT 语法允许目标列列表、`VALUES`（其中表达式可为 `DEFAULT`）和查询源；该层只在上述受限缺列情形补齐本地值，语义说明已据 [Doris INSERT 文档](https://doris.apache.org/docs/3.x/sql-manual/sql-statements/data-modification/DML/INSERT/) 转述。
 - 支持 `CREATE TABLE [IF NOT EXISTS] ... [ENGINE=OLAP] [DUPLICATE|UNIQUE KEY(...)] [COMMENT '...'] [DISTRIBUTED ...] [PROPERTIES(...)] AS SELECT`，CTAS 从 SELECT 输出推断列名/类型并在 catalog 中保存独立于查询的 CREATE 定义；未指定键模型时使用首列作为 Duplicate Key，Unique Key 列强制 NOT NULL，源数据违反键约束会回滚表和 catalog 创建。
 - 支持完整列序或完整显式列列表（含重排）的 `INSERT OVERWRITE [TABLE] target [(col1, ...)] SELECT ...`。先物化源查询再替换目标数据，因此支持安全自覆盖；Unique Key 仍整行替换，命名约束和 AUTO_INCREMENT 高水位保留，整个替换遵循 SQLite savepoint/外层事务回滚。prepared INSERT 可绑定源 SELECT 参数，按文本顺序传递。部分列覆盖、重复/未知列、非 SELECT 源、Doris 分区/tablet overwrite 会明确报错；分布式副本/分区语义不模拟。
 - 支持外层圆括号包裹的查询源写入（`INSERT INTO tbl [(cols)] (SELECT ...)` / `(WITH ... SELECT ...)`），并在 `SHOW CREATE TABLE` 中以 Doris 风格换行输出 `\nUNIQUE KEY(...)` / `\nDUPLICATE KEY(...)`。
@@ -161,7 +161,7 @@ Doris 服务在 `services.doris` 中支持以下可选限制（默认值与原�
 - 支持 `ALTER TABLE ... ADD CONSTRAINT <name> UNIQUE (<columns>)`。与表现有 `UNIQUE KEY` 列相同的约束只记录命名元数据，不重复建索引；额外约束由本地 SQLite 唯一索引强制，并显示在 `SHOW CREATE TABLE` 中。重复数据时报 MySQL duplicate-key 错误 1062，索引与 catalog 元数据在同一 SQLite 事务中回滚。约束可使用已支持的标量列；不支持其他约束种类。该行为仅是本地唯一性校验，不代表 Doris 分布式索引。
 - 支持 `UPDATE` 和 `DELETE FROM` 单表目标，含 `database.table`、可选目标别名和本地事务；UPDATE 支持绑定参数与表达式赋值，DELETE 支持 `WHERE` 条件和绑定谓词。两者均返回 SQLite 匹配行数，prepared UPDATE/DELETE 可用；Duplicate Key 删除所有匹配行，Unique Key 删除匹配键行。
 - `DELETE` 拒绝 `information_schema` 写入、多表/USING/JOIN、PARTITION 和 `RETURNING` 语法；prepared DELETE 参数经 MySQL 二进制协议解码后仍以绑定参数传给 SQLite，不会拼接进 SQL。
-- AUTO_INCREMENT 仅属于 SQLiteAnything 的 DorisCompat 层；没有修改 USL 仓库或启用 USL 写入。
+- AUTO_INCREMENT 仅属于 CartridgeDB 的 DorisCompat 层；没有修改 USL 仓库或启用 USL 写入。
 - 支持常见 `ENGINE=OLAP`、`DISTRIBUTED BY ... BUCKETS <n|AUTO>`、`PARTITION BY RANGE ...` 和 `PROPERTIES(...)` 建表选项的语法解析；这些物理设置不会在 SQLite 中生效。
 
 ### 查询与类型

@@ -1,4 +1,4 @@
-"""Run the unchanged USL storage-api (ontology-api) smoke check against SQLiteAnything."""
+"""Run the unchanged USL storage-api (ontology-api) smoke check against CartridgeDB."""
 from __future__ import annotations
 
 import argparse
@@ -265,7 +265,7 @@ def _wait_ready(process: subprocess.Popen, port: int, log_path: Path) -> None:
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(
-                f"SQLiteAnything exited with status {process.returncode}.\n"
+                f"CartridgeDB exited with status {process.returncode}.\n"
                 f"{log_path.read_text(errors='replace')}"
             )
         if _tcp_ready(port):
@@ -700,7 +700,7 @@ def run(args: argparse.Namespace) -> int:
                 details = process_log.read_text(errors="replace")
                 if details:
                     print(
-                        redact_secrets(f"SQLiteAnything log:\n{details}", secrets_to_hide),
+                        redact_secrets(f"CartridgeDB log:\n{details}", secrets_to_hide),
                         file=sys.stderr,
                     )
             exit_code = 1
@@ -708,7 +708,7 @@ def run(args: argparse.Namespace) -> int:
             for label, action in (
                 ("stop storage-api process", lambda: _stop_process(container_process)),
                 ("remove storage-api container", lambda: _remove_container(cid_file)),
-                ("stop SQLiteAnything server", lambda: _stop_process(server_process)),
+                ("stop CartridgeDB server", lambda: _stop_process(server_process)),
             ):
                 try:
                     action()

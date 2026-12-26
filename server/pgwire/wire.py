@@ -71,7 +71,7 @@ CANCEL_REQUEST = 80877102
 SERVER_VERSION = "16.2"
 SERVER_VERSION_NUM = "160002"
 #: ``SELECT version()`` 的原样返回
-VERSION_TEXT = "PostgreSQL 16.2 (SQLiteAnything 1.0) on x86_64-pc-windows"
+VERSION_TEXT = "PostgreSQL 16.2 (CartridgeDB 1.0) on x86_64-pc-windows"
 
 #: 单帧默认上限 16MB（PG 的 max_message_size 一般也在这个量级）
 DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024

@@ -1,4 +1,4 @@
-"""MongoDB 双目标 parity 用例：真实 MongoDB 7.0 与 SQLiteAnything 模拟层。
+"""MongoDB 双目标 parity 用例：真实 MongoDB 7.0 与 CartridgeDB 模拟层。
 
 口径来自 ``tests/e2e/test_mongo.py``：
 
