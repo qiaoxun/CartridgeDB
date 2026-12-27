@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-22",
+  "updated": "2026-12-26",
   "note": "能力状态：full=客户端可观察行为已覆盖；partial=核心可用但有明确边界；none=明确报错/未实现。tests 是进程内用例数，parity 是 tests/realenv 双目标用例数。",
   "middlewares": [
     {
@@ -309,8 +309,8 @@
       "label": "Apache Doris (DorisCompat v1)",
       "status": "partial",
       "summary": "MySQL 文本/COM_STMT SELECT/INSERT/UPDATE/DELETE/无参数 DESCRIBE 协议的本地 Doris 子集；支持 opt-in TLSv1.2+、可配置资源上限与单写者 1205 忙等待；支持 `mysql_async` 启动变量、完全等价的重复 ALTER ADD COLUMN 本地 no-op、UNIQUE KEY 默认 NOT NULL、`BUCKETS AUTO`、完整显式列列表（含重排）的 INSERT OVERWRITE、本地 JSONL 快照及只读 PostgreSQL v3 实时 external catalog（仅 stdlib、内存密钥、host 白名单）；提供有界 information_schema、loopback `memory_block` HTTP API（无 TLS，Auth-Token 保护）、确定性 `SABM1` BITMAP（`BITMAP_CONTAINS` 接受严格 ASCII 非负整数字符串，上限 100,000 项）及可选 loopback FE bootstrap/虚拟 backend；已实测通过未修改 USL `DorisSync`、`storage-api`（含高级工作流）和 `dbt-doris` 代表切片。",
-      "tests": 406,
-      "parity": 1,
+      "tests": 464,
+      "parity": 2,
       "capabilities": [
         {
           "name": "协议连接与鉴权",
@@ -340,7 +340,7 @@
         {
           "name": "数据库与目录",
           "status": "partial",
-          "note": "支持 SHOW DATABASES LIKE、SHOW TABLES [FROM|IN db] LIKE、SHOW FULL TABLES、SHOW TABLE STATUS、SHOW INDEX/INDEXES/KEYS 与本地 information_schema（TABLES/COLUMNS/SCHEMATA/STATISTICS/TABLE_CONSTRAINTS/KEY_COLUMN_USAGE/VIEWS/ROUTINES）；TABLE_COMMENT 来自存储的 CREATE TABLE 注释、TABLE_OWNER 为 NULL，TABLE_ROWS 为 NULL；LIKE 使用 %、_ 和反斜杠转义，views 合成空视图，routines 只列本会话注册的 SQL 函数；目录从本地 catalog 刷新并受 100,000 行/64 MiB 限制，不暴露私有 SQLite catalog。"
+          "note": "支持 SHOW DATABASES LIKE、SHOW TABLES [FROM|IN db] LIKE、SHOW FULL TABLES、SHOW TABLE STATUS、SHOW INDEX/INDEXES/KEYS 与本地 information_schema（TABLES/COLUMNS/SCHEMATA/STATISTICS/TABLE_CONSTRAINTS/KEY_COLUMN_USAGE/VIEWS/ROUTINES）；TABLE_COMMENT 来自存储的 CREATE TABLE 注释、TABLE_OWNER 为 NULL，TABLE_ROWS 为 NULL；LIKE 使用 %、_ 和反斜杠转义，views 合成空视图，routines 只列本会话注册的 SQL 函数；目录从本地 catalog 刷新并受 100,000 行/64 MiB 限制，不暴露私有 SQLite catalog。SQL 字符串比较与 LIKE、SHOW … LIKE、information_schema 字符串列（TABLE_SCHEMA/TABLE_NAME/COLUMN_NAME/SCHEMA_NAME 等）的 =/IN/LIKE 均区分大小写（与 Doris 一致，与 MySQL 默认排序规则不同）；八个系统视图行以小写名出现在 information_schema.tables 与 SHOW TABLES/FULL TABLES FROM information_schema 中，columns 视图系统行的 COLUMN_NAME 保持大写（与 Doris 实测一致），标识符解析不区分大小写。"
         },
         {
           "name": "表模型与 DDL",
@@ -355,7 +355,7 @@
         {
           "name": "分析 SQL",
           "status": "partial",
-          "note": "WHERE/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT 与常见聚合；支持非递归/有界递归 CTE（受超时保护）、UNION（去重）/UNION ALL/INTERSECT/EXCEPT（SQLite 子集）、受限 ROW_NUMBER()/DENSE_RANK()/FIRST_VALUE() 与 QUALIFY、派生表、标量/相关子查询、EXISTS/NOT EXISTS/IN 子查询；不兼容的集合修饰符/GROUPING SETS/其他窗口函数和 frame 子句拒绝"
+          "note": "WHERE/JOIN/GROUP BY/HAVING/ORDER BY/LIMIT 与常见聚合；支持非递归/有界递归 CTE（受超时保护）、UNION（去重）/UNION ALL/INTERSECT/EXCEPT（SQLite 子集）、受限 ROW_NUMBER()/DENSE_RANK()/FIRST_VALUE() 与 QUALIFY、派生表、标量/相关子查询、EXISTS/NOT EXISTS/IN 子查询；不兼容的集合修饰符/GROUPING SETS/其他窗口函数和 frame 子句拒绝。跨类型比较谓词（WHERE/JOIN ON/HAVING/CASE WHEN/窗口/投影及 UPDATE/DELETE/INSERT SELECT/CTAS/INSERT OVERWRITE 的查询部分）按实测 Doris 4.1.5 隐式转换：文本列 x 数值按 decimalv3(38,6) ROUND_HALF_UP 量化（ASCII 数字严格解析，字面量溢出恒假、|值|>=1e38 转 double）、DATE/DATETIME 归一化键（含时区偏移/时区词与 FLOAT/LARGEINT 列）、BOOLEAN 词表、FLOAT/DOUBLE/LARGEINT 精度语义、JSON 与 IPV4 报错（Doris 1105、兼容层 1235）；绑定参数按每次执行的运行时类型决定；投影列名以改写前原文保留；表达式/子查询等类型未知操作数保持 SQLite 语义"
         },
         {
           "name": "日期时间函数",
@@ -388,6 +388,7 @@
         "日期时间范围有限：FROM_UNIXTIME 仅支持列出的 MySQL 格式码；TIMESTAMPDIFF/ADD 不支持 YEAR、微秒等额外单位；无时区后缀 DATETIME 使用固定偏移且不模拟 DST",
         "Stream Load、Aggregate Key、HLL/QUANTILE_STATE 与原生 Doris BITMAP 二进制格式；Unique Key 的 partial updates、sequence columns、delete signs 和完整 Merge-on-Write 行为",
         "DELETE 多表/分区形式及谓词子查询、不兼容的集合操作及 GROUPING SETS、其他窗口函数和 frame 子句、游标/多结果集",
+        "跨类型比较的隐式转换不覆盖类型未知的操作数：表达式/函数包裹的列（CAST(vc AS BIGINT)、vc + 0）、子查询/CTE 输出列仍为 SQLite 语义；简单 CASE（CASE vc WHEN 1 THEN ... END）的 WHEN 值比较保留 SQLite 语义，不做数值转换（Doris 会转换，如 CASE vc WHEN 1 中 vc='01' 在 Doris 命中而兼容层不命中，改用搜索式 CASE WHEN vc = 1 则两边一致）；INSERT 的宽松日期字面量按原样存储，输出表示可能与 Doris 规范格式不同；DECIMAL 列比较保持本地精确排序规则（与 decimalv3(38,6) 舍入语义在超出 6 位小数时可能不同）；JSON/IPV4 报错码为 1235（Doris 为 1105）；float 绑定参数超出 decimalv3 表示范围时恒不命中（Doris 二进制 DOUBLE 参数为 double 语义）",
         "不内置 USL storage-api 服务本身；memory_block 仅提供 loopback 无 TLS HTTP 子集，不支持 TTL 或通用 BE API",
         "HAVING/ORDER BY 不支持比较被 COALESCE 等函数包裹的 DECIMAL 聚合别名",
         "分布式存储、副本、分区管理、Doris 其他索引与 Rollup（命名 UNIQUE 约束只创建 SQLite 本地索引）",

@@ -8,9 +8,10 @@ import json
 import math
 import re
 import sqlite3
+import struct
 import threading
 import time
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 
 from .catalog import Catalog, ColumnMetadata, TableMetadata
 from .external import (
@@ -145,6 +146,344 @@ def _cast_datetime(value, timezone: dt.timezone) -> str | None:
 def _cast_date(value, timezone: dt.timezone) -> str | None:
     parsed = _parse_datetime(value, timezone)
     return None if parsed is None else parsed.strftime("%Y-%m-%d")
+
+
+# ---------------------------------------------------------------------------
+# 跨类型比较的隐式转换函数（语义以真实 Doris 4.1.5 实测为准）。
+# 全部为确定性纯函数：任意输入不抛异常，转换失败返回 NULL。
+# ---------------------------------------------------------------------------
+
+# 字符串 -> 数值的严格文法：允许前后空白、正负号、小数与指数；
+# 十六进制、下划线、全角/非 ASCII 数字、符号后空白等一律失败为 NULL
+# （实测 Doris 4.1.5：'１２３'、'١٢٣' 等 Unicode 数字不参与数值转换）。
+# 文法只接受 ASCII 数字，保证进入 int()/float()/Decimal() 的文本都已校验。
+_NUMBER_GRAMMAR = re.compile(
+    r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?)|(?:\.[0-9]+))(?:[eE][+-]?[0-9]+)?")
+_INF_WORDS = frozenset({
+    "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
+_NUMBER_TRUE_WORDS = frozenset({"1", "t", "true", "yes", "on"})
+_NUMBER_FALSE_WORDS = frozenset({"0", "f", "false", "no", "off"})
+_EPOCH = dt.datetime(1970, 1, 1)
+# Doris decimalv3(38,6)：6 位小数、32 位整数部分；比较时 ROUND_HALF_UP
+# （实测 '0.0000005' -> 0.000001、'-0.0000005' -> -0.000001）。
+_DECIMALV3_SCALE = 6
+_DECIMALV3_INTEGER_DIGITS = 32
+_DECIMALV3_QUANTUM = Decimal("0.000001")
+_QUANTIZE_PRECISION = 80
+_LARGEINT_LIMIT = Decimal(2) ** 127
+_INTEGER_TEXT_GRAMMAR = re.compile(r"[+-]?[0-9]+")
+# 实测：'2024-01-02  03:04:05'（多空白）、'2024-1-2'、'24-01-02'、
+# '2024-01-02T03:04'、'.4999'（截断）均被接受；'2024-13-02'、
+# '2024-01-02x'、紧凑 10 位（'0020240102'）、全角/非 ASCII 数字失败为 NULL。
+# 文法只接受 ASCII 数字。
+_DATETIME_TEXT_GRAMMAR = re.compile(
+    r"([0-9]{4}|[0-9]{2})[-/. ]([0-9]{1,2})[-/. ]([0-9]{1,2})"
+    r"(?:[T ]+([0-9]{1,2}):([0-9]{1,2})(?::([0-9]{1,2}))?(?:\.([0-9]+))?)?")
+_COMPACT_DATETIME_GRAMMAR = re.compile(r"([0-9]+)(?:\.([0-9]+))?")
+# 实测 Doris 4.1.5（Etc/UTC 会话 + SET time_zone='Asia/Shanghai' 两组探针）：
+# 带数字时区偏移（'+08:00'/'+08'/'+0800'）或零偏移时区词（Z/UTC/GMT，
+# 大小写不敏感，Z 可无空白前缀）的字符串，先按字面偏移换算到会话时区
+# 再与 naive 列值比较；白名单以外的尾部词（'FOO'）解析失败为 NULL。
+# 偏移的前一字符必须是 ASCII 数字（秒）或空白，避免误剥 '2024-01-02' 的 '-02'。
+_DATETIME_OFFSET_SUFFIX = re.compile(r"[+-][0-9]{2}(?::?[0-9]{2})?$")
+_DATETIME_ZONE_WORD = re.compile(r"\s?(?:Z|UTC|GMT)$", re.IGNORECASE)
+
+
+def _decode_text(value) -> str | None:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", "replace")
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _parse_strict_number(text: str):
+    """按 Doris 的严格文法把字符串解析为 decimalv3(38,6) 语义的 Decimal。
+
+    实测 Doris 4.1.5（EXPLAIN：CAST(vc AS decimalv3(38,6))）：ROUND_HALF_UP
+    到 6 位小数（'0.0000005' -> 0.000001，'-0.0000005' -> -0.000001）；
+    整数部分超过 32 位时 cast 溢出，比较恒不命中（返回 None）。
+    inf/nan 词保留为 float（与 DOUBLE 列比较路径共用）。"""
+    stripped = text.strip()
+    lowered = stripped.lower()
+    if lowered in _INF_WORDS:
+        return math.inf if not lowered.startswith("-") else -math.inf
+    if lowered == "nan":
+        return math.nan
+    if not _NUMBER_GRAMMAR.fullmatch(stripped):
+        return None
+    try:
+        exact = Decimal(stripped)
+    except InvalidOperation:
+        return None
+    return _quantize_decimal(exact)
+
+
+def _quantize_decimal(value: Decimal):
+    """按 Doris decimalv3(38,6) 语义量化：ROUND_HALF_UP 到 6 位小数；
+    整数部分超过 32 位视为 cast 溢出，返回 None。"""
+    try:
+        with localcontext() as context:
+            context.prec = _QUANTIZE_PRECISION
+            quantized = value.quantize(_DECIMALV3_QUANTUM,
+                                       rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return None
+    if quantized.is_zero():
+        return quantized
+    if quantized.copy_abs().adjusted() >= _DECIMALV3_INTEGER_DIGITS:
+        return None
+    return quantized
+
+
+def _normalize_exact(value):
+    """把 SQL 值归一化为 decimalv3(38,6) 语义的 Decimal/float，未知类型返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return Decimal(int(value))
+    if isinstance(value, int):
+        return _quantize_decimal(Decimal(value))
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return value
+        return _quantize_decimal(Decimal(repr(value)))
+    text = _decode_text(value)
+    if text is not None:
+        return _parse_strict_number(text)
+    return None
+
+
+def _li_exact(value):
+    """LARGEINT 精确比较的取值：整数或整数文本（ASCII 文法），否则 None。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    text = _decode_text(value)
+    if text is None:
+        return None
+    text = text.strip()
+    if not _INTEGER_TEXT_GRAMMAR.fullmatch(text):
+        return None
+    return int(text)
+
+
+def _li_compare(left, right):
+    """DORIS_LI_CMP(a, b)：LARGEINT 与整数字面量/整数列的精确 128 位比较
+    （实测 EXPLAIN：`li = 9007199254740993`、`li = bi` 均无 cast）。
+    任一侧不是整数时返回 NULL。"""
+    first = _li_exact(left)
+    second = _li_exact(right)
+    if first is None or second is None:
+        return None
+    return (first > second) - (first < second)
+
+
+def _num_compare(left, right):
+    """DORIS_NUM_CMP(a, b)：精确十进制比较，返回 -1/0/1，任一侧失败为 NULL。"""
+    first = _normalize_exact(left)
+    second = _normalize_exact(right)
+    if first is None or second is None:
+        return None
+    if isinstance(first, Decimal) and isinstance(second, Decimal):
+        return (first > second) - (first < second)
+    first_float = float(first)
+    second_float = float(second)
+    if math.isnan(first_float) or math.isnan(second_float):
+        return None
+    return (first_float > second_float) - (first_float < second_float)
+
+
+def _coerce_double(value):
+    """DORIS_TO_DOUBLE(v)：严格文法转 DOUBLE，失败为 NULL。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return float(int(value))
+    if isinstance(value, int):
+        try:
+            return float(value)
+        except OverflowError:
+            return math.inf if value > 0 else -math.inf
+    if isinstance(value, float):
+        return value
+    text = _decode_text(value)
+    if text is None:
+        return None
+    stripped = text.strip()
+    lowered = stripped.lower()
+    if lowered in _INF_WORDS:
+        return math.inf if not lowered.startswith("-") else -math.inf
+    if lowered == "nan":
+        return math.nan
+    if not _NUMBER_GRAMMAR.fullmatch(stripped):
+        return None
+    try:
+        return float(stripped)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _coerce_float(value):
+    """DORIS_TO_FLOAT(v)：严格文法转 32 位 FLOAT（字符串按 FLOAT 解析，实测）。"""
+    result = _coerce_double(value)
+    if result is None or math.isnan(result):
+        return result
+    try:
+        return struct.unpack("<f", struct.pack("<f", result))[0]
+    except OverflowError:
+        return math.inf if result > 0 else -math.inf
+
+
+def _coerce_bool(value):
+    """DORIS_TO_BOOL(v)：BOOLEAN 的字符串词表（trim 后不区分大小写，实测）。"""
+    text = _decode_text(value)
+    if text is None:
+        return None
+    word = text.strip().lower()
+    if word in _NUMBER_TRUE_WORDS:
+        return 1
+    if word in _NUMBER_FALSE_WORDS:
+        return 0
+    return None
+
+
+def _coerce_text(value):
+    """DORIS_TO_TEXT(v)：BLOB 绑定参数按 UTF-8 解码为文本（与 Doris 一致）。"""
+    if value is None:
+        return None
+    text = _decode_text(value)
+    if text is not None:
+        return text
+    return str(value)
+
+
+def _parse_datetime_key_text(text: str):
+    """解析字符串形式的日期/时间（已 strip），返回 (naive, offset_minutes)。
+
+    naive 是字面量所写的本地时间；offset_minutes 是尾部数字时区偏移
+    （'+08:00'/'+08'/'+0800'）换算的分钟数，无偏移为 None。零偏移时区词
+    （Z/UTC/GMT，大小写不敏感，Z 可无空白前缀）剥离并记 offset_minutes=0；
+    白名单以外的尾部词不剥离，导致主文法解析失败返回 None。
+    偏移的前一字符必须是 ASCII 数字（秒）或空白，避免误剥
+    '2024-01-02' 的 '-02' 尾段。
+    """
+    offset_minutes = None
+    offset_match = _DATETIME_OFFSET_SUFFIX.search(text)
+    if offset_match is not None and offset_match.start() > 0:
+        # 偏移前面必须是空白或"冒号+两位数字"（秒），否则形如
+        # '2024-01-02' 的日期尾段 '-02' 会被误判为偏移。
+        start = offset_match.start()
+        looks_like_offset = (
+            text[start - 1] == " "
+            or (text[start - 1] in "0123456789" and start >= 3
+                and text[start - 3] == ":"
+                and all(ch in "0123456789" for ch in text[start - 2:start])))
+        if looks_like_offset:
+            sign = -1 if text[start] == "-" else 1
+            digits = text[start + 1:]
+            hours = int(digits[:2])
+            rest = digits[2:].replace(":", "", 1)
+            minutes = int(rest) if rest else 0
+            offset_minutes = sign * (hours * 60 + minutes)
+            # 实测 Doris 4.1.5：|偏移| >= 24 小时（'+24:00'/'+2400'）或
+            # 分钟非法（'+99:99'）的字面量解析失败（比较无命中，不报错），
+            # 这里同样按解析失败处理，避免 dt.timezone 抛 ValueError。
+            if abs(offset_minutes) >= 24 * 60:
+                return None
+            text = text[:start]
+    zone_match = _DATETIME_ZONE_WORD.search(text)
+    if zone_match is not None:
+        if offset_minutes is None:
+            offset_minutes = 0
+        text = text[:zone_match.start()].rstrip()
+    compact = _COMPACT_DATETIME_GRAMMAR.fullmatch(text)
+    separated = _DATETIME_TEXT_GRAMMAR.fullmatch(text)
+    if separated is not None:
+        year = int(separated.group(1))
+        if year < 100:
+            year += 2000 if year <= 69 else 1900
+        month = int(separated.group(2))
+        day = int(separated.group(3))
+        hour = (int(separated.group(4)) if separated.group(4) else 0)
+        minute = (int(separated.group(5)) if separated.group(5) else 0)
+        second = (int(separated.group(6)) if separated.group(6) else 0)
+        fraction = separated.group(7) or ""
+    elif compact is not None:
+        digits = compact.group(1)
+        if len(digits) not in (8, 14):
+            return None
+        year = int(digits[0:4])
+        month = int(digits[4:6])
+        day = int(digits[6:8])
+        hour = int(digits[8:10]) if len(digits) == 14 else 0
+        minute = int(digits[10:12]) if len(digits) == 14 else 0
+        second = int(digits[12:14]) if len(digits) == 14 else 0
+        fraction = compact.group(2) or ""
+    else:
+        return None
+    microsecond = int((fraction + "000000")[:6]) if fraction else 0
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+    try:
+        moment = dt.datetime(year, month, day, hour, minute, second, microsecond)
+    except ValueError:
+        return None
+    return moment, offset_minutes
+
+
+def _datetime_moment(value, *, timezone: dt.timezone):
+    """把 SQL 值解析为会话时区下的 naive datetime。
+
+    带数字时区偏移/零偏移时区词的字符串先按字面偏移转为 UTC，
+    再换算到会话时区（timezone 为固定偏移，实测模型可精确表达）；
+    其余输入按会话本地时间解释。整数/浮点按紧凑日期解释（实测）。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, dt.datetime):
+        return value.replace(tzinfo=None)
+    if isinstance(value, dt.date):
+        return dt.datetime(value.year, value.month, value.day)
+    if isinstance(value, int):
+        parsed = _parse_datetime_key_text(str(value))
+    elif isinstance(value, float):
+        if math.isnan(value) or math.isinf(value) or value < 0:
+            return None
+        parsed = _parse_datetime_key_text(repr(value))
+    else:
+        text = _decode_text(value)
+        if text is None:
+            return None
+        parsed = _parse_datetime_key_text(text.strip())
+    if parsed is None:
+        return None
+    moment, offset_minutes = parsed
+    if offset_minutes is not None:
+        aware = moment.replace(
+            tzinfo=dt.timezone(dt.timedelta(minutes=offset_minutes)))
+        moment = aware.astimezone(timezone).replace(tzinfo=None)
+    return moment
+
+
+def _datetime_key(value, timezone: dt.timezone):
+    """DORIS_DT_KEY(v)：DATE/DATETIME 列的归一化微秒整数键。
+
+    - 字符串：宽松日期文法（-/. / 空格分隔符、单位数月日时分秒、T 分隔、
+      两位年份、小数秒截断到微秒）。
+    - 整数：恰好 8 位按日期、恰好 14 位按日期时间紧凑解析，其余失败（实测）。
+    - 浮点：整数部分同紧凑规则，小数部分进微秒（实测 20240101.5 可解析）。
+    - DATE 值提升为当天零点（实测 dt >= '2024-01-02 00:00:00' 命中当天）。
+    - 带数字时区偏移或 Z/UTC/GMT 时区词的字符串按字面偏移换算到会话
+      时区后比较（实测默认 UTC 会话与 Asia/Shanghai 会话两组探针）。
+    """
+    moment = _datetime_moment(value, timezone=timezone)
+    if moment is None:
+        return None
+    return (moment - _EPOCH) // dt.timedelta(microseconds=1)
 
 
 def _unix_datetime(value, timezone: dt.timezone) -> dt.datetime | None:
@@ -500,6 +839,10 @@ class DorisSession:
         if mysql_max_allowed_packet < 1 or mysql_wait_timeout < 1:
             raise ValueError("MySQL compatibility limits must be positive")
         self.conn = conn
+        # Doris 的 LIKE 区分大小写（实测 4.1.5：'abc' LIKE 'A%' 为假），
+        # 而 SQLite 默认对 ASCII 字母不区分大小写；该 PRAGMA 只作用于本
+        # DorisSession 独占的 SQLite 连接，不影响其它中间件。
+        conn.execute("PRAGMA case_sensitive_like = ON")
         self.timezone_offset = timezone_offset
         self.local_backend = local_backend
         self.mysql_max_allowed_packet = mysql_max_allowed_packet
@@ -583,17 +926,32 @@ class DorisSession:
         conn.create_collation("DORIS_LARGEINT", _largeint_compare)
         self._register_function("DORIS_LARGEINT_VALID", 1, _largeint_valid,
                              deterministic=True)
-        collations = {
-            "TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "SCHEMA_NAME",
-            "INDEX_SCHEMA", "CONSTRAINT_SCHEMA", "CONSTRAINT_NAME",
-        }
+        # 跨类型比较谓词的隐式转换函数（语义实测自 Doris 4.1.5）。
+        self._register_function("DORIS_NUM_CMP", 2, _num_compare,
+                                deterministic=True)
+        self._register_function("DORIS_LI_CMP", 2, _li_compare,
+                                deterministic=True)
+        self._register_function("DORIS_TO_DOUBLE", 1, _coerce_double,
+                                deterministic=True)
+        self._register_function("DORIS_TO_FLOAT", 1, _coerce_float,
+                                deterministic=True)
+        self._register_function("DORIS_TO_BOOL", 1, _coerce_bool,
+                                deterministic=True)
+        self._register_function("DORIS_TO_TEXT", 1, _coerce_text,
+                                deterministic=True)
+        self._register_function(
+            "DORIS_DT_KEY", 1,
+            lambda value: _datetime_key(value, self._timezone),
+            deterministic=True)
+        # information_schema 名称列不使用 COLLATE NOCASE：Doris 对这些列
+        # 做（大小写敏感的）二进制比较，'='、IN、LIKE、ORDER BY、DISTINCT
+        # 语义均须一致（实测 4.1.5：TABLE_SCHEMA='CS_PROBE' 不命中 cs_probe）。
         for table in _SYSTEM_TABLES.values():
             definitions = []
             for column in table["columns"]:
                 name = column["name"]
                 kind = "INTEGER" if column["type"] in {"INT", "BIGINT"} else "TEXT"
-                collation = " COLLATE NOCASE" if name in collations else ""
-                definitions.append(f'"{name}" {kind}{collation}')
+                definitions.append(f'"{name}" {kind}')
             conn.execute(
                 f'CREATE TEMP TABLE IF NOT EXISTS "{table["physical"]}" '
                 f'({", ".join(definitions)})')
@@ -620,20 +978,23 @@ class DorisSession:
     def list_table_names(self, database: str,
                          limit: int | None = None) -> list[str]:
         if database.casefold() == INFORMATION_SCHEMA:
-            names = [table["name"] for table in _SYSTEM_TABLES.values()]
+            # 实测 Doris 4.1.5：系统视图名对外为小写（SHOW TABLES FROM
+            # information_schema 输出 'tables'、'columns'、…）。
+            names = [table["name"].lower() for table in _SYSTEM_TABLES.values()]
             return names if limit is None else names[:max(0, limit)]
         return self.catalog.table_names(database, limit)
 
     def iter_table_names(self, database: str):
         if database.casefold() == INFORMATION_SCHEMA:
-            yield from (table["name"] for table in _SYSTEM_TABLES.values())
+            yield from (table["name"].lower()
+                        for table in _SYSTEM_TABLES.values())
             return
         yield from self.catalog.iter_table_names(database)
 
     def table_summaries(self, database: str,
                         limit: int | None = None) -> list[tuple[str, int]]:
         if database.casefold() == INFORMATION_SCHEMA:
-            summaries = [(table["name"], len(table["columns"]))
+            summaries = [(table["name"].lower(), len(table["columns"]))
                          for table in _SYSTEM_TABLES.values()]
             return summaries if limit is None else summaries[:max(0, limit)]
         return self.catalog.table_summaries(database, limit)
@@ -787,13 +1148,17 @@ class DorisSession:
                 _SCHEMA_CATALOG, database, "utf8mb4", "utf8mb4_general_ci", None))
 
         for system in _SYSTEM_TABLES.values():
-            append("tables", (INFORMATION_SCHEMA, system["name"], "SYSTEM VIEW", None,
-                              None, "", None))
+            # 实测 Doris 4.1.5：tables 视图系统行的 TABLE_NAME 为小写，
+            # 而 columns 视图系统行的 COLUMN_NAME 保持大写（'TABLE_SCHEMA'
+            # 命中、'table_schema' 不命中），与内部列名一致。
+            append("tables", (INFORMATION_SCHEMA, system["name"].lower(),
+                              "SYSTEM VIEW", None, None, "", None))
             for ordinal, column in enumerate(system["columns"], 1):
                 type_name = column["type"]
                 data_type = re.split(r"[<(]", type_name, maxsplit=1)[0].strip()
                 append("columns", (
-                    INFORMATION_SCHEMA, system["name"], column["name"], ordinal,
+                    INFORMATION_SCHEMA, system["name"].lower(), column["name"],
+                    ordinal,
                     column["default"], "YES" if column["nullable"] else "NO",
                     data_type, type_name, column.get("comment", ""), "",
                     *_column_type_metrics(type_name)))

@@ -220,7 +220,8 @@ class DorisProtocolTest(unittest.TestCase):
                 client.query("CREATE TABLE event_1 (id INT) DUPLICATE KEY(id)")
                 client.query("CREATE TABLE `event%` (id INT) DUPLICATE KEY(id)")
 
-                self.assertEqual(client.query("SHOW DATABASES LIKE 'ANAL%'").rows,
+                # SHOW … LIKE 区分大小写（与 Doris 4.1.5 一致），用小写模式验证过滤。
+                self.assertEqual(client.query("SHOW DATABASES LIKE 'anal%'").rows,
                                  [["analytical"], ["analytics"]])
                 self.assertEqual(client.query("SHOW TABLES LIKE 'eve_t%'").rows,
                                  [["event%"], ["event_1"], ["events"]])
@@ -271,8 +272,9 @@ class DorisProtocolTest(unittest.TestCase):
                 self.assertTrue(system_tables.rows)
                 self.assertTrue(all(row[1] == "SYSTEM VIEW"
                                     for row in system_tables.rows))
-                self.assertIn(["VIEWS", "SYSTEM VIEW"], system_tables.rows)
-                self.assertIn(["ROUTINES", "SYSTEM VIEW"], system_tables.rows)
+                # 实测 Doris 4.1.5：系统视图行名输出为小写。
+                self.assertIn(["views", "SYSTEM VIEW"], system_tables.rows)
+                self.assertIn(["routines", "SYSTEM VIEW"], system_tables.rows)
                 self.assertFalse(any("_doris_" in row[0]
                                      for row in system_tables.rows))
                 routines = client.query(

@@ -114,8 +114,9 @@ class DorisMetadataTest(unittest.TestCase):
         sys_col = self.session.execute(
             "SELECT CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE "
             "FROM information_schema.columns "
-            "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'TABLES' "
+            "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'tables' "
             "AND COLUMN_NAME = 'TABLE_SCHEMA'")
+        # 实测 Doris 4.1.5：系统视图行 TABLE_NAME 为小写，COLUMN_NAME 为大写。
         self.assertEqual(sys_col.rows, [(128, None, None)])
 
     def test_usl_catalog_cte_returns_table_comments_owners_and_column_metadata(self) -> None:
@@ -196,12 +197,12 @@ class DorisMetadataTest(unittest.TestCase):
 
         schemas = self.session.execute(
             "SELECT SCHEMA_NAME FROM information_schema.schemata "
-            "WHERE SCHEMA_NAME = 'ANALYTICS'")
+            "WHERE SCHEMA_NAME = 'analytics'")
         self.assertEqual(schemas.rows, [("analytics",)])
         statistics = self.session.execute(
             "SELECT INDEX_NAME, NON_UNIQUE, SEQ_IN_INDEX, COLUMN_NAME "
-            "FROM information_schema.statistics WHERE TABLE_SCHEMA = 'ANALYTICS' "
-            "AND TABLE_NAME = 'SETTINGS' ORDER BY INDEX_NAME, SEQ_IN_INDEX")
+            "FROM information_schema.statistics WHERE TABLE_SCHEMA = 'analytics' "
+            "AND TABLE_NAME = 'settings' ORDER BY INDEX_NAME, SEQ_IN_INDEX")
         self.assertEqual(statistics.rows, [
             ("PRIMARY", 0, 1, "tenant_id"),
             ("PRIMARY", 0, 2, "name"),
@@ -210,8 +211,8 @@ class DorisMetadataTest(unittest.TestCase):
         ])
         constraints = self.session.execute(
             "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE FROM "
-            "information_schema.table_constraints WHERE TABLE_SCHEMA = 'ANALYTICS' "
-            "AND TABLE_NAME = 'SETTINGS' ORDER BY CONSTRAINT_NAME")
+            "information_schema.table_constraints WHERE TABLE_SCHEMA = 'analytics' "
+            "AND TABLE_NAME = 'settings' ORDER BY CONSTRAINT_NAME")
         self.assertEqual(constraints.rows, [
             ("PRIMARY", "PRIMARY KEY"), ("uq_email", "UNIQUE")])
         key_columns = self.session.execute(
@@ -226,12 +227,12 @@ class DorisMetadataTest(unittest.TestCase):
     def test_information_schema_table_and_column_rows_keep_unknown_table_counts_null(self) -> None:
         table = self.session.execute(
             "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_ROWS FROM information_schema.tables "
-            "WHERE TABLE_SCHEMA = 'ANALYTICS' AND TABLE_NAME = 'EVENTS'")
+            "WHERE TABLE_SCHEMA = 'analytics' AND TABLE_NAME = 'events'")
         self.assertEqual(table.rows, [("analytics", "events", None)])
         columns = self.session.execute(
             "SELECT COLUMN_NAME, ORDINAL_POSITION, DATA_TYPE FROM "
-            "information_schema.columns WHERE TABLE_SCHEMA = 'ANALYTICS' "
-            "AND TABLE_NAME = 'EVENTS' ORDER BY ORDINAL_POSITION")
+            "information_schema.columns WHERE TABLE_SCHEMA = 'analytics' "
+            "AND TABLE_NAME = 'events' ORDER BY ORDINAL_POSITION")
         self.assertEqual(columns.rows, [
             ("id", 1, "BIGINT"), ("title", 2, "VARCHAR"), ("score", 3, "DECIMAL")])
 
@@ -337,7 +338,7 @@ class DorisMetadataTest(unittest.TestCase):
         self.session.execute("CREATE DATABASE archive")
         self.assertEqual(self.session.execute(
             "SELECT SCHEMA_NAME FROM information_schema.schemata "
-            "WHERE SCHEMA_NAME = 'ARCHIVE'").rows, [("archive",)])
+            "WHERE SCHEMA_NAME = 'archive'").rows, [("archive",)])
         self.session.execute("DROP DATABASE archive")
         self.assertEqual(self.session.execute(
             "SELECT SCHEMA_NAME FROM information_schema.schemata "
@@ -346,8 +347,10 @@ class DorisMetadataTest(unittest.TestCase):
     def test_show_database_and_table_like_filters_are_escaped_and_ordered(self) -> None:
         self.session.execute("CREATE DATABASE archive")
         self.session.execute("CREATE DATABASE analytical")
+        # Doris 的 SHOW … LIKE 区分大小写（实测 4.1.5：'ANAL%' 为空），
+        # 因此这里用与库名一致的小写模式验证过滤与排序。
         self.assertEqual(self.session.execute(
-            "SHOW DATABASES LIKE 'ANAL%' ").rows, [("analytical",), ("analytics",)])
+            "SHOW DATABASES LIKE 'anal%' ").rows, [("analytical",), ("analytics",)])
 
         self.session.execute(
             "CREATE TABLE event_1 (id INT) DUPLICATE KEY(id)")
@@ -397,13 +400,14 @@ class DorisMetadataTest(unittest.TestCase):
             "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION "
             "FROM information_schema.views")
         self.assertEqual(views.rows, [])
+        # 实测 Doris 4.1.5：系统视图行 TABLE_NAME 为小写。
         self.assertEqual(self.session.execute(
             "SELECT TABLE_TYPE FROM information_schema.tables "
-            "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'VIEWS'").rows,
+            "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'views'").rows,
             [("SYSTEM VIEW",)])
         self.assertEqual(self.session.execute(
             "SELECT TABLE_COMMENT, TABLE_OWNER FROM information_schema.tables "
-            "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'VIEWS'").rows,
+            "WHERE TABLE_SCHEMA = 'information_schema' AND TABLE_NAME = 'views'").rows,
             [("", None)])
         routines = self.session.execute(
             "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE "
@@ -413,8 +417,11 @@ class DorisMetadataTest(unittest.TestCase):
                 "ARRAY_CONTAINS", "ARRAY_LENGTH", "BITMAP_AGG", "BITMAP_CONTAINS",
                 "CURRENT_TIMESTAMP", "DATABASE", "DATE_TRUNC", "DORIS_BITMAP_VALID",
                 "DORIS_CAST_DATE", "DORIS_CAST_DATETIME", "DORIS_CURRENT_TIMESTAMP",
-                "DORIS_DECIMAL_AVG",
-                "DORIS_DECIMAL_SUM", "DORIS_LARGEINT_VALID", "FROM_UNIXTIME",
+                "DORIS_DECIMAL_AVG", "DORIS_DT_KEY",
+                "DORIS_DECIMAL_SUM", "DORIS_LARGEINT_VALID", "DORIS_LI_CMP",
+                "DORIS_NUM_CMP",
+                "DORIS_TO_BOOL", "DORIS_TO_DOUBLE", "DORIS_TO_FLOAT",
+                "DORIS_TO_TEXT", "FROM_UNIXTIME",
                 "GET_JSON_INT", "GET_JSON_STRING", "GREATEST", "JSON_EXTRACT",
                 "LAST_INSERT_ID", "LEFT", "LENGTH", "MURMUR_HASH3_64", "NOW",
                 "RIGHT", "SIZE", "TIMESTAMPADD", "TIMESTAMPDIFF",

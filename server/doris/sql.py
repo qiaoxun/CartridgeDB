@@ -9,6 +9,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
 from .catalog import CatalogError, ColumnMetadata, TableMetadata
@@ -1415,7 +1416,9 @@ def _like_matcher(pattern: str):
             return lambda _value: False
         index += 1
     expression.append(r"\Z")
-    compiled = re.compile("".join(expression), re.IGNORECASE | re.DOTALL)
+    # Doris 的 SHOW … LIKE 区分大小写（实测 4.1.5：SHOW DATABASES LIKE
+    # 'CS%' 不命中小写库名），因此不使用 re.IGNORECASE。
+    compiled = re.compile("".join(expression), re.DOTALL)
     return lambda value: compiled.fullmatch(value) is not None
 
 
@@ -1625,7 +1628,12 @@ def _show_create_table(session: DorisSession, statement: str) -> Result:
             "`" + str(column).replace("`", "``") + "`"
             for column in constraint["columns"])
         create_sql += f" CONSTRAINT `{name}` {constraint['constraint_type']} ({columns})"
-    return Result(["Table", "Create Table"], [(record["name"], create_sql)])
+    # 实测 Doris 4.1.5：SHOW CREATE TABLE information_schema.tables 的
+    # Table 列为小写视图名；用户表保持声明时的名称大小写。
+    table_name = (record["name"].lower()
+                  if database.casefold() == INFORMATION_SCHEMA
+                  else record["name"])
+    return Result(["Table", "Create Table"], [(table_name, create_sql)])
 
 
 def _parse_ctas(statement: str):
@@ -1877,7 +1885,8 @@ def _create_table_as_select(session: DorisSession, ctas, *,
         session.conn.execute(
             f"CREATE TABLE {_quote(physical)} ({', '.join(definitions)})")
         rewritten = _rewrite_sqlite_statement(
-            session, select, bound_parameters=parameters is not None)
+            session, select,
+            bound_parameters=parameters is not None, parameters=parameters)
         session.conn.execute(
             f"INSERT INTO {_quote(physical)} {rewritten}", tuple(parameters or ()))
         session.conn.execute(f"RELEASE SAVEPOINT {savepoint}")
@@ -2063,7 +2072,8 @@ def _insert_overwrite(session: DorisSession, target, *,
     stage_rowid = (_rowid_alias(record["columns"])
                    if auto_column is not None else "")
     rewritten = _rewrite_sqlite_statement(
-        session, select, bound_parameters=parameters is not None)
+        session, select,
+        bound_parameters=parameters is not None, parameters=parameters)
     try:
         with _savepoint(session.conn, "doris_insert_overwrite"):
             session.conn.execute(
@@ -3772,11 +3782,1012 @@ def _rewrite_mysql_async_server_variables(session: DorisSession, statement: str)
     return _apply_replacements(statement, replacements)
 
 
+# ---------------------------------------------------------------------------
+# 跨类型比较谓词改写。语义全部以真实 Doris 4.1.5 实测为准：
+# - 文本列 × 数值：整串严格解析为精确十进制（失败为 NULL），双方精确比较；
+# - 文本列 × DOUBLE 列、DOUBLE/FLOAT 列 × 数值：双方转 DOUBLE；
+# - FLOAT 列 × 字符串：字符串按 32 位 FLOAT 解析（实测 flt = '16777217' 命中）；
+# - LARGEINT 列：与整数/字符串/参数按精确十进制比较（实测 2^53 邻域不失真）；
+# - DATE/DATETIME 列：双方归一化为微秒整数键（DATE 提升为当天零点）；
+# - BOOLEAN 列 × 字符串：trim 后按 true/false 词表（1/0/t/f/true/false/yes/no/on/off）；
+# - JSON 列参与比较/JSON 列 IN 字符串、IPV4/IPV6 列 × 数值：与 Doris 一致报 1235。
+# ---------------------------------------------------------------------------
+_TEXT_TYPE_ROOTS = frozenset({"VARCHAR", "CHAR", "STRING", "TEXT"})
+_DATE_TYPE_ROOTS = frozenset({"DATE", "DATEV2", "DATETIME", "DATETIMEV2"})
+_BOOL_TYPE_ROOTS = frozenset({"BOOLEAN", "BOOL"})
+_INT_TYPE_ROOTS = frozenset({"TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT",
+                             "INT1", "INT2", "INT4", "INT8"})
+_FLOAT_TYPE_ROOTS = frozenset({"FLOAT", "DOUBLE", "REAL"})
+_JSON_TYPE_ROOTS = frozenset({"JSON", "JSONB"})
+_IP_TYPE_ROOTS = frozenset({"IPV4", "IPV6"})
+_DECIMAL_TYPE_ROOT_PATTERN = re.compile(
+    r"(?is)^(?:DECIMAL(?:V[23]?|32|64|128|256)?|NUMERIC)\b")
+_NUMBER_LITERAL_GRAMMAR = re.compile(
+    r"[+-]?(?:(?:[0-9]+(?:\.[0-9]*)?)|(?:\.[0-9]+))(?:[eE][+-]?[0-9]+)?")
+_COMPARISON_BOUNDARY_WORDS = frozenset({
+    "AND", "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN", "WHERE", "HAVING",
+    "ON", "WHEN", "THEN", "ELSE", "BY", "SELECT", "DISTINCT", "ASC", "DESC",
+    "XOR", "QUALIFY", "COLLATE", "ESCAPE", "REGEXP", "GLOB", "USING",
+})
+_COMPARISON_TAIL_WORDS = frozenset({
+    "AND", "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN", "THEN", "ELSE", "END",
+    "AS", "ASC", "DESC", "ORDER", "GROUP", "HAVING", "LIMIT", "OFFSET",
+    "WHEN", "WHERE", "QUALIFY", "UNION", "INTERSECT", "EXCEPT", "COLLATE",
+    "JOIN", "ON", "USING", "FROM", "XOR", "REGEXP", "GLOB", "ESCAPE", "BY",
+})
+_NON_OPERAND_WORDS = frozenset({
+    "AND", "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN",
+    "ELSE", "END", "SELECT", "FROM", "WHERE", "AS", "ON", "BY", "ASC", "DESC",
+    "DISTINCT", "HAVING", "LIMIT", "OFFSET", "ORDER", "GROUP", "UNION",
+    "INTERSECT", "EXCEPT", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "CROSS",
+    "FULL", "USING", "COLLATE", "ESCAPE", "REGEXP", "GLOB", "XOR", "EXISTS",
+    "ROWS", "RANGE", "UNBOUNDED", "PRECEDING", "FOLLOWING", "CURRENT",
+    "PARTITION", "OVER", "QUALIFY", "SET", "VALUES", "WITH", "ALL", "DIV",
+    "MOD", "INTERVAL", "TO",
+})
+_COMPARISON_VALUE_KINDS = frozenset(
+    {"number", "boolword", "param-int", "param-float"})
+_COMPARISON_NUMERIC_COLUMN_CATEGORIES = frozenset({"int", "float", "li"})
+# 实测 Doris 4.1.5：文本列与数字字面量比较时按 decimalv3(38,6) cast；
+# 字面量整数部分超过 32 位时溢出（规划期恒假，实测 5e37/9.99e37/33 位整数
+# 均为 VEMPTYSET）；|值| >= 1e38 时转 double 语义（EXPLAIN 二分实测：
+# 9.99e37 恒假，1e38/-1e38/1.2e38/1e127 均为 CAST(vc AS double)）。
+_COMPARISON_DOUBLE_FALLBACK_LIMIT = Decimal("1e38")
+_COMPARISON_DOUBLE_FALLBACK_LIMIT_FLOAT = 1e38
+_COMPARISON_INTEGER_TEXT = re.compile(r"[+-]?[0-9]+")
+_COMPARISON_PROJECTION_END_WORDS = frozenset({
+    "FROM", "WHERE", "GROUP", "HAVING", "LIMIT", "OFFSET", "QUALIFY",
+    "ORDER", "UNION", "INTERSECT", "EXCEPT",
+})
+
+
+def _comparison_type_category(root: str) -> str:
+    root = _type_root(root)
+    if root in _TEXT_TYPE_ROOTS:
+        return "text"
+    if root in _DATE_TYPE_ROOTS:
+        return "date"
+    if root in _BOOL_TYPE_ROOTS:
+        return "bool"
+    if root in _INT_TYPE_ROOTS:
+        return "int"
+    if root in _FLOAT_TYPE_ROOTS:
+        return "float"
+    if root == "LARGEINT":
+        return "li"
+    if root in _JSON_TYPE_ROOTS:
+        return "json"
+    if root in _IP_TYPE_ROOTS:
+        return "ip"
+    if _DECIMAL_TYPE_ROOT_PATTERN.match(root):
+        return "dec"
+    return "other"
+
+
+def _comparison_operand_is_numeric(operand: dict) -> bool:
+    if operand["kind"] in _COMPARISON_VALUE_KINDS:
+        return True
+    return (operand["kind"] == "column"
+            and _comparison_type_category(operand["root"])
+            in _COMPARISON_NUMERIC_COLUMN_CATEGORIES)
+
+
+def _comparison_boundary_before(tokens: list[_Token], index: int) -> bool:
+    if index < 0:
+        return True
+    token = tokens[index]
+    if token.kind == "symbol" and token.value in {
+            "(", ",", "=", "<", ">", "<=", ">=", "<>", "!="}:
+        return True
+    return (token.kind == "word"
+            and token.value.upper() in _COMPARISON_BOUNDARY_WORDS)
+
+
+def _comparison_boundary_after(tokens: list[_Token], index: int) -> bool:
+    if index >= len(tokens):
+        return True
+    token = tokens[index]
+    if token.kind == "symbol" and token.value in {
+            ")", ",", ";", "=", "<", ">", "<=", ">=", "<>", "!="}:
+        return True
+    return (token.kind == "word"
+            and token.value.upper() in _COMPARISON_TAIL_WORDS)
+
+
+def _comparison_param_kind(value) -> str:
+    if value is None:
+        return "param-null"
+    if isinstance(value, bool) or isinstance(value, int):
+        return "param-int"
+    if isinstance(value, float):
+        return "param-float"
+    if isinstance(value, str):
+        return "param-str"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "param-bytes"
+    return "param-unknown"
+
+
+def _comparison_param_operand(tokens: list[_Token], index: int,
+                              parameter_values, param_prefix: list[int]) -> dict:
+    position = param_prefix[index]
+    if parameter_values is not None and position < len(parameter_values):
+        value = parameter_values[position]
+    else:
+        # PREPARE 校验以 (0,)*n 整数占位执行改写，与运行时占位一致。
+        value = 0
+    return {"kind": _comparison_param_kind(value), "start": tokens[index].start,
+            "end": tokens[index].end, "start_index": index, "end_index": index,
+            "value": value}
+
+
+def _comparison_number_is_huge(operand: dict, statement: str) -> bool:
+    """数字字面量是否 |值| >= 1e38（实测：此时 Doris 对文本列转 double）。"""
+    if operand["kind"] != "number":
+        return False
+    text = statement[operand["start"]:operand["end"]].strip()
+    if not _NUMBER_LITERAL_GRAMMAR.fullmatch(text):
+        return False
+    try:
+        return Decimal(text).copy_abs() >= _COMPARISON_DOUBLE_FALLBACK_LIMIT
+    except (InvalidOperation, ValueError):
+        return False
+
+
+def _comparison_operand_is_huge_double(operand: dict, statement: str) -> bool:
+    if operand["kind"] == "number":
+        return _comparison_number_is_huge(operand, statement)
+    if operand["kind"] == "param-float":
+        value = operand.get("value")
+        return (isinstance(value, float)
+                and abs(value) >= _COMPARISON_DOUBLE_FALLBACK_LIMIT_FLOAT)
+    return False
+
+
+def _comparison_word_operand(tokens: list[_Token], index: int,
+                             tables, aliases, session: DorisSession, *,
+                             forward: bool) -> dict | None:
+    """解析裸列引用（最多三段），返回操作数描述或 None。"""
+    token = tokens[index]
+    upper = token.value.upper()
+    if upper == "NULL":
+        return {"kind": "null", "start": token.start, "end": token.end,
+                "start_index": index, "end_index": index}
+    if upper in {"TRUE", "FALSE"}:
+        return {"kind": "boolword", "start": token.start, "end": token.end,
+                "start_index": index, "end_index": index}
+    if upper in _NON_OPERAND_WORDS or token.value[:1].isdigit():
+        return None
+    parts = [token.value]
+    start = end = index
+    if forward:
+        while (end + 2 < len(tokens) and tokens[end + 1].value == "."
+               and tokens[end + 2].kind in {"word", "identifier"}
+               and len(parts) < 3):
+            parts.append(tokens[end + 2].value)
+            end += 2
+    else:
+        while (start - 2 >= 0 and tokens[start - 1].value == "."
+               and tokens[start - 2].kind in {"word", "identifier"}
+               and len(parts) < 3):
+            parts.insert(0, tokens[start - 2].value)
+            start -= 2
+    if len(parts) == 1:
+        root = _column_type_unqualified(tables, parts[0])
+    elif len(parts) == 2:
+        record = aliases.get(parts[0].casefold())
+        root = _column_type(record, parts[1]) if record is not None else None
+    else:
+        record = session.table_record(parts[0], parts[1])
+        root = _column_type(record, parts[2]) if record is not None else None
+    return {"kind": "column", "start": tokens[start].start,
+            "end": tokens[end].end, "root": root or "",
+            "start_index": start, "end_index": end,
+            "parts": parts}
+
+
+def _comparison_number_span(tokens: list[_Token], statement: str,
+                            first: int, last: int, *, forward: bool) -> int | None:
+    """校验 tokens[first..last] 是完整数字字面量，返回其起始下标或 None。"""
+    if forward:
+        if not _NUMBER_LITERAL_GRAMMAR.fullmatch(
+                statement[tokens[first].start:tokens[last].end]):
+            return None
+        return first
+    start = last
+    if (start - 1 >= first and tokens[start - 1].kind == "symbol"
+            and tokens[start - 1].value == "."):
+        if (start - 2 >= first and tokens[start - 2].kind == "word"
+                and tokens[start - 2].value[:1].isdigit()):
+            start -= 2
+        else:
+            start -= 1
+    if (start - 1 >= first and tokens[start - 1].kind == "symbol"
+            and tokens[start - 1].value in {"+", "-"}):
+        start -= 1
+    if not _NUMBER_LITERAL_GRAMMAR.fullmatch(
+            statement[tokens[start].start:tokens[last].end]):
+        return None
+    return start
+
+
+def _comparison_left_operand(tokens: list[_Token], index: int, statement: str,
+                             tables, aliases, session: DorisSession,
+                             parameter_values, param_prefix: list[int]) -> dict | None:
+    """操作数结束于 index - 1；返回操作数描述或 None（类型未知）。"""
+    position = index - 1
+    if position < 0:
+        return None
+    token = tokens[position]
+    if token.kind == "symbol" and token.value == "?":
+        if not _comparison_boundary_before(tokens, position - 1):
+            return None
+        return _comparison_param_operand(tokens, position, parameter_values,
+                                         param_prefix)
+    if token.kind == "string":
+        if not _comparison_boundary_before(tokens, position - 1):
+            return None
+        return {"kind": "string", "start": token.start, "end": token.end,
+                "start_index": position, "end_index": position}
+    if token.kind == "word" and token.value[:1].isdigit():
+        start = _comparison_number_span(tokens, statement, 0, position,
+                                        forward=False)
+        if start is None or not _comparison_boundary_before(tokens, start - 1):
+            return None
+        return {"kind": "number", "start": tokens[start].start, "end": token.end,
+                "start_index": start, "end_index": position}
+    if token.kind in {"word", "identifier"}:
+        operand = _comparison_word_operand(tokens, position, tables, aliases,
+                                           session, forward=False)
+        if operand is None:
+            return None
+        if not _comparison_boundary_before(tokens, operand["start_index"] - 1):
+            return None
+        return operand
+    return None
+
+
+def _comparison_right_operand(tokens: list[_Token], index: int, statement: str,
+                              tables, aliases, session: DorisSession,
+                              parameter_values, param_prefix: list[int]) -> dict | None:
+    """操作数起始于 index；返回 (操作数, 下一 token 下标) 或 None。"""
+    if index >= len(tokens):
+        return None
+    token = tokens[index]
+    if token.kind == "symbol" and token.value == "?":
+        if not _comparison_boundary_after(tokens, index + 1):
+            return None
+        return (_comparison_param_operand(tokens, index, parameter_values,
+                                          param_prefix), index + 1)
+    if token.kind == "string":
+        if not _comparison_boundary_after(tokens, index + 1):
+            return None
+        return ({"kind": "string", "start": token.start, "end": token.end,
+                 "start_index": index, "end_index": index}, index + 1)
+    if token.kind == "symbol" and token.value in {"+", "-", "."}:
+        last = index
+        if token.value in {"+", "-"}:
+            if (index + 1 >= len(tokens) or tokens[index + 1].kind != "word"
+                    or not tokens[index + 1].value[:1].isdigit()):
+                return None
+            last = index + 1
+        if (last + 2 < len(tokens) and tokens[last + 1].kind == "symbol"
+                and tokens[last + 1].value == "."
+                and tokens[last + 2].kind == "word"
+                and tokens[last + 2].value[:1].isdigit()):
+            last += 2
+        number_start = _comparison_number_span(tokens, statement, index, last,
+                                               forward=True)
+        if number_start is None:
+            return None
+        if not _comparison_boundary_after(tokens, last + 1):
+            return None
+        return ({"kind": "number", "start": tokens[number_start].start,
+                 "end": tokens[last].end, "start_index": number_start,
+                 "end_index": last}, last + 1)
+    if token.kind == "word" and token.value[:1].isdigit():
+        last = index
+        if (last + 2 < len(tokens) and tokens[last + 1].kind == "symbol"
+                and tokens[last + 1].value == "."
+                and tokens[last + 2].kind == "word"
+                and tokens[last + 2].value[:1].isdigit()):
+            last += 2
+        number_start = _comparison_number_span(tokens, statement, index, last,
+                                               forward=True)
+        if number_start is None:
+            return None
+        if not _comparison_boundary_after(tokens, last + 1):
+            return None
+        return ({"kind": "number", "start": tokens[number_start].start,
+                 "end": tokens[last].end, "start_index": number_start,
+                 "end_index": last}, last + 1)
+    if token.kind in {"word", "identifier"}:
+        operand = _comparison_word_operand(tokens, index, tables, aliases,
+                                           session, forward=True)
+        if operand is None:
+            return None
+        if not _comparison_boundary_after(tokens, operand["end_index"] + 1):
+            return None
+        return (operand, operand["end_index"] + 1)
+    return None
+
+
+def _comparison_operator(tokens: list[_Token], index: int):
+    token = tokens[index]
+    if token.kind != "symbol":
+        return None
+    value = token.value
+    nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+    if value == "=":
+        return ("=", index + 1)
+    if value == "<":
+        if nxt is not None and nxt.kind == "symbol" and nxt.value == ">":
+            return ("<>", index + 2)
+        if nxt is not None and nxt.kind == "symbol" and nxt.value == "=":
+            return ("<=", index + 2)
+        return ("<", index + 1)
+    if value == ">":
+        if nxt is not None and nxt.kind == "symbol" and nxt.value == "=":
+            return (">=", index + 2)
+        return (">", index + 1)
+    if value == "!" and nxt is not None and nxt.kind == "symbol" \
+            and nxt.value == "=":
+        return ("!=", index + 2)
+    return None
+
+
+def _matching_paren(tokens: list[_Token], open_index: int) -> int | None:
+    depth = 0
+    for index in range(open_index, len(tokens)):
+        if tokens[index].value == "(":
+            depth += 1
+        elif tokens[index].value == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _comparison_element_spans(tokens: list[_Token], open_index: int,
+                              close_index: int) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    depth = 0
+    start = open_index + 1
+    for index in range(open_index + 1, close_index):
+        token = tokens[index]
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth -= 1
+        elif token.value == "," and depth == 0:
+            spans.append((start, index))
+            start = index + 1
+    spans.append((start, close_index))
+    return spans
+
+
+def _comparison_element_operand(tokens: list[_Token], start: int, end: int,
+                                statement: str, tables, aliases,
+                                session: DorisSession, parameter_values,
+                                param_prefix: list[int]) -> dict | None:
+    if start >= end:
+        return None
+    token = tokens[start]
+    if token.kind == "symbol" and token.value == "?":
+        if end - start != 1:
+            return None
+        return _comparison_param_operand(tokens, start, parameter_values,
+                                         param_prefix)
+    if token.kind == "string":
+        if end - start != 1:
+            return None
+        return {"kind": "string", "start": token.start, "end": token.end}
+    number_start = _comparison_number_span(tokens, statement, start, end - 1,
+                                           forward=True)
+    if number_start is not None:
+        return {"kind": "number", "start": tokens[number_start].start,
+                "end": tokens[end - 1].end}
+    if token.kind in {"word", "identifier"}:
+        operand = _comparison_word_operand(tokens, start, tables, aliases,
+                                           session, forward=True)
+        if operand is None or operand["end"] != tokens[end - 1].end:
+            return None
+        return operand
+    return None
+
+
+def _comparison_exact_literal(operand: dict, statement: str) -> str | None:
+    """把数字/布尔字面量改为字符串字面量，避免 SQLite 将超出 64 位的整数
+    解析成 REAL 损失精度（实测 LARGEINT 比较 2^127-1 依赖精确文本）。"""
+    if operand["kind"] == "number":
+        return _sql_string(statement[operand["start"]:operand["end"]])
+    if operand["kind"] == "boolword":
+        return _sql_string(statement[operand["start"]:operand["end"]].upper()
+                           .replace("TRUE", "1").replace("FALSE", "0"))
+    return None
+
+
+def _comparison_exact_arg(operand: dict, statement: str) -> str:
+    literal = _comparison_exact_literal(operand, statement)
+    if literal is not None:
+        return literal
+    return statement[operand["start"]:operand["end"]]
+
+
+def _comparison_pair_rewrite(session: DorisSession, statement: str,
+                             left: dict, right: dict, operator: str) -> str | None:
+    """按实测 Doris 规则改写单个比较对；不改写返回 None，需报错时抛出。"""
+    left_category = (_comparison_type_category(left["root"])
+                     if left["kind"] == "column" else left["kind"])
+    right_category = (_comparison_type_category(right["root"])
+                      if right["kind"] == "column" else right["kind"])
+    left_text = statement[left["start"]:left["end"]]
+    right_text = statement[right["start"]:right["end"]]
+
+    if left_category == "json" or right_category == "json":
+        raise DorisError(
+            "DorisCompat v1 不支持 JSON 列参与比较谓词："
+            f"({left_text} {operator} {right_text})",
+            code=1235, sqlstate="42000")
+    if ((left_category == "ip" and _comparison_operand_is_numeric(right))
+            or (right_category == "ip" and _comparison_operand_is_numeric(left))):
+        raise DorisError(
+            "DorisCompat v1 不支持 IPV4/IPV6 列与数值操作数比较："
+            f"({left_text} {operator} {right_text})",
+            code=1235, sqlstate="42000")
+
+    def locate(category: str):
+        """返回 (列侧操作数, 另一侧操作数, 另一侧类别)；无该类列返回 None。"""
+        if left["kind"] == "column" and left_category == category:
+            return left, right, right_category
+        if right["kind"] == "column" and right_category == category:
+            return right, left, left_category
+        return None
+
+    # --- DATE/DATETIME 列：双方都包规范化键（NULL 字面量与 NULL 参数不动）。
+    # 带数字时区偏移/时区词的字符串按字面偏移换算到会话时区后比较
+    # （实测默认 UTC 会话与 Asia/Shanghai 会话两组探针）。
+    # 实测 DATE/DATETIME 列与 FLOAT/DOUBLE/LARGEINT 列比较时对方 cast 为
+    # datetimev2（紧凑数字解释），同一键函数即可表达。
+    date_pair = locate("date")
+    if date_pair is not None:
+        _column, other, other_category = date_pair
+        if other["kind"] in {"null", "param-null"}:
+            return None
+        if other_category in {"dec", "bool", "json", "ip"}:
+            return None
+        return (f"DORIS_DT_KEY({left_text}) {operator} "
+                f"DORIS_DT_KEY({right_text})")
+
+    # --- BOOLEAN 列：字符串/字符串参数按词表转换，数值与列比较保持原样
+    bool_pair = locate("bool")
+    if bool_pair is not None:
+        _column, other, other_category = bool_pair
+        if other["kind"] in {"string", "param-str", "param-bytes"}:
+            other_text = statement[other["start"]:other["end"]]
+            wrapped = f"DORIS_TO_BOOL({other_text})"
+            if _column is left:
+                return f"{left_text} {operator} {wrapped}"
+            return f"{wrapped} {operator} {right_text}"
+        return None
+
+    # --- 文本列：实测 CAST(vc AS decimalv3(38,6))；字面量 |值| >= 2^127 时
+    # Doris 转用 double 语义（EXPLAIN：CAST(vc AS double)）
+    text_pair = locate("text")
+    if text_pair is not None:
+        _column, other, other_category = text_pair
+        if other_category in {"int", "li"} or other["kind"] in {
+                "number", "boolword", "param-int", "param-float"}:
+            if _comparison_operand_is_huge_double(other, statement):
+                return (f"DORIS_TO_DOUBLE({left_text}) {operator} "
+                        f"DORIS_TO_DOUBLE({right_text})")
+            return (f"DORIS_NUM_CMP({_comparison_exact_arg(left, statement)}, "
+                    f"{_comparison_exact_arg(right, statement)}) {operator} 0")
+        if other_category == "float":
+            return (f"DORIS_TO_DOUBLE({left_text}) {operator} "
+                    f"DORIS_TO_DOUBLE({right_text})")
+        if other["kind"] == "param-bytes":
+            wrapped = f"DORIS_TO_TEXT({right_text if _column is left else left_text})"
+            if _column is left:
+                return f"{left_text} {operator} {wrapped}"
+            return f"{wrapped} {operator} {right_text}"
+        return None
+
+    # --- 整数列
+    int_pair = locate("int")
+    if int_pair is not None:
+        _column, other, other_category = int_pair
+        if other_category == "float":
+            return (f"DORIS_TO_DOUBLE({left_text}) {operator} "
+                    f"DORIS_TO_DOUBLE({right_text})")
+        if other["kind"] == "param-bytes":
+            wrapped = f"DORIS_TO_TEXT({right_text if _column is left else left_text})"
+            if _column is left:
+                return f"{left_text} {operator} {wrapped}"
+            return f"{wrapped} {operator} {right_text}"
+        return None
+
+    # --- FLOAT/DOUBLE 列
+    float_pair = locate("float")
+    if float_pair is not None:
+        column, other, other_category = float_pair
+        if other_category in {"dec", "bool", "json", "ip"}:
+            return None
+        if other["kind"] in {"null", "param-null"}:
+            return None
+        column_text = statement[column["start"]:column["end"]]
+        column_function = ("DORIS_TO_FLOAT"
+                           if _type_root(column["root"]) == "FLOAT"
+                           else "DORIS_TO_DOUBLE")
+        if other_category in {"int", "li", "float"} or other["kind"] in {
+                "number", "boolword", "param-int", "param-float"}:
+            # 列侧用列自身的 cast 函数，数值侧转 DOUBLE，操作数保持原序。
+            if column is left:
+                return (f"{column_function}({left_text}) {operator} "
+                        f"DORIS_TO_DOUBLE({right_text})")
+            return (f"DORIS_TO_DOUBLE({left_text}) {operator} "
+                    f"{column_function}({right_text})")
+        if other["kind"] in {"string", "param-str", "param-bytes"}:
+            other_text = statement[other["start"]:other["end"]]
+            return (f"{column_function}({column_text}) {operator} "
+                    f"{column_function}({other_text})")
+        return None
+
+    # --- LARGEINT 列：整数（int 字面量/int 参数/整数列）按精确 128 位比较
+    # （实测 EXPLAIN 无 cast，`li <> bi` 溢出行仍命中）；字符串/decimal/float
+    # 按双方 cast decimalv3(38,6) 量化（实测 `li <> '1.5'` 对 2^127-1 行
+    # 因 cast 溢出而不命中）
+    li_pair = locate("li")
+    if li_pair is not None:
+        _column, other, other_category = li_pair
+        if other_category in {"dec", "bool", "json", "ip", "date"}:
+            return None
+        if other["kind"] in {"null", "param-null"}:
+            return None
+        if other_category == "float":
+            return (f"DORIS_TO_DOUBLE({left_text}) {operator} "
+                    f"DORIS_TO_DOUBLE({right_text})")
+        if (other_category == "int" or other["kind"] in {"boolword", "param-int"}
+                or (other["kind"] == "number"
+                    and _COMPARISON_INTEGER_TEXT.fullmatch(
+                        statement[other["start"]:other["end"]].strip()))):
+            return (f"DORIS_LI_CMP({_comparison_exact_arg(left, statement)}, "
+                    f"{_comparison_exact_arg(right, statement)}) {operator} 0")
+        if other_category == "text" or other["kind"] in {
+                "string", "param-str", "param-bytes", "param-float", "number"}:
+            # 非整数字面量（含小数/指数）实测走 decimalv3(38,6) cast
+            # （EXPLAIN：li = 1.0000004 -> CAST(li AS decimalv3(38,6)) = 1.000000）。
+            return (f"DORIS_NUM_CMP({_comparison_exact_arg(left, statement)}, "
+                    f"{_comparison_exact_arg(right, statement)}) {operator} 0")
+        return None
+    return None
+
+
+def _comparison_in_rewrite(session: DorisSession, statement: str, tokens: list[_Token],
+                           word_index: int, negated: bool, tables, aliases,
+                           parameter_values, param_prefix: list[int]):
+    left = _comparison_left_operand(tokens, word_index - (1 if negated else 0),
+                                    statement, tables, aliases, session,
+                                    parameter_values, param_prefix)
+    if left is None or left["kind"] != "column":
+        return None
+    open_index = word_index + 1
+    if open_index >= len(tokens) or tokens[open_index].value != "(":
+        return None
+    close_index = _matching_paren(tokens, open_index)
+    if close_index is None:
+        return None
+    category = _comparison_type_category(left["root"])
+    spans = _comparison_element_spans(tokens, open_index, close_index)
+    elements = []
+    for element_start, element_end in spans:
+        operand = _comparison_element_operand(
+            tokens, element_start, element_end, statement, tables, aliases,
+            session, parameter_values, param_prefix)
+        if operand is None:
+            return None
+        elements.append(operand)
+    if not elements:
+        return None
+
+    def expression() -> str:
+        elements_text = ", ".join(
+            statement[element["start"]:element["end"]] for element in elements)
+        return (f"{statement[left['start']:left['end']]} IN ({elements_text})")
+
+    if category == "json":
+        stringy = any(
+            element["kind"] in {"string", "param-str", "param-bytes"}
+            or (element["kind"] == "column" and _comparison_type_category(
+                element["root"]) not in _COMPARISON_NUMERIC_COLUMN_CATEGORIES)
+            for element in elements)
+        if stringy:
+            raise DorisError(
+                f"DorisCompat v1 不支持 JSON 列参与 IN 谓词：{expression()}",
+                code=1235, sqlstate="42000")
+        return None
+    if category == "ip":
+        if any(_comparison_operand_is_numeric(element) for element in elements):
+            raise DorisError(
+                f"DorisCompat v1 不支持 IPV4/IPV6 列与数值元素比较：{expression()}",
+                code=1235, sqlstate="42000")
+        return None
+
+    left_text = statement[left["start"]:left["end"]]
+
+    def element_text(element: dict) -> str:
+        return statement[element["start"]:element["end"]]
+
+    if category == "text":
+        if not any(_comparison_operand_is_numeric(element)
+                   for element in elements):
+            return None
+        # 实测：列表含 |值| >= 2^127 的元素时整列表转 double（EXPLAIN：
+        # CAST(vc AS double) IN (...)）；否则统一 decimalv3(38,6)，
+        # 溢出元素为 NULL（实测 IN (1, 1e32) -> IN (1.000000, NULL)）。
+        huge = any(_comparison_operand_is_huge_double(element, statement)
+                   for element in elements)
+        if huge:
+            parts = []
+            for element in elements:
+                text = element_text(element)
+                if element["kind"] in {"null", "param-null"}:
+                    parts.append(text)
+                else:
+                    parts.append(f"DORIS_TO_DOUBLE({text})")
+            chain = f"DORIS_TO_DOUBLE({left_text}) IN ({', '.join(parts)})"
+        else:
+            chain = " OR ".join(
+                f"DORIS_NUM_CMP({left_text}, "
+                f"{_comparison_exact_literal(element, statement) or element_text(element)}) = 0"
+                for element in elements)
+    elif category == "date":
+        wrapped = ", ".join(
+            element_text(element) if element["kind"] in {"null", "param-null"}
+            else f"DORIS_DT_KEY({element_text(element)})"
+            for element in elements)
+        chain = f"DORIS_DT_KEY({left_text}) IN ({wrapped})"
+    elif category == "bool":
+        if not any(element["kind"] in {"string", "param-str", "param-bytes"}
+                   for element in elements):
+            return None
+        parts = []
+        for element in elements:
+            text = element_text(element)
+            parts.append(text if element["kind"] not in {
+                "string", "param-str", "param-bytes"}
+                else f"DORIS_TO_BOOL({text})")
+        chain = f"{left_text} IN ({', '.join(parts)})"
+    elif category == "float":
+        column_function = ("DORIS_TO_FLOAT"
+                           if _type_root(left["root"]) == "FLOAT"
+                           else "DORIS_TO_DOUBLE")
+        parts = []
+        for element in elements:
+            text = element_text(element)
+            if element["kind"] in {"null", "param-null"}:
+                parts.append(text)
+            elif element["kind"] in {"string", "param-str", "param-bytes"}:
+                parts.append(f"{column_function}({text})")
+            else:
+                parts.append(f"DORIS_TO_DOUBLE({text})")
+        chain = f"DORIS_TO_DOUBLE({left_text}) IN ({', '.join(parts)})"
+    elif category == "li":
+        # 整数元素（int 字面量/boolword/int 参数/整数列）精确 128 位比较
+        # （实测 li = int 无 cast）；字符串/float 参数按 decimalv3(38,6)
+        # 量化（实测 li = '1.0000004' 命中 li=1）。
+        def li_element_function(element: dict) -> str:
+            if element["kind"] in {"boolword", "param-int"}:
+                return "DORIS_LI_CMP"
+            if element["kind"] == "number" and _COMPARISON_INTEGER_TEXT.fullmatch(
+                    statement[element["start"]:element["end"]].strip()):
+                return "DORIS_LI_CMP"
+            if element["kind"] == "column" and _comparison_type_category(
+                    element["root"]) == "int":
+                return "DORIS_LI_CMP"
+            return "DORIS_NUM_CMP"
+
+        chain = " OR ".join(
+            f"{li_element_function(element)}({left_text}, "
+            f"{_comparison_exact_literal(element, statement) or element_text(element)}) = 0"
+            for element in elements)
+    else:
+        return None
+    if negated:
+        chain = f"NOT ({chain})"
+    start = left["start"]
+    end = tokens[close_index].end
+    next_index = close_index + 1
+    return (start, end, chain), next_index, (left["start_index"], next_index - 1)
+
+
+def _comparison_between_rewrite(session: DorisSession, statement: str,
+                                tokens: list[_Token], word_index: int,
+                                negated: bool, tables, aliases,
+                                parameter_values, param_prefix: list[int]):
+    left = _comparison_left_operand(tokens, word_index - (1 if negated else 0),
+                                    statement, tables, aliases, session,
+                                    parameter_values, param_prefix)
+    if left is None or left["kind"] != "column":
+        return None
+    located = _comparison_right_operand(tokens, word_index + 1, statement,
+                                        tables, aliases, session,
+                                        parameter_values, param_prefix)
+    if located is None:
+        return None
+    lower, lower_next = located
+    if (lower_next >= len(tokens) or tokens[lower_next].kind != "word"
+            or tokens[lower_next].value.upper() != "AND"):
+        return None
+    upper_located = _comparison_right_operand(tokens, lower_next + 1, statement,
+                                              tables, aliases, session,
+                                              parameter_values, param_prefix)
+    if upper_located is None:
+        return None
+    upper, upper_next = upper_located
+    # 实测 Doris 4.1.5：BETWEEN 等价于 (col >= lo) AND (col <= hi)，
+    # 两侧按各自操作数对独立转换；无法转换的一侧保留原文。
+    lower_raw = (f"{statement[left['start']:left['end']]} >= "
+                 f"{statement[lower['start']:lower['end']]}")
+    upper_raw = (f"{statement[left['start']:left['end']]} <= "
+                 f"{statement[upper['start']:upper['end']]}")
+    lower_text = _comparison_pair_rewrite(session, statement, left, lower, ">=")
+    if lower_text is None:
+        lower_text = lower_raw
+    upper_text = _comparison_pair_rewrite(session, statement, left, upper, "<=")
+    if upper_text is None:
+        upper_text = upper_raw
+    body = f"({lower_text} AND {upper_text})"
+    if negated:
+        body = f"NOT {body}"
+    return (left["start"], upper["end"], body), upper_next, (
+        left["start_index"], upper_next - 1)
+
+
+def _comparison_paren_depths(tokens: list[_Token]) -> list[int]:
+    """depth[i] = tokens[i] 所处的括号深度。"""
+    depths = [0] * len(tokens)
+    depth = 0
+    for index, token in enumerate(tokens):
+        depths[index] = depth
+        if token.value == "(":
+            depth += 1
+        elif token.value == ")":
+            depth = max(0, depth - 1)
+    return depths
+
+
+def _projection_item_spans(tokens: list[_Token],
+                           depths: list[int]) -> list[tuple[int, int]]:
+    """收集所有 SELECT（含子查询/集合分支/INSERT 源查询）投影项的
+    token 区间 [start, end)。用于为被改写的投影比较补列别名。"""
+    items: list[tuple[int, int]] = []
+    for index, token in enumerate(tokens):
+        if token.kind != "word" or token.value.upper() != "SELECT":
+            continue
+        depth = depths[index]
+        cursor = index + 1
+        while (cursor < len(tokens) and depths[cursor] == depth
+               and tokens[cursor].kind == "word"
+               and tokens[cursor].value.upper() in {"DISTINCT", "ALL"}):
+            cursor += 1
+        item_start = cursor
+        terminated = False
+        for probe in range(cursor, len(tokens)):
+            if depths[probe] != depth:
+                if tokens[probe].value == ")" and depths[probe] < depth:
+                    terminated = True
+                    item_end = probe
+                    break
+                continue
+            if tokens[probe].value == ",":
+                items.append((item_start, probe))
+                item_start = probe + 1
+            elif (tokens[probe].kind == "word"
+                  and tokens[probe].value.upper()
+                  in _COMPARISON_PROJECTION_END_WORDS):
+                terminated = True
+                item_end = probe
+                break
+        if not terminated:
+            item_end = len(tokens)
+        if item_end > item_start:
+            items.append((item_start, item_end))
+    return items
+
+
+def _projection_alias_replacements(
+        statement: str, tokens: list[_Token], depths: list[int],
+        items: list[tuple[int, int]],
+        rewrite_spans: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
+    """为投影列表中含改写比较的项追加带引号别名（别名 = 改写前的项原文），
+    保持 HEAD 与真实 Doris 的结果列标签——即使改写发生在表达式内部
+    （CASE WHEN / 窗口 / COALESCE 等）。项尾带显式 AS 别名或隐式别名时
+    保持原别名不改写标签。"""
+    replacements: list[tuple[int, int, str]] = []
+    for item_start, item_end in items:
+        last_token_index = item_end - 1
+        rewritten = any(item_start <= span_start and span_end <= last_token_index
+                        for span_start, span_end in rewrite_spans)
+        if not rewritten:
+            continue
+        # 项尾别名检测复用 QUALIFY 的规则（explicit_as / implicit 保持
+        # 原别名；'CASE ... END flag' 的隐式别名同理）。
+        item_text = statement[tokens[item_start].start:tokens[last_token_index].end]
+        _output_name, kind, _alias_start, _alias_end = _qualify_item_info(item_text)
+        if kind in {"explicit_as", "implicit"}:
+            continue
+        if not item_text.strip():
+            continue
+        quoted = '"' + item_text.strip().replace('"', '""') + '"'
+        replacements.append((tokens[last_token_index].end,
+                             tokens[last_token_index].end, f" AS {quoted}"))
+    return replacements
+
+
+def _rewrite_cross_type_comparisons(session: DorisSession, statement: str, *,
+                                    parameters: Sequence | None = None,
+                                    context=None) -> str:
+    tokens = _tokens(statement)
+    if len(tokens) < 3:
+        return statement
+    has_predicate = False
+    for token in tokens:
+        if token.kind == "symbol" and token.value in {
+                "=", "<", ">", "!"}:
+            has_predicate = True
+            break
+        if token.kind == "word" and token.value.upper() in {
+                "IN", "BETWEEN"}:
+            has_predicate = True
+            break
+    if not has_predicate:
+        return statement
+    tables, aliases = _referenced_tables(session, statement)
+    if context is not None:
+        _context_kind, alias, record = context
+        tables.append(record)
+        aliases[alias.casefold()] = record
+    parameter_values = tuple(parameters) if parameters is not None else None
+    param_prefix = [0] * (len(tokens) + 1)
+    for index, token in enumerate(tokens):
+        param_prefix[index + 1] = param_prefix[index] + (
+            1 if token.kind == "symbol" and token.value == "?" else 0)
+    # 在当前（多轮改写后）的 token 序列上重新定位 UPDATE 的 SET 关键字，
+    # 取 depth-0 的最后一个 SET（目标别名可能与 SET 同名）。
+    assign_operator_indexes: set[int] = set()
+    if context is not None and context[0] == "update":
+        set_index = None
+        depth = 0
+        for probe in range(1, len(tokens)):
+            token = tokens[probe]
+            if token.value == "(":
+                depth += 1
+            elif token.value == ")":
+                depth -= 1
+            elif depth == 0 and token.kind == "word" \
+                    and token.value.upper() == "SET":
+                set_index = probe
+        if set_index is not None:
+            depth = 0
+            set_end = len(tokens)
+            for probe in range(set_index + 1, len(tokens)):
+                token = tokens[probe]
+                if token.value == "(":
+                    depth += 1
+                elif token.value == ")":
+                    depth -= 1
+                elif (depth == 0 and token.kind == "word"
+                      and token.value.upper() in {"WHERE", "ORDER", "LIMIT"}):
+                    set_end = probe
+                    break
+            # 只把每个赋值段的赋值号标记为"非比较"（SET a = 9 的 '='），
+            # SET 表达式内部的比较谓词（如 CASE WHEN vc = 1）照常改写——
+            # 实测 Doris 两种写法均做类型转换。
+            depth = 0
+            looking_for_assignment = True
+            for probe in range(set_index + 1, set_end):
+                token = tokens[probe]
+                if token.value == "(":
+                    depth += 1
+                elif token.value == ")":
+                    depth = max(0, depth - 1)
+                elif depth == 0 and token.value == ",":
+                    looking_for_assignment = True
+                elif (depth == 0 and looking_for_assignment
+                      and token.kind == "symbol" and token.value == "="):
+                    assign_operator_indexes.add(probe)
+                    looking_for_assignment = False
+
+    depths = _comparison_paren_depths(tokens)
+    projection_items = _projection_item_spans(tokens, depths)
+    replacements: list[tuple[int, int, str]] = []
+    rewrite_token_spans: list[tuple[int, int]] = []
+    depth = 0
+    index = 0
+
+    while index < len(tokens):
+        token = tokens[index]
+        if token.value == "(":
+            depth += 1
+            index += 1
+            continue
+        if token.value == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if token.kind == "word":
+            upper = token.value.upper()
+            negated = False
+            word_index = index
+            if upper == "NOT" and index + 1 < len(tokens):
+                nxt = tokens[index + 1]
+                if nxt.kind == "word" and nxt.value.upper() in {"IN", "BETWEEN"}:
+                    negated = True
+                    word_index = index + 1
+                    upper = nxt.value.upper()
+                else:
+                    upper = ""
+            handled = None
+            if upper == "IN":
+                handled = _comparison_in_rewrite(
+                    session, statement, tokens, word_index, negated, tables,
+                    aliases, parameter_values, param_prefix)
+            elif upper == "BETWEEN":
+                handled = _comparison_between_rewrite(
+                    session, statement, tokens, word_index, negated, tables,
+                    aliases, parameter_values, param_prefix)
+            if handled is not None:
+                span, next_index, token_span = handled
+                replacements.append(span)
+                rewrite_token_spans.append(token_span)
+                index = next_index
+                continue
+        operator = _comparison_operator(tokens, index)
+        if operator is not None and index not in assign_operator_indexes:
+            operator_text, operator_end = operator
+            left = _comparison_left_operand(tokens, index, statement, tables,
+                                            aliases, session,
+                                            parameter_values, param_prefix)
+            if left is not None:
+                located = _comparison_right_operand(
+                    tokens, operator_end, statement, tables, aliases, session,
+                    parameter_values, param_prefix)
+                if located is not None:
+                    right, right_next = located
+                    rewritten = _comparison_pair_rewrite(
+                        session, statement, left, right, operator_text)
+                    if rewritten is not None:
+                        replacements.append(
+                            (left["start"], right["end"], rewritten))
+                        rewrite_token_spans.append((left["start_index"],
+                                                    right_next - 1))
+                        index = right_next
+                        continue
+        index += 1
+    if projection_items and rewrite_token_spans:
+        replacements.extend(_projection_alias_replacements(
+            statement, tokens, depths, projection_items, rewrite_token_spans))
+    return _apply_replacements(statement, replacements)
+
+
 def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
-                              bound_parameters: bool = False) -> str:
+                              bound_parameters: bool = False,
+                              parameters: Sequence | None = None) -> str:
     if first_keyword(statement) == "INSERT":
         statement = _unwrap_parenthesized_insert_query(statement)
         statement = _rewrite_implicit_insert_defaults(session, statement)
+    # UPDATE/DELETE 目标表（含别名）不在 FROM 里，提前捕获逻辑表名对应的
+    # 表元数据，供跨类型比较改写解析列类型（在目标表名物化之前）。
+    # SET 位置在改写后的 token 序列上重新定位（context 只带语句类别）。
+    comparison_context = None
+    statement_head = first_keyword(statement)
+    if statement_head == "UPDATE":
+        details = _update_statement_details(session, statement)
+        comparison_context = ("update", details[6], details[7])
+    elif statement_head == "DELETE":
+        details = _delete_statement_details(session, statement)
+        comparison_context = ("delete", details[5], details[6])
     statement = _rewrite_mysql_async_server_variables(session, statement)
     _validate_like_patterns(statement, bound_parameters=bound_parameters)
     statement = _rewrite_memory_block_relation(session, statement)
@@ -3814,6 +4825,8 @@ def _rewrite_sqlite_statement(session: DorisSession, statement: str, *,
     rewritten = _rewrite_decimal_aggregates(session, rewritten)
     rewritten = _rewrite_decimal_aggregate_aliases(session, rewritten)
     rewritten = _rewrite_decimal_comparison_literals(rewritten)
+    rewritten = _rewrite_cross_type_comparisons(
+        session, rewritten, parameters=parameters, context=comparison_context)
     rewritten = _rewrite_complex_access(session, rewritten)
     if first_keyword(statement) == "INSERT":
         rewritten = _rewrite_unique_key_insert(session, rewritten)
@@ -4728,7 +5741,9 @@ def _execute_sqlite(session: DorisSession, statement: str, *,
         statement, bindings = _prepare_auto_increment_values(
             statement, bindings, auto_target[0], auto_target[1])
     rewritten = _rewrite_sqlite_statement(
-        session, statement, bound_parameters=parameters is not None)
+        session, statement,
+        bound_parameters=parameters is not None,
+        parameters=bindings if parameters is not None else None)
     try:
         if auto_target is not None:
             return _execute_auto_increment_insert(
