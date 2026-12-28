@@ -1760,35 +1760,56 @@ def _column_oid(name: str, flat: dict[str, tuple[int, int, int]]) -> int:
     return info[0] if info else 0
 
 
-def _insert_param_oid(sql: str, start: int,
-                      flat: dict[str, tuple[int, int, int]]) -> int:
-    """``INSERT INTO t(a,b) VALUES ($1,$2)``：按位置把参数映射到列类型。"""
+def _insert_param_header(sql: str, flat: dict[str, tuple[int, int, int]]
+                         ) -> tuple[list[int], int, int, list[tuple[int, int]]] | None:
+    """预解析 ``INSERT INTO t(a,b) VALUES ($1,$2)`` 首组列类型与值区间，避免大批量插入 O(N²)。"""
     match = re.match(
         r'(?is)^\s*insert\s+into\s+'
         r'(?:"(?:""|[^"])+"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:"(?:""|[^"])+"|[A-Za-z_][\w$]*))?'
         r'\s*\(([^)]*)\)\s*values\s*\(([^)]*)\)', sql)
     if match is None:
-        return 0
-    columns = [_unquote_ident(part.strip()) for part in match.group(1).split(",")]
+        return None
+    columns = [_column_oid(_unquote_ident(part.strip()), flat)
+               for part in match.group(1).split(",")]
     values_sql = match.group(2)
     values_start = match.start(2)
+    values_end = match.end(2)
+    spans: list[tuple[int, int]] = []
     cursor = 0
-    for index, part in enumerate(_split_top_commas(values_sql)):
+    for part in _split_top_commas(values_sql):
         part_start = values_sql.find(part, cursor)
         if part_start < 0:
             break
         cursor = part_start + len(part)
         absolute = values_start + part_start
-        if absolute <= start <= absolute + len(part) and index < len(columns):
-            return _column_oid(columns[index], flat)
+        spans.append((absolute, absolute + len(part)))
+    return columns, values_start, values_end, spans
+
+
+def _insert_param_oid(sql: str, start: int,
+                      flat: dict[str, tuple[int, int, int]],
+                      insert_header=None) -> int:
+    """``INSERT INTO t(a,b) VALUES ($1,$2)``：按位置把参数映射到列类型。"""
+    header = insert_header if insert_header is not None else _insert_param_header(sql, flat)
+    if header is None:
+        return 0
+    col_oids, values_start, values_end, spans = header
+    if not (values_start <= start <= values_end):
+        return 0
+    for index, (part_start, part_end) in enumerate(spans):
+        if part_start <= start <= part_end and index < len(col_oids):
+            return col_oids[index]
     return 0
 
 
 def _param_oid_from_context(sql: str, start: int, end: int,
-                            flat: dict[str, tuple[int, int, int]]) -> int:
+                            flat: dict[str, tuple[int, int, int]],
+                            *, insert_header=None, is_insert: bool | None = None) -> int:
     """根据参数出现的位置猜一个 PG 类型 OID；猜不出回 0（调用方按文本处理）。"""
-    before = sql[:start]
-    after = sql[end:]
+    # 只切片参数周围的局部窗口，避免大批量 VALUES ($1),($2)... 触发 O(N²) 拷贝与正则扫描。
+    window = 256
+    before = sql[max(0, start - window):start]
+    after = sql[end:min(len(sql), end + window)]
 
     # lhs = ANY ($1) -> array parameter OID (TEXT[] by default, INT4[]/INT8[] if int col)
     any_match = re.search(
@@ -1823,8 +1844,10 @@ def _param_oid_from_context(sql: str, start: int, end: int,
         return types.INT8
 
     # INSERT INTO t(a,b) VALUES ($1, $2)
-    if re.match(r"(?is)^\s*insert\s", sql):
-        oid = _insert_param_oid(sql, start, flat)
+    if is_insert is None:
+        is_insert = bool(re.match(r"(?is)^\s*insert\s", sql))
+    if is_insert:
+        oid = _insert_param_oid(sql, start, flat, insert_header=insert_header)
         if oid:
             return oid
 
@@ -1846,7 +1869,7 @@ def _param_oid_from_context(sql: str, start: int, end: int,
 
     # 算术表达式：$1 + 1 / 1 + $1
     if re.search(r"[+\-*/%]\s*$", before) or re.match(r"^\s*[+\-*/%]", after):
-        other = after if re.search(r"[+\-*/%]\s*$", before) else before
+        other = after[:64] if re.search(r"[+\-*/%]\s*$", before) else before[-64:]
         if re.search(r"\d+\.\d+", other):
             return types.FLOAT8
         column = re.search(
@@ -1869,11 +1892,15 @@ def infer_param_types(sql: str, conn: sqlite3.Connection, count: int) -> list[in
         return []
     clean = strip_comments(sql)
     _ordered, flat = _schema(conn, _tables_in(clean))
+    is_insert = bool(re.match(r"(?is)^\s*insert\s", clean))
+    insert_header = _insert_param_header(clean, flat) if is_insert else None
     result = [0] * count
     for position, start, end in _param_spans(clean):
         if position > count or result[position - 1]:
             continue
-        result[position - 1] = _param_oid_from_context(clean, start, end, flat)
+        result[position - 1] = _param_oid_from_context(
+            clean, start, end, flat,
+            insert_header=insert_header, is_insert=is_insert)
     return result
 
 
