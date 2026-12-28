@@ -427,14 +427,17 @@ ui/pgwire/index.js        控制台页面：表/列/数据/SQL 试跑
 
 - `Server` 每 accept 一条连接就起一个线程，线程内跑 `serve_loop`；
 - 每条 PG 连接对应**一个** `sqlite3` 连接（`check_same_thread=False`，
-  `isolation_level=None`），连接参数 `busy_timeout=5000`、`journal_mode=WAL`、
-  `synchronous=NORMAL`、`foreign_keys=ON`；
+  `isolation_level=None`），连接参数 `busy_timeout`（由 `busy_timeout_ms` 控制，默认
+  `30000`）、`synchronous=NORMAL`、`foreign_keys=ON`（`journal_mode=WAL` 在启动建库时统一设置）；
 - SQLite 同一时刻只有一个写者：显式 `BEGIN` 用 DEFERRED，读事务不抢写锁（psycopg 默认会在
   每条语句前自动 `BEGIN`，若这里用 IMMEDIATE，第二个连接的只读查询也会被写锁挡住）；
-  第一个写语句才拿写锁，并发写超过 5 秒拿不到锁返回 `55P03`，客户端重试即可；
-  读者在 WAL 下不被写者阻塞；
-- 中间件只用一个锁维护连接集合；没有全局查询锁；
-- 并发写超过 5 秒拿不到锁会返回 `55P03`，客户端重试即可。
+  每个库文件有独立的进程内写锁（等待超时由 `writer_wait_timeout_seconds` 控制，默认 `30` 秒），
+  `READ COMMITTED` 下尚未写入的 DEFERRED 事务在首个写语句遇到 WAL 快照过期时会自动回滚并升级为
+  `BEGIN IMMEDIATE` 重试，避免误报 `55P03`；
+  超过等待超时返回 `55P03`，客户端重试即可；读者在 WAL 下不被写者阻塞；
+- `COPY FROM STDIN` 在非显式事务下自动包裹为单事务并用 `executemany` 批量写入，避免逐行提交
+  与长时间持锁；
+- 中间件只用一个锁维护连接集合和按库写锁表；没有全局查询锁。
 
 ### 6.4 存储模型
 
@@ -491,7 +494,7 @@ python main.py serve
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 连接后立刻断开 | 认证失败 `28P01` 或协议号不对 | 检查 `auth` 与客户端口令 |
-| `database is locked` / `55P03` | 另一个连接在写，超过 5 秒 | 重试；或缩短写事务 |
+| `database is locked` / `55P03` | 另一个连接在写，超过 `writer_wait_timeout_seconds` / `busy_timeout_ms`（默认 30 秒） | 重试；或缩短写事务 |
 | `表不存在` | 客户端库名/连接落到别的文件 | 本模块单库，所有库名共用 `pgwire.db` |
 | `\d` 报错 | 完整 pg_catalog 未实现 | 用控制台或 `SELECT * FROM pg_tables` |
 | 中文乱码 | 客户端编码不是 UTF8 | `SET client_encoding TO 'UTF8'`，或连接参数指定 UTF-8 |

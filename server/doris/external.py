@@ -270,15 +270,80 @@ _SECRET_PROP_KEYS = frozenset({
 
 
 class ExternalCatalogSecrets:
-    """Thread-safe in-memory credential store; never written to SQLite."""
+    """Thread-safe credential store; never written to SQLite.
 
-    def __init__(self) -> None:
+    When ``path`` is configured, secrets are persisted to a dedicated ``0600``
+    JSON sidecar file (atomic temp-file replace) so live external catalogs
+    survive restarts without ever storing passwords inside ``doris.db``.
+    """
+
+    def __init__(self, path: str | Path | None = None) -> None:
         self._lock = threading.Lock()
+        self._path: Path | None = Path(path) if path is not None else None
         self._passwords: dict[str, str] = {}
+        if self._path is not None:
+            self._load_locked()
+
+    def _load_locked(self) -> None:
+        assert self._path is not None
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(str(self._path), flags)
+        except FileNotFoundError:
+            return
+        except OSError:
+            return
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                raw = handle.read()
+            payload = json.loads(raw)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if not isinstance(payload, dict):
+            return
+        for key, value in payload.items():
+            if isinstance(key, str) and isinstance(value, str):
+                self._passwords[key.casefold()] = value
+
+    def _save_locked(self) -> None:
+        if self._path is None:
+            return
+        if not self._passwords:
+            try:
+                self._path.unlink()
+            except FileNotFoundError:
+                pass
+            return
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        encoded = json.dumps(
+            self._passwords, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        tmp_path = self._path.parent / (
+            f".{self._path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(tmp_path), flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(str(tmp_path), str(self._path))
+        except Exception:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
 
     def set(self, catalog_name: str, password: str) -> None:
         with self._lock:
             self._passwords[catalog_name.casefold()] = password
+            self._save_locked()
 
     def get(self, catalog_name: str) -> str | None:
         with self._lock:
@@ -286,11 +351,13 @@ class ExternalCatalogSecrets:
 
     def delete(self, catalog_name: str) -> None:
         with self._lock:
-            self._passwords.pop(catalog_name.casefold(), None)
+            if self._passwords.pop(catalog_name.casefold(), None) is not None:
+                self._save_locked()
 
     def clear(self) -> None:
         with self._lock:
             self._passwords.clear()
+            self._save_locked()
 
 
 def normalize_allowed_pg_hosts(raw) -> frozenset[str]:

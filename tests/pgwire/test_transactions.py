@@ -114,6 +114,88 @@ class TransactionTest(unittest.TestCase):
         finally:
             other.terminate()
 
+    def test_read_then_write_after_concurrent_commit_succeeds(self) -> None:
+        """READ COMMITTED 下先读后写遇到其他连接提交，应自动刷新快照而非报 55P03。"""
+        other = self.server.connect()
+        try:
+            self.client.query("BEGIN")
+            self.assertEqual(
+                self.client.query("SELECT count(*) FROM t").first_text(), "0")
+            # 另一连接并发写入并提交，推进 WAL 快照
+            other.query("INSERT INTO t(v) VALUES ('from-other')")
+            # 同一 DEFERRED 事务随后写入，应成功而非立即撞上 SQLITE_BUSY
+            inserted = self.client.query("INSERT INTO t(v) VALUES ('from-self')")
+            self.assertEqual(inserted.errors, [])
+            self.assertEqual(inserted.tags, ["INSERT 0 1"])
+            self.client.query("COMMIT")
+            rows = self.client.query("SELECT v FROM t ORDER BY v").texts()
+            self.assertEqual(rows, [["from-other"], ["from-self"]])
+        finally:
+            other.terminate()
+
+    def test_writer_wait_timeout_reports_55p03(self) -> None:
+        """隐式写等待写锁超时应报 55P03，而不是 INTERNAL_ERROR。"""
+        import tempfile, shutil
+        from server.daemon import Server
+        from server.pgwire.core import PgWireMiddleware
+        from .helper import PgClient
+
+        tmp = tempfile.mkdtemp(prefix="sqliteany_pg_lock_")
+        mw = PgWireMiddleware({
+            "data_dir": tmp, "port": 0, "bind": "127.0.0.1",
+            "busy_timeout_ms": 100, "writer_wait_timeout_seconds": 0.15,
+        })
+        srv = Server(mw, bind="127.0.0.1", port=0)
+        port = srv.start()
+        try:
+            c1 = PgClient("127.0.0.1", port)
+            c2 = PgClient("127.0.0.1", port)
+            c1.startup()
+            c2.startup()
+            try:
+                c1.query("CREATE TABLE lock_t(id INTEGER PRIMARY KEY, v TEXT)")
+                c1.query("BEGIN")
+                c1.query("INSERT INTO lock_t(v) VALUES ('hold')")
+                blocked = c2.query("INSERT INTO lock_t(v) VALUES ('wait')")
+                self.assertEqual(blocked.error.get("C"), "55P03")
+                c1.query("ROLLBACK")
+                # 释放锁后应立即恢复可写
+                ok = c2.query("INSERT INTO lock_t(v) VALUES ('after')")
+                self.assertEqual(ok.tags, ["INSERT 0 1"])
+            finally:
+                c1.terminate()
+                c2.terminate()
+        finally:
+            srv.shutdown()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_concurrent_autocommit_writes_queue_cleanly(self) -> None:
+        """多线程并发自动提交写入应通过按库写锁排队全部成功。"""
+        import threading
+
+        errors: list[object] = []
+
+        def worker(worker_id: int) -> None:
+            client = self.server.connect()
+            try:
+                for i in range(20):
+                    reply = client.query(
+                        f"INSERT INTO t(v) VALUES ('w{worker_id}-{i}')")
+                    if reply.errors:
+                        errors.append(reply.error)
+                        return
+            finally:
+                client.terminate()
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self.client.query("SELECT count(*) FROM t").first_text(), "80")
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

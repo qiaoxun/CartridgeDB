@@ -20,3 +20,4 @@ config.jsonc
 # 本地多实例的运行目录（第二实例的配置与数据）
 my-sa-config/
 my-sa-data/
+.doris_catalog_secrets.json

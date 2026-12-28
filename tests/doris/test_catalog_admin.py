@@ -370,7 +370,10 @@ class DorisCatalogAdminTest(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="sqliteany_doris_cat_restart_")
         try:
             with FakePgServer(auth_mode="md5", password="pw-restart-secret") as pg:
-                mw1 = DorisMiddleware({"data_dir": tmp, "port": 0, "bind": "127.0.0.1"})
+                mw1 = DorisMiddleware({
+                    "data_dir": tmp, "port": 0, "bind": "127.0.0.1",
+                    "persist_catalog_secrets": False,
+                })
                 srv1 = Server(mw1, bind="127.0.0.1", port=0)
                 port1 = srv1.start()
                 try:
@@ -389,8 +392,11 @@ class DorisCatalogAdminTest(unittest.TestCase):
                 finally:
                     srv1.shutdown()
 
-                # Restart: metadata survives (redacted), secret does not.
-                mw2 = DorisMiddleware({"data_dir": tmp, "port": 0, "bind": "127.0.0.1"})
+                # Restart with persistence disabled: metadata survives (redacted), secret does not.
+                mw2 = DorisMiddleware({
+                    "data_dir": tmp, "port": 0, "bind": "127.0.0.1",
+                    "persist_catalog_secrets": False,
+                })
                 srv2 = Server(mw2, bind="127.0.0.1", port=0)
                 port2 = srv2.start()
                 try:
@@ -411,6 +417,72 @@ class DorisCatalogAdminTest(unittest.TestCase):
                         self.assertEqual(
                             len(client2.query("SELECT id FROM pg_restart.public.items").rows), 2
                         )
+                    finally:
+                        client2.close()
+                finally:
+                    srv2.shutdown()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_restart_persists_catalog_secret_in_sidecar_file(self) -> None:
+        tmp = tempfile.mkdtemp(prefix="sqliteany_doris_cat_persist_")
+        secret = "pw-persist-secret"
+        try:
+            with FakePgServer(auth_mode="md5", password=secret) as pg:
+                mw1 = DorisMiddleware({"data_dir": tmp, "port": 0, "bind": "127.0.0.1"})
+                srv1 = Server(mw1, bind="127.0.0.1", port=0)
+                port1 = srv1.start()
+                try:
+                    from tests.mysql.helper import MyClient
+                    client1 = MyClient("127.0.0.1", port1)
+                    client1.handshake()
+                    try:
+                        self._create_pg_catalog(
+                            client1, "pg_persist", pg.port, password=secret
+                        )
+                        self.assertEqual(
+                            len(client1.query("SELECT id FROM pg_persist.public.items").rows), 2
+                        )
+                    finally:
+                        client1.close()
+                finally:
+                    srv1.shutdown()
+
+                secrets_file = os.path.join(tmp, ".doris_catalog_secrets.json")
+                self.assertTrue(os.path.isfile(secrets_file))
+                if os.name == "posix":
+                    mode = os.stat(secrets_file).st_mode & 0o777
+                    self.assertEqual(mode, 0o600)
+
+                # doris.db itself must still contain zero copies of the secret.
+                conn = sqlite3.connect(os.path.join(tmp, "doris.db"))
+                try:
+                    dumped = "\n".join(conn.iterdump())
+                finally:
+                    conn.close()
+                self.assertNotIn(secret, dumped)
+
+                # Restart: secret reloads automatically, queries work immediately, DDL stays redacted.
+                mw2 = DorisMiddleware({"data_dir": tmp, "port": 0, "bind": "127.0.0.1"})
+                srv2 = Server(mw2, bind="127.0.0.1", port=0)
+                port2 = srv2.start()
+                try:
+                    from tests.mysql.helper import MyClient
+                    client2 = MyClient("127.0.0.1", port2)
+                    client2.handshake()
+                    try:
+                        catalogs = client2.query("SHOW CATALOGS LIKE 'pg_persist'").rows
+                        self.assertEqual(len(catalogs), 1)
+                        self.assertIn("credentials loaded", catalogs[0][6])
+                        ddl = client2.query("SHOW CREATE CATALOG pg_persist").rows[0][1]
+                        self.assertNotIn(secret, ddl)
+                        self.assertIn("'password' = '***'", ddl)
+                        self.assertEqual(
+                            len(client2.query("SELECT id FROM pg_persist.public.items").rows), 2
+                        )
+                        # DROP CATALOG removes the persisted secret and cleans up the empty file.
+                        client2.query("DROP CATALOG pg_persist")
+                        self.assertFalse(os.path.exists(secrets_file))
                     finally:
                         client2.close()
                 finally:

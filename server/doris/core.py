@@ -138,7 +138,21 @@ class DorisMiddleware(Middleware):
         if not 1 <= self.local_backend[1] <= 65535:
             raise ValueError("backend_port must be between 1 and 65535")
         self.allowed_pg_hosts = normalize_allowed_pg_hosts(config.get("allowed_pg_hosts"))
-        self.catalog_secrets = ExternalCatalogSecrets()
+        raw_persist = config.get("persist_catalog_secrets", True)
+        if isinstance(raw_persist, bool):
+            self.persist_catalog_secrets = raw_persist
+        elif isinstance(raw_persist, (int, float)):
+            self.persist_catalog_secrets = bool(raw_persist)
+        else:
+            self.persist_catalog_secrets = str(raw_persist).strip().lower() not in (
+                "0", "false", "no", "off", "否", ""
+            )
+        secrets_path = (
+            os.path.join(self.data_dir, ".doris_catalog_secrets.json")
+            if self.persist_catalog_secrets
+            else None
+        )
+        self.catalog_secrets = ExternalCatalogSecrets(path=secrets_path)
         if raw_fe_port is not None:
             if not _is_loopback_bind(self.bind):
                 raise ValueError("fe_http_port requires a loopback Doris bind until native TLS exists")

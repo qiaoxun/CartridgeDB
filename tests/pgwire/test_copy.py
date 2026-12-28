@@ -174,6 +174,47 @@ class CopyInTest(unittest.TestCase):
             "ORDER BY ordinal_position").texts()
         self.assertEqual(rows, [["a", None, None], ["b", None, None]])
 
+    def test_copy_in_implicit_transaction_is_atomic(self) -> None:
+        """隐式事务下的 COPY IN 遇唯一约束冲突应整体回滚，不留半截数据。"""
+        self.client.query("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)")
+        self.client.query("INSERT INTO t(id, name) VALUES (1, 'existing')")
+        _, _, _, reply = self._copy_in(
+            'COPY "t" ("id", "name") FROM STDIN',
+            b"2\tnew\n1\tdup\n")
+        self.assertTrue(reply.errors)
+        self.assertEqual(reply.error.get("C"), "23505")
+        self.assertEqual(reply.ready, "I")
+        rows = self.client.query("SELECT id, name FROM t ORDER BY id").texts()
+        self.assertEqual(rows, [["1", "existing"]])
+
+    def test_copy_in_and_concurrent_writes_succeed(self) -> None:
+        """批量 COPY IN 与另一连接并发写应排队全部成功。"""
+        import threading
+
+        self.client.query("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        bulk_lines = "".join(f"{i}\trow-{i}\n" for i in range(1, 501)).encode("utf-8")
+        errors: list[object] = []
+
+        def writer() -> None:
+            other = self.server.connect()
+            try:
+                for i in range(1000, 1020):
+                    r = other.query(f"INSERT INTO t(id, v) VALUES ({i}, 'w-{i}')")
+                    if r.errors:
+                        errors.append(r.error)
+                        return
+            finally:
+                other.terminate()
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        _, _, _, reply = self._copy_in('COPY "t" ("id", "v") FROM STDIN', bulk_lines)
+        thread.join(timeout=15.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(reply.tags, ["COPY 500"])
+        self.assertEqual(
+            self.client.query("SELECT count(*) FROM t").first_text(), "520")
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

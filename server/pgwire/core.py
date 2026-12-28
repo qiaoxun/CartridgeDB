@@ -194,19 +194,38 @@ class PgWireMiddleware(Middleware):
             self.auth_user = self.auth[0] if self.auth else ""
         self.max_message_size = int(
             config.get("max_message_size") or wire.DEFAULT_MAX_MESSAGE_SIZE)
+        raw_busy_timeout = config.get("busy_timeout_ms")
+        if raw_busy_timeout is None:
+            raw_busy_timeout = 30_000
+        self.busy_timeout_ms = max(1, min(300_000, int(raw_busy_timeout)))
+        raw_wait_timeout = config.get("writer_wait_timeout_seconds")
+        if raw_wait_timeout is None:
+            raw_wait_timeout = max(30.0, self.busy_timeout_ms / 1000.0)
+        self.writer_wait_timeout_seconds = max(0.05, min(300.0, float(raw_wait_timeout)))
         self.started = time.time()
         self.accepted = 0
         self.connections = 0
         self.stopping = threading.Event()
         self._lock = threading.Lock()
+        self._db_write_locks: dict[str, threading.Lock] = {}
         self._handlers: set[PgWireHandler] = set()
         self._ids = itertools.count(101)
         # 建库（顺便验证路径可写）并装最小 pg_catalog 视图
         if self.multi_db:
             for path in self.db_paths.values():
+                self._db_write_locks[path] = threading.Lock()
                 self._init_db(path)
         else:
+            self._db_write_locks[self.path] = threading.Lock()
             self._init_db(self.path)
+
+    def _write_lock_for(self, db_path: str) -> threading.Lock:
+        with self._lock:
+            lock = self._db_write_locks.get(db_path)
+            if lock is None:
+                lock = threading.Lock()
+                self._db_write_locks[db_path] = lock
+            return lock
 
     def resolve_database(self, name: str) -> str:
         """返回逻辑库对应的 SQLite 文件路径；多库模式下拒绝未配置的库名。"""
@@ -794,8 +813,7 @@ class PgWireHandler(Handler):
         try:
             conn = sqlite3.connect(db_path, isolation_level=None,
                                    check_same_thread=False)
-            conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(f"PRAGMA busy_timeout={self.mw.busy_timeout_ms}")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA foreign_keys=ON")
         except sqlite3.Error as exc:
@@ -805,7 +823,9 @@ class PgWireHandler(Handler):
         self.session = Session(
             conn, user=self.user, database=self.database, backend_pid=self.pid,
             application_name=self.application_name,
-            client_encoding=client_encoding, options=self.startup_options)
+            client_encoding=client_encoding, options=self.startup_options,
+            writer_lock=self.mw._write_lock_for(db_path),
+            writer_wait_timeout=self.mw.writer_wait_timeout_seconds)
 
         self._write(wire.authentication_ok())
         for name, value in self._parameter_statuses():
@@ -1243,19 +1263,12 @@ class PgWireHandler(Handler):
         placeholders = ", ".join("?" for _ in columns)
         insert_sql = (f"INSERT INTO {table} ({col_list}) "
                       f"VALUES ({placeholders})")
-        conn = self.session.conn
-        written = 0
         for row in rows:
             if len(row) != len(columns):
                 raise PgError("22P04",
                               f"COPY 行列数不符：期望 {len(columns)}，"
                               f"实际 {len(row)}")
-            try:
-                conn.execute(insert_sql, row)
-            except sqlite3.Error as exc:
-                raise PgError(INTERNAL_ERROR,
-                              f"COPY 写入失败：{exc}") from None
-            written += 1
+        written = self.session.run_copy_in(insert_sql, rows)
         self._write(wire.command_complete(f"COPY {written}"))
         if state.simple:
             # 简单查询协议没有 Sync：CopyDone 之后由服务端收尾

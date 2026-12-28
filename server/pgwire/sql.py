@@ -21,6 +21,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -39,6 +40,7 @@ __all__ = [
     "rewrite_sql",
     "infer_columns",
     "infer_param_types",
+    "is_sqlite_busy_error",
 ]
 
 # ---------------------------------------------------------------- SQLSTATE
@@ -2600,6 +2602,14 @@ def infer_columns(original: str, conn: sqlite3.Connection, description,
 
 # ---------------------------------------------------------------- 错误翻译
 
+def is_sqlite_busy_error(exc: sqlite3.Error) -> bool:
+    """判断 SQLite 异常是否为写锁冲突（database is locked / busy）。"""
+    lower = str(exc).lower()
+    return ("database is locked" in lower
+            or "database table is locked" in lower
+            or "sqlite_busy" in lower)
+
+
 def _sqlite_error(exc: sqlite3.Error) -> PgError:
     """把 SQLite 的英文错误翻成带 SQLSTATE 的中文错误。"""
     message = str(exc)
@@ -2632,7 +2642,7 @@ def _sqlite_error(exc: sqlite3.Error) -> PgError:
     if "ambiguous column name" in lower:
         name = message.split(":", 1)[-1].strip()
         return PgError("42702", f"列名有歧义：{name}", detail=message)
-    if "database is locked" in lower or "database table is locked" in lower:
+    if is_sqlite_busy_error(exc):
         return PgError(LOCK_NOT_AVAILABLE, "数据库被锁定：另一个连接正在写，请稍后重试",
                        detail=message, hint="本项目是单文件 SQLite，写操作串行；重试即可")
     if "cannot start a transaction within a transaction" in lower:
@@ -2769,7 +2779,9 @@ class Session:
     def __init__(self, conn: sqlite3.Connection, *, user: str, database: str,
                  backend_pid: int, application_name: str = "",
                  client_encoding: str = "UTF8",
-                 options: dict[str, str] | None = None) -> None:
+                 options: dict[str, str] | None = None,
+                 writer_lock: threading.Lock | None = None,
+                 writer_wait_timeout: float = 30.0) -> None:
         self.conn = conn
         self.user = user or "postgres"
         self.database = database or "postgres"
@@ -2783,6 +2795,12 @@ class Session:
         self.settings["application_name"] = self.application_name
         self.settings["client_encoding"] = self.client_encoding
         self.settings["session_authorization"] = self.user
+        self._writer_lock = writer_lock
+        self._writer_wait_timeout = max(0.05, float(writer_wait_timeout))
+        self._holds_writer = False
+        self._has_written = False
+        self._has_savepoint = False
+        self._did_refresh_immediate = False
         self._trigger_fn_cols: dict[str, str] = {}
         self._on_commit_drop: list[str] = []
         self.conn.create_function("pg_table_is_visible", 1, lambda _oid: 1)
@@ -2857,10 +2875,112 @@ class Session:
                 self.conn.execute("ROLLBACK")
         except sqlite3.Error:
             pass
+        finally:
+            self._has_written = False
+            self._has_savepoint = False
+            self._did_refresh_immediate = False
+            self.release_writer()
         try:
             self.conn.close()
         except sqlite3.Error:
             pass
+
+    def acquire_writer(self) -> bool:
+        """获取当前库文件的进程内写锁；返回本次调用是否新获取了锁。"""
+        if self._writer_lock is None or self._holds_writer:
+            return False
+        if not self._writer_lock.acquire(timeout=self._writer_wait_timeout):
+            raise PgError(
+                LOCK_NOT_AVAILABLE,
+                "数据库被锁定：另一个连接正在写，请稍后重试",
+                hint="本项目是单文件 SQLite，写操作串行；重试即可",
+            )
+        self._holds_writer = True
+        return True
+
+    def release_writer(self) -> None:
+        if self._holds_writer and self._writer_lock is not None:
+            self._holds_writer = False
+            self._writer_lock.release()
+
+    def _begin_immediate(self) -> None:
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error as exc:
+            raise _sqlite_error(exc) from None
+
+    def _can_refresh_stale_snapshot(self) -> bool:
+        """READ COMMITTED 下尚未写入的 DEFERRED 事务遇快照过期时可安全刷新。"""
+        isolation = self.settings.get(
+            "transaction_isolation", "read committed").strip().lower()
+        return (
+            self.tx_status == "T"
+            and not self._has_written
+            and not self._has_savepoint
+            and not self._on_commit_drop
+            and isolation in ("read committed", "read uncommitted")
+        )
+
+    def _refresh_deferred_to_immediate(self) -> None:
+        self.conn.execute("ROLLBACK")
+        self.conn.execute("BEGIN IMMEDIATE")
+        self._did_refresh_immediate = True
+
+    def _finish_transaction(self) -> None:
+        self.tx_status = "I"
+        self._has_written = False
+        self._has_savepoint = False
+        self._did_refresh_immediate = False
+        try:
+            self._drop_temp_on_commit()
+        finally:
+            self.release_writer()
+
+    def run_copy_in(self, insert_sql: str, rows: list[list[str | None]]) -> int:
+        """批量执行 COPY IN 插入；隐式事务包裹为单事务，遇过期快照可刷新。"""
+        if not rows:
+            return 0
+        implicit = self.tx_status == "I"
+        acquired = self.acquire_writer()
+        started = False
+        try:
+            if implicit:
+                self._begin_immediate()
+                started = True
+                self.conn.executemany(insert_sql, rows)
+                self.conn.execute("COMMIT")
+                return len(rows)
+            try:
+                self.conn.executemany(insert_sql, rows)
+            except sqlite3.Error as exc:
+                if is_sqlite_busy_error(exc) and self._can_refresh_stale_snapshot():
+                    self._refresh_deferred_to_immediate()
+                    self.conn.executemany(insert_sql, rows)
+                else:
+                    raise
+            self._has_written = True
+            return len(rows)
+        except sqlite3.Error as exc:
+            if started:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            elif acquired and not self._has_written and not self._did_refresh_immediate:
+                self.release_writer()
+            raise _sqlite_error(exc) from None
+        except Exception:
+            if started:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            elif acquired and not self._has_written and not self._did_refresh_immediate:
+                self.release_writer()
+            raise
+        finally:
+            if implicit:
+                self.release_writer()
 
     def record_error(self) -> None:
         """语句失败：事务中 → 失败事务（E），其它状态不动。"""
@@ -2989,9 +3109,12 @@ class Session:
                           notice_code=ACTIVE_SQL_TRANSACTION)
         # DEFERRED：只读事务不抢写锁，两个连接可以同时读；第一个写语句才拿写锁。
         # 用 IMMEDIATE 会把每个 BEGIN（包括 psycopg 自动发的只读 BEGIN）都变成写者，
-        # 第二个连接连读都会被 5 秒超时挡掉。
+        # 第二个连接连读都会被超时挡掉。
         self._sqlite("BEGIN")
         self.tx_status = "T"
+        self._has_written = False
+        self._has_savepoint = False
+        self._did_refresh_immediate = False
         return Result(tag="BEGIN")
 
     def _drop_temp_on_commit(self) -> None:
@@ -3010,22 +3133,30 @@ class Session:
             return Result(tag="COMMIT", notice="当前没有事务在进行中",
                           notice_code=NO_ACTIVE_SQL_TRANSACTION)
         if self.tx_status == "E":
-            self._sqlite("ROLLBACK")
-            self.tx_status = "I"
-            self._drop_temp_on_commit()
+            try:
+                self._sqlite("ROLLBACK")
+            finally:
+                if not self.conn.in_transaction:
+                    self._finish_transaction()
             return Result(tag="ROLLBACK")
-        self._sqlite("COMMIT")
-        self.tx_status = "I"
-        self._drop_temp_on_commit()
+        try:
+            self._sqlite("COMMIT")
+        except PgError:
+            if not self.conn.in_transaction:
+                self._finish_transaction()
+            raise
+        self._finish_transaction()
         return Result(tag="COMMIT")
 
     def _rollback(self) -> Result:
         if self.tx_status == "I":
             return Result(tag="ROLLBACK", notice="当前没有事务在进行中",
                           notice_code=NO_ACTIVE_SQL_TRANSACTION)
-        self._sqlite("ROLLBACK")
-        self.tx_status = "I"
-        self._drop_temp_on_commit()
+        try:
+            self._sqlite("ROLLBACK")
+        finally:
+            if not self.conn.in_transaction:
+                self._finish_transaction()
         return Result(tag="ROLLBACK")
 
     def _savepoint_name(self, sql: str, keyword: str) -> str:
@@ -3042,6 +3173,7 @@ class Session:
                           "SAVEPOINT 只能在事务块内使用")
         name = self._savepoint_name(sql, "savepoint")
         self._sqlite(f"SAVEPOINT {_quote_ident(name)}")
+        self._has_savepoint = True
         return Result(tag="SAVEPOINT")
 
     def _release(self, sql: str) -> Result:
@@ -3110,20 +3242,43 @@ class Session:
         exec_sql, order = self._prepare(create_sql, params, param_oids)
         values = [params[position - 1] for position in order]
         implicit = self.tx_status == "I"
-        if implicit:
-            self.conn.execute("BEGIN IMMEDIATE")
+        acquired = self.acquire_writer()
+        started = False
         try:
-            self.conn.execute(f"DROP VIEW IF EXISTS {_quote_ident(name)}")
-            self.conn.execute(exec_sql, values)
             if implicit:
+                self._begin_immediate()
+                started = True
+                self.conn.execute(f"DROP VIEW IF EXISTS {_quote_ident(name)}")
+                self.conn.execute(exec_sql, values)
                 self.conn.execute("COMMIT")
+            else:
+                try:
+                    self.conn.execute(f"DROP VIEW IF EXISTS {_quote_ident(name)}")
+                    self.conn.execute(exec_sql, values)
+                except sqlite3.Error as exc:
+                    if is_sqlite_busy_error(exc) and self._can_refresh_stale_snapshot():
+                        self._refresh_deferred_to_immediate()
+                        self.conn.execute(f"DROP VIEW IF EXISTS {_quote_ident(name)}")
+                        self.conn.execute(exec_sql, values)
+                    else:
+                        raise
+                self._has_written = True
         except sqlite3.Error as exc:
-            if implicit:
+            if started:
                 try:
                     self.conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
+            elif acquired and not self._has_written and not self._did_refresh_immediate:
+                self.release_writer()
             raise _sqlite_error(exc) from None
+        except PgError:
+            if acquired and not self._has_written and not self._did_refresh_immediate:
+                self.release_writer()
+            raise
+        finally:
+            if implicit:
+                self.release_writer()
         return Result(tag="CREATE VIEW")
 
     def _schema_objects(self, name: str) -> list[tuple[str, str]]:
@@ -3523,33 +3678,58 @@ class Session:
         exec_sql, order = self._prepare(sql, params)
         values = [params[position - 1] for position in order]
         implicit = self.tx_status == "I"
-        if implicit:
-            self.conn.execute("BEGIN IMMEDIATE")
+        acquired = self.acquire_writer()
+        started = False
         columns: list[Column] | None = None
         rows: list[tuple] = []
-        try:
+
+        def _exec_once() -> tuple[list[Column] | None, list[tuple], int]:
             changes_before = self.conn.total_changes
             cursor = self.conn.execute(exec_sql, values)
             if cursor.description is not None:
-                rows = cursor.fetchall()
-                rowcount = len(rows)
-                columns = infer_columns(sql, self.conn, cursor.description, rows,
-                                        param_oids, table_sql=exec_sql)
-            elif cursor.rowcount is not None and cursor.rowcount >= 0:
-                rowcount = cursor.rowcount
-            else:
-                # SQLite returns rowcount == -1 for WITH ... DELETE/UPDATE;
-                # use total_changes delta so CommandComplete matches reality.
-                rowcount = max(0, self.conn.total_changes - changes_before)
+                fetched = cursor.fetchall()
+                count = len(fetched)
+                cols = infer_columns(sql, self.conn, cursor.description, fetched,
+                                     param_oids, table_sql=exec_sql)
+                return cols, fetched, count
+            if cursor.rowcount is not None and cursor.rowcount >= 0:
+                return None, [], cursor.rowcount
+            # SQLite returns rowcount == -1 for WITH ... DELETE/UPDATE;
+            # use total_changes delta so CommandComplete matches reality.
+            return None, [], max(0, self.conn.total_changes - changes_before)
+
+        try:
             if implicit:
+                self._begin_immediate()
+                started = True
+                columns, rows, rowcount = _exec_once()
                 self.conn.execute("COMMIT")
+            else:
+                try:
+                    columns, rows, rowcount = _exec_once()
+                except sqlite3.Error as exc:
+                    if is_sqlite_busy_error(exc) and self._can_refresh_stale_snapshot():
+                        self._refresh_deferred_to_immediate()
+                        columns, rows, rowcount = _exec_once()
+                    else:
+                        raise
+                self._has_written = True
         except sqlite3.Error as exc:
-            if implicit:
+            if started:
                 try:
                     self.conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
+            elif acquired and not self._has_written and not self._did_refresh_immediate:
+                self.release_writer()
             raise _sqlite_error(exc) from None
+        except PgError:
+            if acquired and not self._has_written and not self._did_refresh_immediate:
+                self.release_writer()
+            raise
+        finally:
+            if implicit:
+                self.release_writer()
         return Result(columns=columns, rows=rows, tag=_write_tag(sql, rowcount))
 
     def _run_ddl(self, sql: str, params, param_oids) -> Result:
@@ -3576,21 +3756,40 @@ class Session:
                 re.match(r"(?is)^(?:ADD|DROP|ALTER|RENAME)\b", a) for a in actions
             ):
                 implicit = self.tx_status == "I"
-                if implicit:
-                    self.conn.execute("BEGIN IMMEDIATE")
+                acquired = self.acquire_writer()
+                started = False
                 try:
+                    if implicit:
+                        self._begin_immediate()
+                        started = True
                     for action in actions:
                         self._run_ddl_single(
                             f"ALTER TABLE {raw_table} {action}", (), [], manage_tx=False)
                     if implicit:
                         self.conn.execute("COMMIT")
-                except Exception:
-                    if implicit:
+                    else:
+                        self._has_written = True
+                except sqlite3.Error as exc:
+                    if started:
                         try:
                             self.conn.execute("ROLLBACK")
                         except sqlite3.Error:
                             pass
+                    elif acquired and not self._has_written and not self._did_refresh_immediate:
+                        self.release_writer()
+                    raise _sqlite_error(exc) from None
+                except Exception:
+                    if started:
+                        try:
+                            self.conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    elif acquired and not self._has_written and not self._did_refresh_immediate:
+                        self.release_writer()
                     raise
+                finally:
+                    if implicit:
+                        self.release_writer()
                 return Result(tag="ALTER TABLE")
         return self._run_ddl_single(exec_sql, params, order)
 
@@ -3694,19 +3893,42 @@ class Session:
             exec_sql = f"ALTER TABLE {raw_table} ADD COLUMN {raw_col} {rest}"
         values = [params[position - 1] for position in order]
         implicit = manage_tx and self.tx_status == "I"
-        if implicit:
-            self.conn.execute("BEGIN IMMEDIATE")
+        acquired = self.acquire_writer() if manage_tx else False
+        started = False
         try:
-            self.conn.execute(exec_sql, values)
             if implicit:
+                self._begin_immediate()
+                started = True
+                self.conn.execute(exec_sql, values)
                 self.conn.execute("COMMIT")
+            elif manage_tx:
+                try:
+                    self.conn.execute(exec_sql, values)
+                except sqlite3.Error as exc:
+                    if is_sqlite_busy_error(exc) and self._can_refresh_stale_snapshot():
+                        self._refresh_deferred_to_immediate()
+                        self.conn.execute(exec_sql, values)
+                    else:
+                        raise
+                self._has_written = True
+            else:
+                self.conn.execute(exec_sql, values)
         except sqlite3.Error as exc:
-            if implicit:
+            if started:
                 try:
                     self.conn.execute("ROLLBACK")
                 except sqlite3.Error:
                     pass
+            elif acquired and not self._has_written and not self._did_refresh_immediate:
+                self.release_writer()
             raise _sqlite_error(exc) from None
+        except PgError:
+            if acquired and not self._has_written and not self._did_refresh_immediate:
+                self.release_writer()
+            raise
+        finally:
+            if implicit:
+                self.release_writer()
         return Result(tag=_ddl_tag(exec_sql))
 
     def _run_maintenance(self, sql: str) -> Result:
