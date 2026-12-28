@@ -360,25 +360,30 @@ class DorisTypeTest(unittest.TestCase):
             [(updated,), (inserted_select,)])
 
         invalid = "170141183460469231731687303715884105728"
-        statements = (
-            f"INSERT INTO large_values VALUES (4, '{invalid}')",
-            f"INSERT INTO large_values SELECT 5, {invalid}",
-            f"UPDATE large_values SET value = '{invalid}' WHERE id = 2",
-        )
-        for statement in statements:
-            with self.subTest(statement=statement[:40]):
-                with self.assertRaises(DorisError) as raised:
-                    self.session.execute(statement)
-                self.assertEqual(raised.exception.code, 1264)
-        with self.assertRaises(DorisError) as bound:
+        # 实测 19030（D-b5 g13 写入侧全口径）：字符串形式的越界 LARGEINT
+        # 写入不报错、存 NULL；数值字面量越界是 FE 字面量错误（1105，
+        # Can not create LargeIntLiteral by value）。
+        self.session.execute(
+            f"INSERT INTO large_values VALUES (40, '{invalid}')")
+        self.session.execute(
+            "INSERT INTO large_values VALUES (60, ?)", parameters=(invalid,))
+        self.assertEqual(self.session.execute(
+            "SELECT value FROM large_values WHERE id IN (40, 60) ORDER BY id").rows,
+            [(None,), (None,)])
+        with self.assertRaises(DorisError) as raised:
             self.session.execute(
-                "INSERT INTO large_values VALUES (6, ?)", parameters=(invalid,))
-        self.assertEqual(bound.exception.code, 1264)
-
+                f"INSERT INTO large_values SELECT 5, {invalid}")
+        self.assertEqual(raised.exception.code, 1105)
         with self.assertRaises(DorisError) as raised:
             self.session.execute(
                 f"INSERT INTO large_values VALUES (7, {invalid})")
-        self.assertEqual(raised.exception.code, 1264)
+        self.assertEqual(raised.exception.code, 1105)
+        # UPDATE 语句 compat 继续执行（真实 Doris 对 DUPLICATE KEY 表拒绝
+        # UPDATE，登记例外 f）：越界字符串经写入侧强制存 NULL。
+        self.session.execute(
+            f"UPDATE large_values SET value = '{invalid}' WHERE id = 2")
+        self.assertEqual(self.session.execute(
+            "SELECT value FROM large_values WHERE id = 2").rows, [(None,)])
 
     def test_wider_type_prepared_result_inference(self) -> None:
         self.session.execute(
@@ -399,7 +404,6 @@ class DorisTypeTest(unittest.TestCase):
             "(1, 170141183460469231731687303715884105727, "
             "123456789012345678901234567890.12345678901234567890)")
         for statement in (
-            "SELECT large_value + 1 FROM exact_values WHERE id = 1",
             "SELECT decimal_value + 0 FROM exact_values WHERE id = 1",
             ("SELECT (analytics.exact_values.decimal_value) + 0 "
              "FROM analytics.exact_values WHERE id = 1"),
@@ -408,6 +412,19 @@ class DorisTypeTest(unittest.TestCase):
                 with self.assertRaises(DorisError) as raised:
                     self.session.execute(statement)
                 self.assertEqual(raised.exception.code, 1235)
+        # D-b2 实测（19030 协议原始文本）：LARGEINT 列与数值的 + - * % DIV
+        # 是精确 int128 语义（170141183460469231731687303715884105727 + 1
+        # -> …728 原样，超 int64 以文本返回），不再拒绝；仅 `/` 走 DOUBLE。
+        with self.subTest(statement="SELECT large_value + 1 … (accepted)"):
+            self.assertEqual(
+                self.session.execute(
+                    "SELECT large_value + 1 FROM exact_values WHERE id = 1").rows,
+                [("170141183460469231731687303715884105728",)])
+        with self.subTest(statement="SELECT large_value / 2 … (double)"):
+            self.assertEqual(
+                self.session.execute(
+                    "SELECT large_value / 2 FROM exact_values WHERE id = 1").rows,
+                [(8.507059173023462e+37,)])
 
     def test_unknown_and_unrepresentable_numeric_types_are_rejected(self) -> None:
         for type_name in ("MADEUP", "BIGINT UNSIGNED"):

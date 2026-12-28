@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import itertools
+import math
 import os
 import re
 import sqlite3
@@ -10,6 +11,7 @@ import ssl
 import struct
 import threading
 import time
+import traceback
 
 from ..daemon import Handler, Middleware, Server
 from ..log import log
@@ -30,6 +32,8 @@ from .session import (
     DorisError,
     DorisSession,
     Result,
+    _format_double_text,
+    _format_float32_text,
     _parse_timezone_offset,
 )
 from .sql import (
@@ -377,6 +381,9 @@ class DorisHandler(Handler):
 
         try:
             self.session = self._open_session()
+            if user:
+                # D-a2 R8：CURRENT_USER 报告认证用户（实测 'root'@'%' 形态）。
+                self.session.current_user = f"'{user}'@'%'"
             database = response["database"]
             if database:
                 self.session.use_database(database)
@@ -423,7 +430,8 @@ class DorisHandler(Handler):
         while not self.closed:
             try:
                 max_query = self.mw.max_query_bytes
-                query_limit = max_query if isinstance(max_query, int) else MAX_PROTOCOL_QUERY_BYTES
+                query_limit = (max_query if isinstance(max_query, int)
+                               else MAX_PROTOCOL_QUERY_BYTES)
                 payload = self.io.read_packet(
                     max_size=query_limit + 1,
                     timeout=COMMAND_PACKET_TIMEOUT_SECONDS,
@@ -441,40 +449,49 @@ class DorisHandler(Handler):
             command, body = payload[0], payload[1:]
             with self.mw._lock:
                 self.mw.requests += 1
-            if command == wire.COM_QUIT:
-                return
-            if command == wire.COM_PING:
-                self._send_ok()
-                continue
-            if command == wire.COM_INIT_DB:
-                self._init_database(body)
-                continue
-            if command == wire.COM_RESET_CONNECTION:
-                if self.session is not None:
-                    self.session.reset()
-                self._clear_prepared()
-                self._send_ok()
-                continue
-            if command == wire.COM_QUERY:
-                self._query(body)
-                continue
-            if command == wire.COM_STMT_PREPARE:
-                self._prepare_statement(body)
-                continue
-            if command == wire.COM_STMT_EXECUTE:
-                self._execute_statement(body)
-                continue
-            if command == wire.COM_STMT_SEND_LONG_DATA:
-                self._statement_long_data(body)
-                continue
-            if command == wire.COM_STMT_RESET:
-                self._reset_statement(body)
-                continue
-            if command == wire.COM_STMT_CLOSE:
-                self._close_statement(body)
-                continue
-            self._send_error(wire.ER_UNKNOWN_COM_ERROR,
-                             f"不支持的 MySQL 命令：0x{command:02x}", "08S01")
+            try:
+                if command == wire.COM_QUIT:
+                    return
+                if command == wire.COM_PING:
+                    self._send_ok()
+                    continue
+                if command == wire.COM_INIT_DB:
+                    self._init_database(body)
+                    continue
+                if command == wire.COM_RESET_CONNECTION:
+                    if self.session is not None:
+                        self.session.reset()
+                    self._clear_prepared()
+                    self._send_ok()
+                    continue
+                if command == wire.COM_QUERY:
+                    self._query(body)
+                    continue
+                if command == wire.COM_STMT_PREPARE:
+                    self._prepare_statement(body)
+                    continue
+                if command == wire.COM_STMT_EXECUTE:
+                    self._execute_statement(body)
+                    continue
+                if command == wire.COM_STMT_SEND_LONG_DATA:
+                    self._statement_long_data(body)
+                    continue
+                if command == wire.COM_STMT_RESET:
+                    self._reset_statement(body)
+                    continue
+                if command == wire.COM_STMT_CLOSE:
+                    self._close_statement(body)
+                    continue
+                self._send_error(wire.ER_UNKNOWN_COM_ERROR,
+                                 f"不支持的 MySQL 命令：0x{command:02x}", "08S01")
+            except DorisError as exc:
+                self._send_error(exc.code, exc.message, exc.sqlstate)
+            except sqlite3.Error as exc:
+                self._send_error(wire.ER_UNKNOWN_ERROR, str(exc))
+            except Exception:  # noqa: BLE001
+                log("ERROR", f"[doris] 命令异常 {self.addr}: {traceback.format_exc()}")
+                self._write(wire.build_err(wire.ER_UNKNOWN_ERROR,
+                                           "内部错误：服务端异常"))
 
     def _init_database(self, payload: bytes) -> None:
         try:
@@ -758,6 +775,23 @@ class DorisHandler(Handler):
                          if index < len(result.column_types) else None)
             for index in range(len(result.columns))
         ]
+        # 文本协议按 declared 类型渲染浮点（实测 Doris 4.1.5 outfmt：DOUBLE
+        # 列输出最短往返文本且整数值无小数点，FLOAT 按 32 位值）；二进制协议
+        # 照旧发送二进制 double。declared 为 DOUBLE/FLOAT 以外的列（含 DECIMAL
+        # 字面量与无 declared 的表达式）不做处理。
+        # D-b4 P2-1：非有限浮点（NaN/±inf）无论列类型推断一律渲染
+        # NaN / Infinity / -Infinity（实测 g12：1e308 * 10 -> Infinity、
+        # 1e308 * 10 * 0 -> NaN，与列推断无关）。
+        float_renderers = _float_renderers(result.column_types)
+        rendered_rows = result.rows
+        if not binary:
+            renderers = float_renderers if float_renderers is not None \
+                else [None] * len(result.columns)
+            rendered_rows = [
+                tuple(_protocol_text_value(value, renderer)
+                      for renderer, value in zip(renderers, row))
+                for row in result.rows
+            ]
         column_packets = [
             wire.build_column(
                 name, type_code,
@@ -779,7 +813,7 @@ class DorisHandler(Handler):
         response_bytes += sum(len(packet) + 4 for packet in column_packets)
         response_bytes += sum(len(packet) + 4 for packet in eof_packets)
         row_packets = []
-        for row in result.rows:
+        for row in rendered_rows:
             packet = (wire.build_binary_row(row, type_codes) if binary
                       else wire.build_text_row(row))
             response_bytes += len(packet) + 4
@@ -850,6 +884,35 @@ def _promote_integer_type(values: list, minimum_type: int) -> int:
         if all(lower <= value <= upper for value in values):
             return type_code
     return wire.MYSQL_TYPE_LONGLONG
+
+
+def _float_renderers(column_types) -> list | None:
+    """按 declared 类型为各列返回浮点文本渲染函数（非浮点列为 None）；
+    整列表都不含 DOUBLE/FLOAT 时返回 None（避免逐行重建）。"""
+    renderers = []
+    for index in range(len(column_types)):
+        declared = column_types[index] if index < len(column_types) else None
+        base = re.split(r"[<(]", declared, maxsplit=1)[0].strip().upper() \
+            if declared else ""
+        if base == "DOUBLE":
+            renderers.append(_format_double_text)
+        elif base in {"FLOAT", "REAL"}:
+            renderers.append(_format_float32_text)
+        else:
+            renderers.append(None)
+    return renderers if any(renderers) else None
+
+
+def _protocol_text_value(value, renderer):
+    """文本协议单元格渲染：非有限浮点一律 NaN / Infinity / -Infinity
+    （D-b4 P2-1 实测，与列类型推断无关）；其余按 declared 渲染器。"""
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if renderer is not None and value is not None:
+        return renderer(value)
+    return value
 
 
 def _column_type(rows: list[tuple], index: int, declared_type: str | None = None) -> int:

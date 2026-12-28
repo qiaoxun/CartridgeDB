@@ -308,6 +308,80 @@ class CoercionTest(unittest.TestCase):
             "SELECT id FROM t_date WHERE dt IN (?, '2024-01-02') ORDER BY id",
             [20240101]), [1, 2, 3])
 
+    # ------------------------------------------------ R9(a)：零点+偏移字面量
+    def test_date_column_zero_time_offset_literal_is_pure_date(self) -> None:
+        # 实测（19030，+08:00）：DATE 列 × 时间恰为零点且带时区后缀的字面量
+        # 当作纯 DATE（字面量自身日期），忽略后缀；不换算到会话时区。
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt = '2024-01-02T00:00:00+00:00' "
+            "ORDER BY id"), [2, 3])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt = '2024-01-02T00:00:00+01:00' "
+            "ORDER BY id"), [2, 3])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt >= '2024-01-02T00:00:00+00:00' "
+            "ORDER BY id"), [2, 3, 4, 5, 6])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt <= '2024-01-02T00:00:00+00:00' "
+            "ORDER BY id"), [1, 2, 3])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt > '2024-01-02T00:00:00+00:00' "
+            "ORDER BY id"), [4, 5, 6])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt BETWEEN "
+            "'2024-01-02T00:00:00+00:00' AND '2024-01-02T18:00:00+00:00' "
+            "ORDER BY id"), [2, 3, 6])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt IN ('2024-01-02T00:00:00+00:00') "
+            "ORDER BY id"), [2, 3])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt NOT IN "
+            "('2024-01-02T00:00:00+00:00') ORDER BY id"), [1, 4, 5, 6])
+
+    def test_date_column_zero_time_offset_bound_parameters(self) -> None:
+        # 实测（19030，+08:00，COM_STMT 参数）：零点+偏移的绑定参数同字面量。
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt = ? ORDER BY id",
+            ["2024-01-02T00:00:00+00:00"]), [2, 3])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt >= ? ORDER BY id",
+            ["2024-01-02T00:00:00+00:00"]), [2, 3, 4, 5, 6])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt BETWEEN ? AND ? ORDER BY id",
+            ["2024-01-02T00:00:00+00:00", "2024-01-02T18:00:00+00:00"]),
+            [2, 3, 6])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt IN (?) ORDER BY id",
+            ["2024-01-02T00:00:00+00:00"]), [2, 3])
+
+    def test_date_column_nonzero_offset_literals_convert(self) -> None:
+        # 实测（19030，+08:00）对照：非零点带后缀字面量仍换算到会话时区
+        # 再按微秒键比较（规则 (b)，与现有模型等价，不改变）。
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt <= '2024-01-02T16:30:00+00:00' "
+            "ORDER BY id"), [1, 2, 3, 6])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt >= '2024-01-02T16:30:00+00:00' "
+            "ORDER BY id"), [4, 5])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt = '2024-01-02T18:00:00+00:00' "
+            "ORDER BY id"), [])
+        # 对照：DATETIME 列没有零点特例（+08:00 零点=本地零点命中，
+        # +00:00 零点换算为 08:00 不命中）。
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dtt = '2024-01-01T00:00:00+08:00' "
+            "ORDER BY id"), [1])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dtt = '2024-01-01T00:00:00+00:00' "
+            "ORDER BY id"), [])
+        # 对照：无后缀零点行为不变。
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt = '2024-01-02' ORDER BY id"),
+            [2, 3])
+        self.assertEqual(self.ids(
+            "SELECT id FROM t_date WHERE dt >= '2024-01-02 00:00:00' "
+            "ORDER BY id"), [2, 3, 4, 5, 6])
+
     # ---------------------------------------------------------------- R4
     def test_boolean_column_vs_string_literals(self) -> None:
         # 实测 Doris 4.1.5：'true'/'false' 词表（trim 后不区分大小写），
@@ -821,10 +895,11 @@ class CoercionTest(unittest.TestCase):
             "SELECT id FROM t_str WHERE UPPER(vc) = 'ABC' ORDER BY id"), [11, 19])
         self.assertEqual(self.ids(
             "SELECT id FROM t_str WHERE vc IN (SELECT 1) ORDER BY id"), [1])
-        # 表达式转换（vc + 0）仍是 SQLite 语义（前缀解析 '1abc'），保持不变
+        # D-b C 后表达式算术（vc + 0）按运行时严格解析：'1abc' 为 NULL
+        # 不再命中；'1e0' 仍命中（1.0 = 1）。
         self.assertEqual(self.ids(
             "SELECT id FROM t_str WHERE vc + 0 = 1 ORDER BY id"),
-            [1, 2, 3, 4, 5, 6, 9])
+            [1, 2, 3, 4, 5, 6])
 
     def test_literals_and_comments_with_operators_are_untouched(self) -> None:
         # 字符串/注释里的 = 与 ? 不参与改写，语句行为不变。

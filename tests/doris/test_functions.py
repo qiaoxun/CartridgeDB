@@ -35,10 +35,15 @@ class DorisStringFunctionTest(unittest.TestCase):
             ("Aé", "🙂Z", "", "", None, None, b"\xc3\xa9", b"\xff")])
 
     def test_length_counts_utf8_bytes_and_embedded_nuls(self) -> None:
+        # D-b I：`||` 改为逻辑或后，嵌入 NUL 的字节数统计改用 CONCAT
+        # （真实 Doris 的 `||` 不做字符串拼接）。
         self.assertEqual(self.session.execute(
-            "SELECT LENGTH('é🙂'), LENGTH('a' || char(0) || 'b'), "
+            "SELECT LENGTH('é🙂'), LENGTH(CONCAT('a', char(0), 'b')), "
             "LENGTH(x'c3a9ff'), LENGTH(NULL)").rows,
             [(6, 3, 3, None)])
+        # `||` 逻辑或：非布尔词两侧为 NULL。
+        self.assertEqual(self.session.execute(
+            "SELECT 'a' || char(0) || 'b'").rows, [(None,)])
 
     def test_murmur_hash3_64_official_vectors_and_chained_seed(self) -> None:
         self.session.execute("CREATE DATABASE analytics")
@@ -143,6 +148,32 @@ class DorisStringFunctionTest(unittest.TestCase):
         self.assertIs(type(row[8]), int)
         self.assertIs(type(row[9]), str)
         self.assertEqual(self.session.execute("SELECT GREATEST()").rows, [(None,)])
+
+    def test_aggregate_steps_never_raise_for_stored_values(self) -> None:
+        """D-b5 G（硬性不变量 3）：聚合 step/finish 对任意已存储值
+        （文本、字节串、inf/nan 词、超大整数、NULL）不抛异常——解析失败
+        按 NULL 跳过（与真实 Doris 的 cast 失败行为一致）。"""
+        from server.doris.session import _DecimalSum
+
+        self.conn.execute("CREATE TABLE v (x)")
+        for value in ("'abc'", "NULL", "'NaN'", "'1e400'", "x''",
+                      "12345", "'9007199254740993'"):
+            self.conn.execute(f"INSERT INTO v VALUES ({value})")
+        for function in ("DORIS_DBL_SUM", "DORIS_DBL_AVG", "DORIS_DBL_MIN",
+                         "DORIS_DBL_MAX", "DORIS_WRAP_SUM",
+                         "DORIS_INT_SUM", "DORIS_DECIMAL_SUM",
+                         "DORIS_DECIMAL_AVG", "SUM", "AVG", "MIN", "MAX",
+                         "COUNT"):
+            # 任何聚合对任意已存储值都必须返回（不抛异常）。
+            result = self.conn.execute(
+                f"SELECT {function}(x) FROM v").fetchone()
+            self.assertIsNotNone(result)
+        # 类级直测：_DecimalSum 的 step 对任意值不抛异常。
+        aggregate = _DecimalSum()
+        for value in ("abc", b"abc", "", " 7 ", "1e400", "NaN", "Infinity",
+                      10 ** 40, -(10 ** 40), None, True, False):
+            aggregate.step(value)
+            aggregate.finalize()
 
 
 if __name__ == "__main__":  # pragma: no cover
