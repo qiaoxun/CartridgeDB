@@ -431,6 +431,128 @@ class CatalogTest(unittest.TestCase):
         with self.assertRaisesRegex(CatalogError, "键模型错误"):
             self.catalog.table("analytics", "items")
 
+    def test_physical_name_reverse_lookup_is_internal_only(self) -> None:
+        """D-b5 A：物理表名（_doris_t_<sha256>）反查只提供给改写链内部
+        （session.table_record / Catalog.physical_table）；DDL 与元数据
+        遍历共用的 Catalog.table() 不反查——用户语句里的 `_doris_t_`
+        标识符按正常不存在路径处理（真实 Doris 报表不存在）。"""
+        self.catalog.create_database("analytics")
+        columns = [{"name": "event_id", "type": "BIGINT",
+                    "nullable": True, "default": None}]
+        physical = self.catalog.register_table(
+            "analytics", "events", columns, ["event_id"],
+            "CREATE TABLE events (event_id BIGINT) DUPLICATE KEY(event_id)",
+            key_model="DUPLICATE")
+        self.assertTrue(physical.startswith("_doris_t_"))
+        # 逻辑名可查；物理名经 table() 不可查（用户可见通道已封）。
+        self.assertIsNotNone(self.catalog.table("analytics", "events"))
+        self.assertIsNone(self.catalog.table("analytics", physical))
+        # 改写链内部的反查入口可用。
+        self.assertIsNotNone(
+            self.catalog.physical_table("analytics", physical))
+        self.assertIsNone(
+            self.catalog.physical_table("analytics", "_doris_t_abc"))
+
+    def test_user_statements_referencing_physical_names_are_rejected(self) -> None:
+        """D-b5 A（终验补漏，经理实测 SELECT 物理名仍返回行）：用户语句
+        （COM_QUERY 与 PREPARE）里出现 `_doris_t_<sha256>` 物理名——即使
+        该哈希恰好对应一个已存在的逻辑表——一律按表不存在拒绝；SELECT /
+        DROP / ALTER / INSERT 四种形态各一条。改写链内部对改写产物
+        （物理名）的解析不受影响（反向用例：写入强制/CTE/prepared 正常）。"""
+        import hashlib
+
+        from tests.doris.helper import DorisServer
+        from tests.mysql.helper import QueryError
+
+        with DorisServer(timezone_offset="+08:00") as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE physical_probe")
+                client.query("USE physical_probe")
+                client.query(
+                    "CREATE TABLE events (id INT) DUPLICATE KEY(id)"
+                    " DISTRIBUTED BY HASH(id) BUCKETS 1"
+                    " PROPERTIES('replication_num'='1')")
+                client.query("INSERT INTO events VALUES (1), (2)")
+                physical = "_doris_t_" + hashlib.sha256(
+                    b"physical_probe\0events").hexdigest()
+                # 真实 Doris 语义：Table [_doris_t_…] does not exist
+                #（compat 1146 表不存在，与既有未知表消息同风格）。
+                for statement in (
+                        f"SELECT COUNT(*) FROM physical_probe.{physical}",
+                        f"SELECT COUNT(*) FROM {physical}",
+                        f"SELECT id FROM events WHERE id IN (SELECT id FROM {physical})",
+                        f"DROP TABLE physical_probe.{physical}",
+                        f"ALTER TABLE physical_probe.{physical} ADD COLUMN extra INT",
+                        f"INSERT INTO physical_probe.{physical} VALUES (9)",
+                        # CREATE 也拒绝（前缀整体保留）：真实 Doris 接受该
+                        # 形状建表（实测 19030），compat 更严——单向差异，
+                        # 防"先建后用"把保留前缀重新变成可用通道。
+                        "CREATE TABLE _doris_t_probe_name (id INT)"
+                        " DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1"
+                        " PROPERTIES('replication_num'='1')"):
+                    with self.subTest(statement=statement[:50]):
+                        with self.assertRaises(QueryError) as raised:
+                            client.query(statement)
+                        self.assertIn("_doris_t_", raised.exception.message)
+                # 元数据遍历不暴露物理名。
+                self.assertEqual(client.query("SHOW TABLES").rows,
+                                 [["events"]])
+            finally:
+                client.close()
+
+    def test_internal_physical_resolution_still_works(self) -> None:
+        """D-b5 A 反向用例：改写链内部对改写产物（物理名）的解析不受
+        入口拒绝影响——写入强制、INSERT … SELECT 逐位、UPDATE、CTE、
+        prepared 全部正常。"""
+        from tests.doris.helper import DorisServer
+
+        with DorisServer(timezone_offset="+08:00") as server:
+            client = server.connect()
+            try:
+                client.query("CREATE DATABASE physical_probe")
+                client.query("USE physical_probe")
+                client.query(
+                    "CREATE TABLE m_w (id INT, ti TINYINT,"
+                    " dec2 DECIMAL(10,2), dbl DOUBLE) UNIQUE KEY(id)"
+                    " DISTRIBUTED BY HASH(id) BUCKETS 1"
+                    " PROPERTIES('replication_num'='1')")
+                # 写入强制（内部解析物化物理名取列类型）。
+                client.query(
+                    "INSERT INTO m_w (id, ti, dec2, dbl)"
+                    " VALUES (1, 10 / 4, 10 / 4, 10 / 4)")
+                self.assertEqual(
+                    client.query(
+                        "SELECT id, ti, dec2, dbl FROM m_w ORDER BY id").rows,
+                    [["1", "2", "2.50", "2.5"]])
+                # INSERT … SELECT 逐位强制。
+                client.query(
+                    "INSERT INTO m_w (id, ti, dec2) SELECT id + 9, id / 2,"
+                    " id / 4 FROM m_w")
+                self.assertEqual(
+                    client.query(
+                        "SELECT id, ti, dec2 FROM m_w WHERE id = 10").rows,
+                    [["10", "0", "0.25"]])
+                # UPDATE 与 CTE。
+                client.query("UPDATE m_w SET ti = 7 / 2, dec2 = dec2 + 1"
+                             " WHERE id = 1")
+                self.assertEqual(
+                    client.query(
+                        "SELECT ti, dec2 FROM m_w WHERE id = 1").rows,
+                    [["3", "3.50"]])
+                self.assertEqual(
+                    client.query(
+                        "WITH c AS (SELECT id AS x FROM m_w)"
+                        " SELECT x FROM c ORDER BY x").rows,
+                    [["1"], ["10"]])
+                # prepared。
+                statement_id, _ = client.prepare(
+                    "SELECT ti FROM m_w WHERE id = ?")
+                self.assertEqual(
+                    client.execute(statement_id, [10]).rows, [[0]])
+            finally:
+                client.close()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

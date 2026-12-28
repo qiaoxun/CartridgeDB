@@ -220,7 +220,8 @@ class DorisProtocolTest(unittest.TestCase):
                 client.query("CREATE TABLE event_1 (id INT) DUPLICATE KEY(id)")
                 client.query("CREATE TABLE `event%` (id INT) DUPLICATE KEY(id)")
 
-                self.assertEqual(client.query("SHOW DATABASES LIKE 'ANAL%'").rows,
+                # SHOW … LIKE 区分大小写（与 Doris 4.1.5 一致），用小写模式验证过滤。
+                self.assertEqual(client.query("SHOW DATABASES LIKE 'anal%'").rows,
                                  [["analytical"], ["analytics"]])
                 self.assertEqual(client.query("SHOW TABLES LIKE 'eve_t%'").rows,
                                  [["event%"], ["event_1"], ["events"]])
@@ -271,8 +272,9 @@ class DorisProtocolTest(unittest.TestCase):
                 self.assertTrue(system_tables.rows)
                 self.assertTrue(all(row[1] == "SYSTEM VIEW"
                                     for row in system_tables.rows))
-                self.assertIn(["VIEWS", "SYSTEM VIEW"], system_tables.rows)
-                self.assertIn(["ROUTINES", "SYSTEM VIEW"], system_tables.rows)
+                # 实测 Doris 4.1.5：系统视图行名输出为小写。
+                self.assertIn(["views", "SYSTEM VIEW"], system_tables.rows)
+                self.assertIn(["routines", "SYSTEM VIEW"], system_tables.rows)
                 self.assertFalse(any("_doris_" in row[0]
                                      for row in system_tables.rows))
                 routines = client.query(
@@ -990,8 +992,9 @@ class DorisProtocolTest(unittest.TestCase):
                 load_id, _ = client.prepare(
                     "SELECT created_time, created_date FROM equipment")
                 loaded = client.execute(load_id, [])
+                # 实测（r3 cd_frac_dt）：AS DATETIME 舍入到秒。
                 self.assertEqual(loaded.rows, [[
-                    "2026-06-17 03:41:15.242000", "2026-06-17"]])
+                    "2026-06-17 03:41:15", "2026-06-17"]])
             finally:
                 client.close()
 
@@ -1851,12 +1854,14 @@ class DorisProtocolTest(unittest.TestCase):
                 client.query(
                     "CREATE TABLE values_table (id INT, small_value TINYINT) "
                     "DUPLICATE KEY(id)")
+                # 实测 19030（D-b5 g13 写入侧全口径）：越界整数字面量 200
+                # 写入 TINYINT 置 NULL（不再按 SQLite 原样存储提升 SHORT）。
                 client.query("INSERT INTO values_table VALUES (1, 200)")
                 statement_id, _ = client.prepare(
                     "SELECT small_value FROM values_table WHERE id = ?")
                 result = client.execute(statement_id, [1])
-                self.assertEqual(result.column_types, [wire.MYSQL_TYPE_SHORT])
-                self.assertEqual(result.rows, [[200]])
+                self.assertEqual(result.column_types, [wire.MYSQL_TYPE_TINY])
+                self.assertEqual(result.rows, [[None]])
                 literal_id, _ = client.prepare("SELECT 2147483648 AS wide_value")
                 self.assertEqual(client.prepared_result_metadata[0][1],
                                  wire.MYSQL_TYPE_LONGLONG)
@@ -2050,7 +2055,7 @@ class DorisProtocolTest(unittest.TestCase):
                     "WITH RECURSIVE seq(n, label) AS ("
                     "SELECT ?, 'seed' "
                     "UNION ALL "
-                    "SELECT n + 1, label || 'x' FROM seq WHERE n < ?) "
+                    "SELECT n + 1, CONCAT(label, 'x') FROM seq WHERE n < ?) "
                     "SELECT n, label FROM seq ORDER BY n")
                 self.assertEqual(count, 2)
                 self.assertEqual(

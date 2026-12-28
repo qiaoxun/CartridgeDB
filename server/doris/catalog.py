@@ -171,6 +171,16 @@ class Catalog:
             (database, name)).fetchone()
         return self._decode_table(row) if row is not None else None
 
+    def physical_table(self, database: str, physical: str) -> TableMetadata | None:
+        """按物理表名反查（D-b5 A）：仅供改写链内部（重入时列类型推断）
+        使用——DDL 与元数据遍历共用的 table() 入口不做反查，用户语句里
+        的 `_doris_t_` 标识符一律走正常不存在路径。"""
+        row = self.conn.execute(
+            "SELECT name, physical, columns_json, key_columns_json, create_sql, key_model "
+            "FROM _doris_catalog_tables WHERE database_name = ? AND physical = ?",
+            (database, physical)).fetchone()
+        return self._decode_table(row) if row is not None else None
+
     def constraints(self, database: str, table: str) -> list[dict[str, object]]:
         return list(self.iter_constraints(database, table))
 

@@ -5,7 +5,7 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from server.doris.session import DorisSession
+from server.doris.session import DorisError, DorisSession
 
 
 class DorisDateTimeTest(unittest.TestCase):
@@ -220,7 +220,9 @@ class DorisDateTimeTest(unittest.TestCase):
         finally:
             session.close()
 
-    def test_cast_as_datetime_and_date_preserves_full_value(self) -> None:
+    def test_cast_as_datetime_rounds_seconds_and_datetimev2_keeps_scale(self) -> None:
+        # 实测（r3 cd_frac_dt/cd_frac_dt3）：AS DATETIME 舍入到秒，
+        # DATETIMEV2(6) 保留 6 位小数；偏移字面量换算到会话时区。
         session = self.make_session()
         try:
             result = session.execute(
@@ -230,7 +232,7 @@ class DorisDateTimeTest(unittest.TestCase):
                 "CAST(CAST('2026-06-17T09:11:15Z' AS DATETIME) AS DATE), "
                 "CAST(NULL AS DATETIME), CAST('not-a-date' AS DATETIME)")
             self.assertEqual(result.rows, [(
-                "2026-06-17 17:11:15.242000",
+                "2026-06-17 17:11:15",
                 "2026-12-25 14:59:48.547086",
                 "2026-06-17",
                 "2026-06-17",
@@ -239,6 +241,146 @@ class DorisDateTimeTest(unittest.TestCase):
             )])
         finally:
             session.close()
+
+
+    # ------------------------------------------------ D-b2 E2: INTERVAL 日期运算
+    def test_e2_interval_function_forms_match_doris(self) -> None:
+        # 期望值以真实 Doris 4.1.5 协议原始文本实测（mgr_wire 30 例 SAME，
+        # 会话 +08:00）。MONTH/YEAR/QUARTER 月末钳制；WEEK = 7 DAY；
+        # HOUR/MINUTE/SECOND 提升 DATETIME；DATE 输入 + DAY 及以上结果
+        # 为 DATE 文本。
+        session = self.make_session()
+        cases = [
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 1 DAY)", "2024-02-01"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH)", "2024-02-29"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 1 YEAR)", "2025-01-31"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL -1 DAY)",
+             "2024-01-30"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 1 WEEK)",
+             "2024-02-07"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 1 QUARTER)",
+             "2024-04-30"),
+            ("SELECT DATE_SUB('2024-01-31', INTERVAL 1 DAY)",
+             "2024-01-30"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 1 HOUR)",
+             "2024-01-31 01:00:00"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 90 MINUTE)",
+             "2024-01-31 01:30:00"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 1 SECOND)",
+             "2024-01-31 00:00:01"),
+            ("SELECT DATE_ADD('2024-01-31 10:20:30', INTERVAL 1 HOUR)",
+             "2024-01-31 11:20:30"),
+            ("SELECT DATE_SUB('2024-03-31', INTERVAL 1 MONTH)",
+             "2024-02-29"),
+            ("SELECT DATE_ADD('2024-02-29', INTERVAL 1 YEAR)",
+             "2025-02-28"),
+            ("SELECT years_add('2024-01-31', 1)", "2025-01-31"),
+            ("SELECT months_sub('2024-03-31', 1)", "2024-02-29"),
+            ("SELECT days_add('2024-01-31', 1)", "2024-02-01"),
+            ("SELECT hours_sub('2024-01-31 10:20:30', 2)",
+             "2024-01-31 08:20:30"),
+            ("SELECT date_add('2024-01-31', 1)", "2024-02-01"),
+        ]
+        for sql, expected in cases:
+            self.assertEqual(session.execute(sql).rows, [(expected,)], sql)
+
+    def test_e2_interval_operator_and_chaining(self) -> None:
+        session = self.make_session()
+        self.assertEqual(session.execute(
+            "SELECT '2024-01-31' + INTERVAL 1 MONTH").rows,
+            [("2024-02-29",)])
+        self.assertEqual(session.execute(
+            "SELECT '2024-01-31' - INTERVAL 1 DAY").rows,
+            [("2024-01-30",)])
+        self.assertEqual(session.execute(
+            "SELECT '2024-01-31 10:20:30' - INTERVAL 1 SECOND").rows,
+            [("2024-01-31 10:20:29",)])
+        self.assertEqual(session.execute(
+            "SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH) "
+            "+ INTERVAL 1 MONTH").rows, [("2024-03-29",)])
+
+    def test_e2_interval_boundaries_match_doris(self) -> None:
+        # 边界：小数截断、'1' 文本数量、0/NULL/'abc'/超 int32 数量 NULL、
+        # 超范围报 1105 out of range、MICROSECOND 报 1105 不支持单位、
+        # 三参报 3 arguments、int 基座 DATETIME、跨年/小数秒。
+        session = self.make_session()
+        cases = [
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 1.5 DAY)",
+             "2024-02-01"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL '1' DAY)",
+             "2024-02-01"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 0 DAY)",
+             "2024-01-31"),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL NULL DAY)", None),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 'abc' DAY)", None),
+            ("SELECT DATE_ADD('2024-01-31', INTERVAL 999999999999 DAY)",
+             None),
+            ("SELECT DATE_ADD('bad', INTERVAL 1 DAY)", None),
+            ("SELECT DATE_ADD(NULL, INTERVAL 1 DAY)", None),
+            ("SELECT DATE_ADD('2024-01-31', 1)", "2024-02-01"),
+            ("SELECT DATE_ADD(20240131, INTERVAL 1 DAY)",
+             "2024-02-01 00:00:00"),
+            ("SELECT DATE_ADD('2024-12-31 23:59:59', INTERVAL 1 SECOND)",
+             "2025-01-01 00:00:00"),
+            ("SELECT DATE_ADD('2024-01-31 10:20:30.5', INTERVAL 1 SECOND)",
+             "2024-01-31 10:20:31.5"),
+            ("SELECT DATEDIFF('2024-01-31', '2024-01-01')", 30),
+            ("SELECT DATEDIFF('2024-01-01', '2024-01-31')", -30),
+            ("SELECT DATEDIFF('2024-01-31 05:00:00', '2024-01-01')", 30),
+            ("SELECT DATEDIFF('bad', '2024-01-01')", None),
+            ("SELECT TIMESTAMPDIFF(DAY, '2024-01-01', '2024-01-31')", 30),
+        ]
+        for sql, expected in cases:
+            result = session.execute(sql)
+            value = result.rows[0][0]
+            if expected is None:
+                self.assertIsNone(value, sql)
+            else:
+                self.assertEqual(value, expected, sql)
+        with self.assertRaises(DorisError) as raised:
+            session.execute("SELECT DATE_ADD('2024-01-31', "
+                            "INTERVAL 9999999 DAY)")
+        self.assertEqual(
+            raised.exception.message,
+            "Operation day_add of 2024-01-31, 9999999 out of range")
+        self.assertEqual(raised.exception.code, 1105)
+        with self.assertRaises(DorisError) as raised:
+            session.execute("SELECT DATE_ADD('2024-01-31', "
+                            "INTERVAL 1 MICROSECOND)")
+        self.assertEqual(
+            raised.exception.message,
+            "Unsupported time stamp add time unit: MICROSECOND, "
+            "supported time unit: YEAR/QUARTER/MONTH/WEEK/DAY/HOUR/"
+            "MINUTE/SECOND")
+        self.assertEqual(raised.exception.code, 1105)
+        with self.assertRaises(DorisError) as raised:
+            session.execute("SELECT DATE_ADD('2024-01-31', INTERVAL 1 DAY, "
+                            "INTERVAL 1 DAY)")
+        self.assertEqual(
+            raised.exception.message,
+            "Can not found function 'DATE_ADD' with 3 arguments")
+        self.assertEqual(raised.exception.code, 1105)
+
+    def test_e2_interval_parameters_keep_order_and_labels(self) -> None:
+        # `?` 数量与次序不变；投影列标签保持原文；DATE 声明（类型码 10）。
+        session = self.make_session()
+        result = session.execute("SELECT DATE_ADD(?, INTERVAL ? DAY)",
+                                 parameters=["2024-01-31", 1])
+        self.assertEqual(result.rows, [("2024-02-01",)])
+        self.assertEqual(result.columns,
+                         ["DATE_ADD(?, INTERVAL ? DAY)"])
+        result = session.execute(
+            "SELECT DATE_ADD(dt, INTERVAL 1 DAY) FROM "
+            "(SELECT CAST('2024-01-31' AS DATE) AS dt) t")
+        self.assertEqual(result.rows, [("2024-02-01",)])
+        # D-b3 Y5：类型码（真实 DATE(10)/DATETIME(12)）归入已知差异——
+        # 声明 DATE/DATETIME 会让二进制协议按类型编码截断值
+        # （'…10:20:31.5' -> '…10:20:31'），值优先。
+        self.assertIsNone(result.column_types[0])
+        result = session.execute(
+            "SELECT DATE_ADD(dt, INTERVAL 1 HOUR) FROM "
+            "(SELECT CAST('2024-01-31' AS DATE) AS dt) t")
+        self.assertEqual(result.rows, [("2024-01-31 01:00:00",)])
 
 
 if __name__ == "__main__":  # pragma: no cover

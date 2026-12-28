@@ -647,12 +647,15 @@ class DorisDdlTest(unittest.TestCase):
             "INSERT INTO defaults (id) VALUES (?), (?)", parameters=(1, 2))
         self.session.execute("INSERT INTO defaults (id) SELECT 3")
 
+        # D-b5 写入侧全口径：隐式默认填充也走数值强制（DECIMAL(10,2) 的
+        # 0 存 '0.00'；真实 Doris 对无默认值的 NOT NULL 列直接拒绝整个
+        # INSERT——compat 的隐式填充是兼容行为）。
         self.assertEqual(self.session.execute(
             "SELECT id, text_value, int_value, float_value, decimal_value, large_value, "
             "nullable_value, explicit_default FROM defaults ORDER BY id").rows,
-            [(1, "", 0, 0.0, "0", "0", None, 7),
-             (2, "", 0, 0.0, "0", "0", None, 7),
-             (3, "", 0, 0.0, "0", "0", None, 7)])
+            [(1, "", 0, 0.0, "0.00", "0", None, 7),
+             (2, "", 0, 0.0, "0.00", "0", None, 7),
+             (3, "", 0, 0.0, "0.00", "0", None, 7)])
 
     def test_implicit_defaults_cover_compound_insert_select(self) -> None:
         self.session.execute("CREATE TABLE source (id INT) DUPLICATE KEY(id)")
