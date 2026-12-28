@@ -2963,6 +2963,15 @@ class Session:
         finally:
             self.release_writer()
 
+    def _ensure_immediate_if_needed(self) -> None:
+        """在刚拿到按库写锁且尚未写入时，提前将 READ COMMITTED DEFERRED 事务升级为 IMMEDIATE。
+
+        避免先 ``SELECT`` 固定旧快照、随后 ``CREATE TEMP TABLE``/``COPY`` 只写 temp 库
+        未报错，直到真正写 ``main`` 库时才因快照过期触发 0ms ``SQLITE_BUSY``。
+        """
+        if self._can_refresh_stale_snapshot():
+            self._refresh_deferred_to_immediate()
+
     def run_copy_in(self, insert_sql: str, rows: list[list[str | None]]) -> int:
         """批量执行 COPY IN 插入；隐式事务包裹为单事务，遇过期快照可刷新。"""
         if not rows:
@@ -2977,6 +2986,8 @@ class Session:
                 self.conn.executemany(insert_sql, rows)
                 self.conn.execute("COMMIT")
                 return len(rows)
+            if acquired:
+                self._ensure_immediate_if_needed()
             try:
                 self.conn.executemany(insert_sql, rows)
             except sqlite3.Error as exc:
@@ -3279,6 +3290,8 @@ class Session:
                 self.conn.execute(exec_sql, values)
                 self.conn.execute("COMMIT")
             else:
+                if acquired:
+                    self._ensure_immediate_if_needed()
                 try:
                     self.conn.execute(f"DROP VIEW IF EXISTS {_quote_ident(name)}")
                     self.conn.execute(exec_sql, values)
@@ -3732,6 +3745,8 @@ class Session:
                 columns, rows, rowcount = _exec_once()
                 self.conn.execute("COMMIT")
             else:
+                if acquired:
+                    self._ensure_immediate_if_needed()
                 try:
                     columns, rows, rowcount = _exec_once()
                 except sqlite3.Error as exc:
@@ -3789,6 +3804,8 @@ class Session:
                     if implicit:
                         self._begin_immediate()
                         started = True
+                    elif acquired:
+                        self._ensure_immediate_if_needed()
                     for action in actions:
                         self._run_ddl_single(
                             f"ALTER TABLE {raw_table} {action}", (), [], manage_tx=False)
@@ -3929,6 +3946,8 @@ class Session:
                 self.conn.execute(exec_sql, values)
                 self.conn.execute("COMMIT")
             elif manage_tx:
+                if acquired:
+                    self._ensure_immediate_if_needed()
                 try:
                     self.conn.execute(exec_sql, values)
                 except sqlite3.Error as exc:

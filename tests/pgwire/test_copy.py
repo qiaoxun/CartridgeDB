@@ -215,6 +215,76 @@ class CopyInTest(unittest.TestCase):
         self.assertEqual(
             self.client.query("SELECT count(*) FROM t").first_text(), "520")
 
+    def test_concurrent_temp_stage_copy_upsert_after_read(self) -> None:
+        """复现 api_data_loader 并发：两连接先 SELECT 再 CREATE TEMP TABLE + COPY + INSERT main。"""
+        import threading
+
+        self.client.query('CREATE TABLE "public"."t1" ("id" TEXT PRIMARY KEY, "v" TEXT)')
+        self.client.query('CREATE TABLE "public"."t2" ("id" TEXT PRIMARY KEY, "v" TEXT)')
+        c1 = self.server.connect()
+        c2 = self.server.connect()
+        errors: list[object] = []
+        ready = threading.Barrier(2)
+
+        def run_load(client, table: str, prefix: str) -> None:
+            try:
+                client.query("BEGIN")
+                # 两个连接先各自执行 SELECT 固定同一旧快照 S1
+                client.query(f'SELECT count(*) FROM "public"."{table}"')
+                ready.wait(timeout=5.0)
+                # 随后各自走 temp stage -> COPY -> INSERT INTO main -> COMMIT
+                ddl = client.query(
+                    'CREATE TEMP TABLE "_stage" '
+                    f'(LIKE "public"."{table}") ON COMMIT DROP')
+                if ddl.errors:
+                    errors.append((table, "ddl", ddl.error))
+                    return
+                client.send(b"Q", b'COPY "_stage" ("id", "v") FROM STDIN\x00')
+                while True:
+                    mtype, _body = client.read_message()
+                    if mtype in (b"G", b"E"):
+                        break
+                if mtype != b"G":
+                    errors.append((table, "copy_start", mtype))
+                    return
+                payload = "".join(
+                    f"{prefix}-{i}\tval-{i}\n" for i in range(1, 201)
+                ).encode("utf-8")
+                client.send(b"d", payload)
+                client.send(b"c")
+                copy_reply = client.collect()
+                if copy_reply.errors:
+                    errors.append((table, "copy", copy_reply.error))
+                    return
+                ins = client.query(
+                    f'INSERT INTO "public"."{table}" ("id", "v") '
+                    'SELECT "id", "v" FROM "_stage" '
+                    'ON CONFLICT ("id") DO UPDATE SET "v" = EXCLUDED."v"')
+                if ins.errors:
+                    errors.append((table, "insert", ins.error))
+                    return
+                commit = client.query("COMMIT")
+                if commit.errors:
+                    errors.append((table, "commit", commit.error))
+            except Exception as exc:  # noqa: BLE001
+                errors.append((table, "exc", repr(exc)))
+
+        try:
+            t1 = threading.Thread(target=run_load, args=(c1, "t1", "a"))
+            t2 = threading.Thread(target=run_load, args=(c2, "t2", "b"))
+            t1.start()
+            t2.start()
+            t1.join(timeout=15.0)
+            t2.join(timeout=15.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                self.client.query('SELECT count(*) FROM "public"."t1"').first_text(), "200")
+            self.assertEqual(
+                self.client.query('SELECT count(*) FROM "public"."t2"').first_text(), "200")
+        finally:
+            c1.terminate()
+            c2.terminate()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
