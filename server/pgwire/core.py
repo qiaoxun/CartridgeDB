@@ -236,6 +236,59 @@ class PgWireMiddleware(Middleware):
             raise PgError(INVALID_CATALOG_NAME, f'数据库不存在："{name}"')
         return path
 
+    def add_database(self, name: str, users: list[str] | None = None) -> str:
+        """运行期注册并初始化一个新的多库 SQLite 文件。"""
+        if not self.multi_db or self.databases is None:
+            raise PgError(INVALID_PARAMETER_VALUE, "当前不是多库模式，不能创建新数据库")
+        db_name = _validate_db_name(name)
+        with self._lock:
+            if db_name in self.db_paths:
+                raise PgError(INVALID_PARAMETER_VALUE, f'数据库已存在："{db_name}"')
+            os.makedirs(self.db_dir, exist_ok=True)
+            path = os.path.join(self.db_dir, f"{db_name}.db")
+            self.databases.append(db_name)
+            try:
+                self._init_db(path)
+            except Exception:
+                self.databases.remove(db_name)
+                raise
+            self.db_paths[db_name] = path
+            self._db_write_locks[path] = threading.Lock()
+            if self.users is not None and users:
+                for user in users:
+                    entry = self.users.get(user)
+                    if entry is not None:
+                        password, allowed = entry
+                        if allowed is not None:
+                            self.users[user] = (password, allowed | {db_name})
+        return path
+
+    def remove_database_registration(self, name: str) -> None:
+        """回滚运行期注册（用于配置文件写入失败时恢复内存状态）。"""
+        with self._lock:
+            if self.databases is not None and name in self.databases:
+                self.databases.remove(name)
+            path = self.db_paths.pop(name, None)
+            if path is not None:
+                self._db_write_locks.pop(path, None)
+            if self.users is not None:
+                for user, (password, allowed) in list(self.users.items()):
+                    if allowed is not None and name in allowed:
+                        self.users[user] = (password, allowed - {name})
+
+    def sync_users(self, raw_users: dict | None,
+                   raw_auth: str | None = None) -> None:
+        """运行期原子替换内存中的多用户认证配置（仅影响新连接）。"""
+        parsed_users = _parse_users(raw_users)
+        parsed_auth = _parse_auth(raw_auth)
+        with self._lock:
+            self.users = parsed_users
+            self.auth = parsed_auth
+            if self.users is not None:
+                self.auth_user = next(iter(self.users))
+            else:
+                self.auth_user = self.auth[0] if self.auth else ""
+
     # ------------------------------------------------------------ 初始化
 
     def _init_db(self, path: str | None = None) -> None:

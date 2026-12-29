@@ -263,6 +263,145 @@ class DorisConsoleTests(unittest.TestCase):
             self.assertEqual(status, 200, result)
             self.assertEqual(result["data"]["rows"], [[9]])
 
+    def test_overview_is_read_only_and_returns_rich_metadata(self) -> None:
+        with ConsoleTestServer() as server:
+            db_path = os.path.join(server.tmp, "doris.db")
+            self.assertFalse(os.path.exists(db_path))
+            status, overview = server.api("GET", "/api/doris/overview")
+            self.assertEqual(status, 200, overview)
+            self.assertFalse(os.path.exists(db_path))
+            self.assertEqual(overview["data"]["databases"], ["information_schema"])
+
+            server.api("POST", "/api/doris/demo")
+            status, overview = server.api(
+                "GET", "/api/doris/overview", query={"database": "sqliteanything_demo"})
+            self.assertEqual(status, 200, overview)
+            data = overview["data"]
+            self.assertIn("databaseSummaries", data)
+            self.assertIn("keyModelCounts", data)
+            self.assertIsNotNone(data["totalRows"])
+            self.assertGreater(data["totalRows"], 0)
+            self.assertEqual(data["tables"][0]["rows"], 3)
+            self.assertIn("keyModel", data["tables"][0])
+
+            status, table = server.api(
+                "GET", "/api/doris/table",
+                query={"database": "sqliteanything_demo", "name": "demo_events"})
+            self.assertEqual(status, 200, table)
+            self.assertIn("createSql", table["data"])
+            self.assertTrue(table["data"]["createSql"])
+            self.assertIn("keyModel", table["data"])
+            self.assertIn("keyColumns", table["data"])
+
+            status, result = server.api(
+                "POST", "/api/doris/query",
+                body={"database": "sqliteanything_demo", "sql": "SELECT 1 AS ok"})
+            self.assertEqual(status, 200, result)
+            self.assertIn("elapsedMs", result["data"])
+
+    def test_create_database_table_and_catalog(self) -> None:
+        with ConsoleTestServer() as server:
+            # 1. 新建数据库与校验
+            status, res = server.api(
+                "POST", "/api/doris/databases", body={"name": "biz_dw"})
+            self.assertEqual(status, 200, res)
+            self.assertEqual(res["data"]["database"], "biz_dw")
+
+            status, dup = server.api(
+                "POST", "/api/doris/databases", body={"name": "biz_dw"})
+            self.assertEqual(dup["error"]["code"], "DorisError")
+            self.assertEqual(status, 409, dup)
+
+            status, bad = server.api(
+                "POST", "/api/doris/databases", body={"name": "information_schema"})
+            self.assertEqual(status, 400, bad)
+
+            # 2. 新建 UNIQUE KEY 表与校验
+            status, tbl = server.api(
+                "POST", "/api/doris/tables",
+                body={
+                    "database": "biz_dw",
+                    "name": "fact_orders",
+                    "keyModel": "UNIQUE",
+                    "columns": [
+                        {"name": "order_id", "type": "BIGINT", "isKey": True, "nullable": False},
+                        {"name": "amount", "type": "DECIMAL(18, 2)", "nullable": True, "default": "0"},
+                        {"name": "note", "type": "STRING", "nullable": True},
+                    ],
+                })
+            self.assertEqual(status, 200, tbl)
+            self.assertEqual(tbl["data"]["keyModel"], "UNIQUE")
+
+            status, bad_tbl = server.api(
+                "POST", "/api/doris/tables",
+                body={
+                    "database": "biz_dw",
+                    "name": "no_key",
+                    "keyModel": "DUPLICATE",
+                    "columns": [{"name": "id", "type": "INT", "isKey": False}],
+                })
+            self.assertEqual(status, 400, bad_tbl)
+
+            status, bad_type = server.api(
+                "POST", "/api/doris/tables",
+                body={
+                    "database": "biz_dw",
+                    "name": "inj_tbl",
+                    "keyModel": "DUPLICATE",
+                    "columns": [{"name": "id", "type": "INT; DROP TABLE fact_orders", "isKey": True}],
+                })
+            self.assertEqual(status, 400, bad_type)
+
+            status, overview = server.api(
+                "GET", "/api/doris/overview", query={"database": "biz_dw"})
+            self.assertEqual(status, 200, overview)
+            self.assertEqual(overview["data"]["keyModelCounts"], {"UNIQUE": 1})
+            self.assertEqual(overview["data"]["tables"][0]["name"], "fact_orders")
+
+            # 3. 外部目录创建/列表/脱敏/删除
+            status, cat = server.api(
+                "POST", "/api/doris/catalogs",
+                body={
+                    "name": "pg_demo",
+                    "jdbcUrl": "jdbc:postgresql://127.0.0.1:5432/etl_data",
+                    "user": "postgres",
+                    "password": "CATALOG_SECRET_VALUE",
+                    "driverClass": "org.postgresql.Driver",
+                })
+            self.assertEqual(status, 200, cat)
+            self.assertNotIn("CATALOG_SECRET_VALUE", json.dumps(cat))
+
+            status, cats = server.api("GET", "/api/doris/catalogs")
+            self.assertEqual(status, 200, cats)
+            self.assertNotIn("CATALOG_SECRET_VALUE", json.dumps(cats))
+            self.assertEqual(len(cats["data"]["catalogs"]), 1)
+            self.assertEqual(cats["data"]["catalogs"][0]["name"], "pg_demo")
+
+            status, dropped = server.api("DELETE", "/api/doris/catalogs/pg_demo")
+            self.assertEqual(status, 200, dropped)
+            status, cats = server.api("GET", "/api/doris/catalogs")
+            self.assertEqual(cats["data"]["catalogs"], [])
+
+    def test_overview_hides_auth_password(self) -> None:
+        with ConsoleTestServer() as server:
+            svc = mock.Mock(port=9030, options={"auth": "doris_admin:SUPER_SECRET_PW"})
+            project = mock.Mock(data=server.tmp)
+            project.service.return_value = svc
+            supervisor = mock.Mock()
+            supervisor.snapshot.return_value = {
+                "project": {"data": server.tmp},
+                "services": [{"name": "doris", "port": 9030, "running": True}],
+            }
+            supervisor.active_project.return_value = project
+            supervisor.get_middleware.return_value = None
+            server.middleware.supervisor = supervisor
+
+            status, overview = server.api("GET", "/api/doris/overview")
+            self.assertEqual(status, 200, overview)
+            self.assertNotIn("SUPER_SECRET_PW", json.dumps(overview))
+            self.assertTrue(overview["data"]["authEnabled"])
+            self.assertEqual(overview["data"]["authUser"], "doris_admin")
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

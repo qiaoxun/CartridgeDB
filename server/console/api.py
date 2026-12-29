@@ -219,14 +219,21 @@ def _overview(middleware) -> dict:
         port = info["port"] if info is not None else ports.get(name)
         running = info["running"] if info is not None else (
             _port_running(port) if port else False)
+        if info is not None and info.get("dataFile") is not None:
+            data_file = info["dataFile"]
+            data_size = info.get("dataSize") or 0
+            exists = data_size > 0 or os.path.exists(path)
+        else:
+            data_file = os.path.basename(path)
+            data_size = os.path.getsize(path) if exists else 0
         item = {
             "name": name,
             "label": label,
             "kind": kind,
             "port": port,
             "running": running,
-            "dataFile": os.path.basename(path),
-            "dataSize": os.path.getsize(path) if exists else 0,
+            "dataFile": data_file,
+            "dataSize": data_size,
             "hasData": exists,
             "console": name in CONSOLE_NAMES,
         }

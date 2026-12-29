@@ -132,6 +132,25 @@ def _file_size(path: str) -> int:
         return 0
 
 
+def _data_file_info(data_dir: str, name: str, service=None) -> tuple[str, int]:
+    """返回服务在概览/监控页展示的 ``(dataFile, dataSize)``。"""
+    if name == "pgwire" and service is not None:
+        raw_dbs = service.options.get("databases")
+        if raw_dbs:
+            pg_dir = os.path.join(data_dir, "pgwire")
+            total = 0
+            if os.path.isdir(pg_dir):
+                try:
+                    for filename in os.listdir(pg_dir):
+                        if filename.endswith(".db") or filename.endswith(".db-wal"):
+                            total += _file_size(os.path.join(pg_dir, filename))
+                except OSError:
+                    pass
+            return "pgwire/*.db", total
+    path = os.path.join(data_dir, DATA_FILES.get(name, f"{name}.db"))
+    return os.path.basename(path), _file_size(path)
+
+
 def _validate_port(value) -> int:
     if isinstance(value, bool):
         raise ServiceError("端口必须是 1-65535 的整数")
@@ -174,6 +193,17 @@ class Supervisor:
 
     def active_data_dir(self) -> str:
         return self.active_project().data
+
+    def get_middleware(self, name: str):
+        """返回当前活跃项目中正在运行的中间件实例（未运行则为 None）。"""
+        with self._lock:
+            runtime = self._projects.get(self._active)
+            return runtime.middleware.get(name) if runtime is not None else None
+
+    def save_config(self) -> None:
+        """把内存中的配置原子写回 ``config.jsonc``。"""
+        with self._lock:
+            self._save()
 
     def _runtime(self, project_id: str | None = None) -> ProjectRuntime:
         pid = project_id or self._active
@@ -227,11 +257,7 @@ class Supervisor:
         service = project.service(name)
         port = int(server.port) if running else int(
             service.port if service is not None else DEFAULT_PORTS[name])
-        path = os.path.join(project.data, DATA_FILES.get(name, f"{name}.db"))
-        try:
-            size = os.path.getsize(path) if os.path.exists(path) else 0
-        except OSError:
-            size = 0
+        data_file, size = _data_file_info(project.data, name, service)
         return {
             "name": name,
             "label": spec["label"],
@@ -243,7 +269,7 @@ class Supervisor:
             "autoStart": bool(service.enabled) if service is not None else False,
             "managed": False,
             "console": name in CONSOLE_NAMES,
-            "dataFile": os.path.basename(path),
+            "dataFile": data_file,
             "dataSize": size,
             "since": runtime.since.get(name) if running else None,
             "error": runtime.errors.get(name),
@@ -299,8 +325,7 @@ class Supervisor:
                 server = runtime.servers.get(name)
                 middleware = runtime.middleware.get(name)
                 service = project.service(name)
-                path = os.path.join(project.data, DATA_FILES.get(name, f"{name}.db"))
-                data_size = _file_size(path)
+                _, data_size = _data_file_info(project.data, name, service)
                 item = {
                     "name": name,
                     "label": spec["label"],
