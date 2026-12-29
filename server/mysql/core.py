@@ -122,6 +122,12 @@ class MySQLMiddleware(Middleware):
             connection_id = next(self._ids)
         return MySQLHandler(self, sock, addr, connection_id)
 
+    def sync_auth(self, raw_auth) -> None:
+        """运行期原子替换内存中的单用户认证配置（仅影响新连接）。"""
+        parsed = _parse_auth(raw_auth)
+        with self._lock:
+            self.auth = parsed
+
     def close(self) -> None:
         pass
 
