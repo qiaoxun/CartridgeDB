@@ -1,5 +1,6 @@
 // UI 小工具：转义、格式化、弹窗、抽屉、Toast。无第三方依赖。
 import { icon } from "./icons.js";
+import { intlLocale, t } from "./i18n.js";
 
 export function esc(value) {
   return String(value ?? "")
@@ -21,7 +22,7 @@ export function formatBytes(value) {
 }
 
 export function formatNumber(value) {
-  return new Intl.NumberFormat("zh-CN").format(Number(value) || 0);
+  return new Intl.NumberFormat(intlLocale()).format(Number(value) || 0);
 }
 
 export function formatDate(epochSeconds) {
@@ -45,11 +46,11 @@ export function formatIso(text) {
 export function formatRelative(epochSeconds) {
   if (!epochSeconds) return "—";
   const seconds = Math.max(0, Date.now() / 1000 - Number(epochSeconds));
-  if (seconds < 10) return "刚刚";
-  if (seconds < 60) return `${Math.floor(seconds)} 秒前`;
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
-  if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
-  return `${Math.floor(seconds / 86400)} 天前`;
+  if (seconds < 10) return t("ui.justNow");
+  if (seconds < 60) return t("ui.secondsAgo", { n: Math.floor(seconds) });
+  if (seconds < 3600) return t("ui.minutesAgo", { n: Math.floor(seconds / 60) });
+  if (seconds < 86400) return t("ui.hoursAgo", { n: Math.floor(seconds / 3600) });
+  return t("ui.daysAgo", { n: Math.floor(seconds / 86400) });
 }
 
 export function formatMs(value) {
@@ -150,7 +151,7 @@ export function openModal({ title, body = "", footer = "", wide = false, slim = 
     <div class="modal ${wide ? "wide" : ""} ${slim ? "slim" : ""}" role="dialog" aria-modal="true">
       <div class="modal-head">
         <h2 class="modal-title">${esc(title || "")}</h2>
-        <button class="icon-btn" data-close aria-label="关闭">${icon("x", 18)}</button>
+        <button class="icon-btn" data-close aria-label="${esc(t("common.close"))}">${icon("x", 18)}</button>
       </div>
       <div class="modal-body"></div>
       ${footer ? `<div class="modal-foot">${footer}</div>` : ""}
@@ -181,12 +182,15 @@ export function openModal({ title, body = "", footer = "", wide = false, slim = 
 }
 
 export function confirmDialog({
-  title = "确认操作",
+  title,
   message = "",
-  confirmText = "确认",
-  cancelText = "取消",
+  confirmText,
+  cancelText,
   danger = false,
 } = {}) {
+  const resolvedTitle = title ?? t("ui.confirmTitle");
+  const resolvedConfirm = confirmText ?? t("common.confirm");
+  const resolvedCancel = cancelText ?? t("common.cancel");
   return new Promise((resolve) => {
     let settled = false;
     const finish = (value) => {
@@ -196,11 +200,11 @@ export function confirmDialog({
       resolve(value);
     };
     const modal = openModal({
-      title,
+      title: resolvedTitle,
       slim: true,
       body: `<p class="soft" style="margin:0;font-size:13.5px;line-height:1.7">${esc(message)}</p>`,
-      footer: `<button class="btn" data-cancel>${esc(cancelText)}</button>
-               <button class="btn ${danger ? "btn-danger" : "btn-primary"}" data-confirm>${esc(confirmText)}</button>`,
+      footer: `<button class="btn" data-cancel>${esc(resolvedCancel)}</button>
+               <button class="btn ${danger ? "btn-danger" : "btn-primary"}" data-confirm>${esc(resolvedConfirm)}</button>`,
       onMount: (m) => {
         m.footer.querySelector("[data-cancel]").addEventListener("click", () => finish(false));
         m.footer.querySelector("[data-confirm]").addEventListener("click", () => finish(true));
@@ -223,7 +227,7 @@ export function openDrawer({ title, subtitle = "", body = "", footer = "", onMou
         <h2 class="modal-title" style="font-size:15px">${esc(title || "")}</h2>
         ${subtitle ? `<div class="muted" style="font-size:12px;margin-top:3px">${esc(subtitle)}</div>` : ""}
       </div>
-      <button class="icon-btn" data-close aria-label="关闭">${icon("x", 18)}</button>
+      <button class="icon-btn" data-close aria-label="${esc(t("common.close"))}">${icon("x", 18)}</button>
     </div>
     <div class="drawer-body"></div>
     ${footer ? `<div class="drawer-foot">${footer}</div>` : ""}`;
@@ -251,27 +255,27 @@ export function openDrawer({ title, subtitle = "", body = "", footer = "", onMou
 export function emptyState({ iconName = "database", title, text, action = "" } = {}) {
   return `<div class="empty">
     <div class="empty-icon">${icon(iconName, 24)}</div>
-    <h3>${esc(title || "暂无数据")}</h3>
+    <h3>${esc(title || t("ui.noData"))}</h3>
     ${text ? `<p>${esc(text)}</p>` : ""}
     ${action}
   </div>`;
 }
 
-export function spinner(text = "加载中…") {
-  return `<div class="loading-line"><span class="spinner"></span> ${esc(text)}</div>`;
+export function spinner(text) {
+  return `<div class="loading-line"><span class="spinner"></span> ${esc(text ?? t("common.loading"))}</div>`;
 }
 
 export function statusBadge(running, label) {
   return `<span class="badge ${running ? "success" : "outline"}">`
-    + `<span class="dot ${running ? "up" : "down"}"></span>${esc(label || (running ? "在线" : "离线"))}</span>`;
+    + `<span class="dot ${running ? "up" : "down"}"></span>${esc(label || (running ? t("ui.online") : t("ui.offline")))}</span>`;
 }
 
-export function setBusy(button, busy, text = "处理中…") {
+export function setBusy(button, busy, text) {
   if (!button) return;
   if (busy) {
     button.dataset.original = button.innerHTML;
     button.disabled = true;
-    button.innerHTML = `<span class="spinner"></span>${esc(text)}`;
+    button.innerHTML = `<span class="spinner"></span>${esc(text ?? t("ui.processing"))}`;
   } else {
     button.disabled = false;
     if (button.dataset.original) button.innerHTML = button.dataset.original;

@@ -1,5 +1,6 @@
-// CartridgeDB Web Console 外壳：侧栏、路由、主题、刷新。
+// CartridgeDB Web Console 外壳：侧栏、路由、主题、语言、刷新。
 import { api } from "./api.js";
+import { LOCALES, getLocale, initI18n, setLocale, t } from "./i18n.js";
 import { icon } from "./icons.js";
 import { esc, openModal, showError, toast } from "./ui.js";
 import * as overviewPage from "../overview/index.js";
@@ -20,9 +21,9 @@ import * as completenessPage from "../completeness/index.js";
 import * as settingsPage from "../settings/index.js";
 
 const NAV = [
-  { section: "overview", label: "概览", icon: "layout-dashboard", page: overviewPage, group: "workbench" },
-  { section: "performance", label: "性能监控", icon: "activity", page: performancePage, group: "workbench" },
-  { section: "settings", label: "设置", icon: "settings", page: settingsPage, group: "workbench" },
+  { section: "overview", labelKey: "shell.nav.overview", icon: "layout-dashboard", page: overviewPage, group: "workbench" },
+  { section: "performance", labelKey: "shell.nav.performance", icon: "activity", page: performancePage, group: "workbench" },
+  { section: "settings", labelKey: "shell.nav.settings", icon: "settings", page: settingsPage, group: "workbench" },
   { section: "mysql57", label: "MySQL 5.7", icon: "server", page: mysqlPage, category: "relational" },
   { section: "mysql80", label: "MySQL 8.0", icon: "server", page: mysqlPage, category: "relational" },
   { section: "doris", label: "Apache Doris", icon: "database", page: dorisPage, category: "relational" },
@@ -36,20 +37,19 @@ const NAV = [
   { section: "mqtt", label: "MQTT", icon: "radio", page: mqttPage, category: "messaging" },
   { section: "s3", label: "MinIO", icon: "hard-drive", page: s3Page, category: "storage" },
   { section: "nacos", label: "Nacos", icon: "network", page: nacosPage, category: "governance" },
-  { section: "completeness", label: "能力覆盖", icon: "shield-check", page: completenessPage, group: "workbench" },
+  { section: "completeness", labelKey: "shell.nav.completeness", icon: "shield-check", page: completenessPage, group: "workbench" },
 ];
 
 //: 侧栏的中间件分类（顺序即展示顺序）
 const CATEGORIES = [
-  { id: "relational", title: "关系型" },
-  { id: "nonrelational", title: "非关系型" },
-  { id: "vector", title: "向量库" },
-  { id: "search", title: "搜索" },
-  { id: "messaging", title: "消息通信" },
-  { id: "storage", title: "对象存储" },
-  { id: "governance", title: "服务治理" },
+  { id: "relational", titleKey: "shell.cat.relational" },
+  { id: "nonrelational", titleKey: "shell.cat.nonrelational" },
+  { id: "vector", titleKey: "shell.cat.vector" },
+  { id: "search", titleKey: "shell.cat.search" },
+  { id: "messaging", titleKey: "shell.cat.messaging" },
+  { id: "storage", titleKey: "shell.cat.storage" },
+  { id: "governance", titleKey: "shell.cat.governance" },
 ];
-
 
 const state = {
   route: null,
@@ -57,6 +57,10 @@ const state = {
   overview: null,
   refreshing: false,
 };
+
+function navLabel(item) {
+  return item.labelKey ? t(item.labelKey) : item.label;
+}
 
 // ---------------------------------------------------------------- 路由
 
@@ -88,10 +92,11 @@ function setTitle(title, subtitle = "") {
 // ---------------------------------------------------------------- 外壳
 
 function shellHTML() {
+  const currentLang = getLocale();
   const navItem = (item, active) => `
     <a class="nav-item ${active ? "active" : ""}" href="#/${item.section}" data-nav="${item.section}">
       <span class="nav-icon">${icon(item.icon, 17)}</span>
-      <span class="nav-label">${esc(item.label)}</span>
+      <span class="nav-label">${esc(navLabel(item))}</span>
     </a>`;
   return `
   <aside class="sidebar" id="sidebar">
@@ -100,42 +105,80 @@ function shellHTML() {
         <div class="brand-mark">${icon("database", 24)}</div>
         <div class="brand-text">
           <div class="brand-name">CartridgeDB</div>
-          <div class="brand-sub" id="brand-sub">单文件 · 多中间件</div>
+          <div class="brand-sub" id="brand-sub">${esc(t("shell.brandSub"))}</div>
         </div>
       </div>
       <nav class="nav">
         <div class="nav-section">
-          <div class="nav-section-title">工作台</div>
+          <div class="nav-section-title" data-i18n-cat="workbench">${esc(t("shell.cat.workbench"))}</div>
           ${NAV.filter((item) => item.group === "workbench").map((item) => navItem(item, false)).join("")}
         </div>
         ${CATEGORIES.map((category) => `
         <div class="nav-section">
-          <div class="nav-section-title">${category.title}</div>
+          <div class="nav-section-title" data-i18n-cat="${category.id}">${esc(t(category.titleKey))}</div>
           ${NAV.filter((item) => item.category === category.id).map((item) => navItem(item, false)).join("")}
         </div>`).join("")}
       </nav>
       <div class="sidebar-footer">
-        <div class="sidebar-footer-row"><span class="dot up"></span><span>本地运行 · 离线可用</span></div>
-        <div>纯标准库 · 单文件 SQLite</div>
+        <div class="sidebar-footer-row"><span class="dot up"></span><span id="footer-local">${esc(t("shell.footerLocal"))}</span></div>
+        <div id="footer-stack">${esc(t("shell.footerStack"))}</div>
       </div>
     </div>
   </aside>
   <div class="main">
     <header class="topbar">
-      <button class="icon-btn menu-toggle" id="menu-toggle" aria-label="收起或展开侧栏" title="收起 / 展开侧栏">${icon("menu", 18)}</button>
+      <button class="icon-btn menu-toggle" id="menu-toggle" aria-label="${esc(t("shell.toggleSidebarAria"))}" title="${esc(t("shell.toggleSidebar"))}">${icon("menu", 18)}</button>
       <div class="topbar-left">
-        <div class="topbar-title" id="topbar-title">概览</div>
+        <div class="topbar-title" id="topbar-title">${esc(t("shell.nav.overview"))}</div>
       </div>
       <div class="topbar-actions">
-        <select class="select project-select" id="project-switch" title="切换项目"></select>
-        <button class="icon-btn" id="btn-refresh" title="刷新当前页面">${icon("refresh-cw", 17)}</button>
-        <button class="icon-btn" id="btn-theme" title="切换深浅色">${icon("moon", 17)}</button>
-        <button class="icon-btn" id="btn-help" title="关于与快捷键">${icon("circle-help", 17)}</button>
+        <select class="select project-select" id="project-switch" title="${esc(t("shell.switchProject"))}"></select>
+        <select class="select lang-select" id="lang-switch" aria-label="${esc(t("shell.switchLang"))}" title="${esc(t("shell.switchLang"))}">
+          ${LOCALES.map((loc) => `<option value="${esc(loc.code)}" ${loc.code === currentLang ? "selected" : ""}>${esc(loc.label)}</option>`).join("")}
+        </select>
+        <button class="icon-btn" id="btn-refresh" title="${esc(t("shell.refresh"))}">${icon("refresh-cw", 17)}</button>
+        <button class="icon-btn" id="btn-theme" title="${esc(t("shell.toggleTheme"))}">${icon("moon", 17)}</button>
+        <button class="icon-btn" id="btn-help" title="${esc(t("shell.help"))}">${icon("circle-help", 17)}</button>
       </div>
     </header>
     <div class="content" id="view"></div>
   </div>
   <div id="toasts"></div>`;
+}
+
+function updateShellText() {
+  const workbench = document.querySelector('[data-i18n-cat="workbench"]');
+  if (workbench) workbench.textContent = t("shell.cat.workbench");
+  for (const category of CATEGORIES) {
+    const node = document.querySelector(`[data-i18n-cat="${category.id}"]`);
+    if (node) node.textContent = t(category.titleKey);
+  }
+  for (const item of NAV) {
+    if (!item.labelKey) continue;
+    const label = document.querySelector(`[data-nav="${item.section}"] .nav-label`);
+    if (label) label.textContent = navLabel(item);
+  }
+  const footerLocal = document.getElementById("footer-local");
+  if (footerLocal) footerLocal.textContent = t("shell.footerLocal");
+  const footerStack = document.getElementById("footer-stack");
+  if (footerStack) footerStack.textContent = t("shell.footerStack");
+  const menu = document.getElementById("menu-toggle");
+  if (menu) menu.setAttribute("aria-label", t("shell.toggleSidebarAria"));
+  const langSelect = document.getElementById("lang-switch");
+  if (langSelect) {
+    langSelect.value = getLocale();
+    langSelect.title = t("shell.switchLang");
+    langSelect.setAttribute("aria-label", t("shell.switchLang"));
+  }
+  const refresh = document.getElementById("btn-refresh");
+  if (refresh) refresh.title = t("shell.refresh");
+  const theme = document.getElementById("btn-theme");
+  if (theme) theme.title = t("shell.toggleTheme");
+  const help = document.getElementById("btn-help");
+  if (help) help.title = t("shell.help");
+  updateSidebarToggle();
+  updateSidebarStatus(state.overview);
+  renderProjectSwitch();
 }
 
 function applyTheme(theme) {
@@ -158,14 +201,17 @@ function updateNav(section) {
   });
 }
 
-function updateSidebarStatus(overview) {  if (!overview || !overview.middleware) return;
+function updateSidebarStatus(overview) {
   const brandSub = document.getElementById("brand-sub");
-  if (brandSub) {
-    const project = overview.project && overview.project.name;
-    brandSub.textContent = project
-      ? `${project} · ${overview.middleware.length} 个中间件`
-      : `单文件 · ${overview.middleware.length} 个中间件`;
+  if (!brandSub) return;
+  if (!overview || !overview.middleware) {
+    brandSub.textContent = t("shell.brandSub");
+    return;
   }
+  const project = overview.project && overview.project.name;
+  brandSub.textContent = project
+    ? t("shell.brandSubProject", { project, count: overview.middleware.length })
+    : t("shell.brandSubCount", { count: overview.middleware.length });
 }
 
 // ---------------------------------------------------------------- 侧栏折叠
@@ -178,7 +224,9 @@ function updateSidebarToggle() {
   const menu = document.getElementById("menu-toggle");
   if (menu) {
     const collapsed = document.body.classList.contains("sidebar-collapsed");
-    menu.title = isMobile() ? "打开导航" : (collapsed ? "展开侧栏" : "收起侧栏");
+    menu.title = isMobile()
+      ? t("shell.openNav")
+      : (collapsed ? t("shell.expandSidebar") : t("shell.collapseSidebar"));
   }
 }
 
@@ -217,7 +265,7 @@ function renderProjectSwitch() {
     <option value="${esc(project.id)}" ${project.id === active ? "selected" : ""}>
       ${esc(project.name)}
     </option>`).join("");
-  select.title = `当前项目：${active}（切换只影响控制台读写的数据）`;
+  select.title = t("shell.projectTitle", { id: active });
 }
 
 async function switchProject(projectId) {
@@ -231,7 +279,7 @@ async function switchProject(projectId) {
     await renderCurrent();
     const name = state.overview && state.overview.project
       ? state.overview.project.name : projectId;
-    toast(`已切换到项目 ${name}`, "success");
+    toast(t("shell.switchedProject", { name }), "success");
   } catch (error) {
     showError(error);
     renderProjectSwitch();
@@ -253,22 +301,22 @@ function renderServiceDown(view, section, error = {}) {
   const label = error.label || meta.label || section;
   const port = error.port ?? meta.port ?? "";
   const entry = NAV.find((item) => item.section === section);
-  const title = entry ? entry.label : label;
-  setTitle(title, "服务未启动");
+  const title = entry ? navLabel(entry) : label;
+  setTitle(title, t("shell.serviceDownSub"));
   view.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">${esc(title)}</h1>
-        <p class="page-sub">服务未启动 · 控制台不绕过服务直接读写数据文件</p></div>
-      <div class="actions"><a class="btn" href="#/settings">${icon("settings", 16)} 服务与端口</a></div>
+        <p class="page-sub">${esc(t("shell.serviceDownDesc"))}</p></div>
+      <div class="actions"><a class="btn" href="#/settings">${icon("settings", 16)} ${esc(t("shell.servicesAndPorts"))}</a></div>
     </div>
     <div class="card">
       <div class="empty">
         <div class="empty-icon">${icon("unplug", 26)}</div>
-        <h3>${esc(label)} 服务未启动</h3>
-        <p>端口 ${esc(String(port))} 当前没有监听，所以这里不读取也不写入 ${esc(label)} 的数据。</p>
+        <h3>${esc(t("shell.serviceDownHeading", { label }))}</h3>
+        <p>${esc(t("shell.serviceDownBody", { port: String(port), label }))}</p>
         <div class="actions" style="justify-content:center">
-          <button class="btn btn-primary" data-start-service>${icon("play", 16)} 启动 ${esc(label)}</button>
-          <a class="btn" href="#/settings">打开设置</a>
+          <button class="btn btn-primary" data-start-service>${icon("play", 16)} ${esc(t("shell.startService", { label }))}</button>
+          <a class="btn" href="#/settings">${esc(t("shell.openSettings"))}</a>
         </div>
       </div>
     </div>`;
@@ -277,10 +325,10 @@ function renderServiceDown(view, section, error = {}) {
     button.addEventListener("click", async () => {
       const original = button.innerHTML;
       button.disabled = true;
-      button.innerHTML = `<span class="spinner"></span> 启动中…`;
+      button.innerHTML = `<span class="spinner"></span> ${esc(t("shell.starting"))}`;
       try {
         await api.post(`/api/services/${encodeURIComponent(section)}/start`);
-        toast(`${label} 已启动`, "success");
+        toast(t("shell.serviceStarted", { label }), "success");
         state.overview = await loadOverview();
         await renderCurrent();
       } catch (err) {
@@ -299,8 +347,8 @@ async function renderCurrent() {
   if (!view) return;
   updateNav(route.section);
   const entry = NAV.find((item) => item.section === route.section) || NAV[0];
-  setTitle(entry.label);
-  view.innerHTML = `<div class="loading-line"><span class="spinner"></span> 加载中…</div>`;
+  setTitle(navLabel(entry));
+  view.innerHTML = `<div class="loading-line"><span class="spinner"></span> ${esc(t("common.loading"))}</div>`;
   state.page = null;
   const ctx = {
     route,
@@ -321,9 +369,9 @@ async function renderCurrent() {
     showError(error);
     view.innerHTML = `<div class="card"><div class="empty">
       <div class="empty-icon">${icon("circle-alert", 24)}</div>
-      <h3>页面加载失败</h3>
+      <h3>${esc(t("shell.loadFailed"))}</h3>
       <p>${esc(error.message || String(error))}</p>
-      <button class="btn" id="error-retry">${icon("rotate-ccw", 16)} 重试</button>
+      <button class="btn" id="error-retry">${icon("rotate-ccw", 16)} ${esc(t("common.retry"))}</button>
     </div></div>`;
     const retry = document.getElementById("error-retry");
     if (retry) retry.addEventListener("click", renderCurrent);
@@ -358,42 +406,30 @@ function refreshCurrent() {
 // ---------------------------------------------------------------- 帮助
 
 function showHelp() {
+  const items = [
+    "overview", "performance", "settings", "redis", "mongo", "es", "neo4j",
+    "pgwire", "vector", "s3", "kafka", "mqtt", "nacos", "completeness",
+  ];
   openModal({
-    title: "关于 CartridgeDB 控制台",
+    title: t("shell.helpModal.title"),
     body: `
       <div class="soft" style="font-size:13px;line-height:1.75">
-        <p style="margin-top:0">这是 CartridgeDB 的本地 Web 控制台：直接读写当前项目的
-        <code class="mono">data/</code> 下 SQLite 文件，不经过业务协议端口。顶部切换项目；
-        「设置」里可以启停服务、改端口、新建项目，改动写回 <code class="mono">config.jsonc</code>。</p>
-        <p><b>当前可用的控制台</b></p>
+        <p style="margin-top:0">${t("shell.helpModal.intro")}</p>
+        <p><b>${esc(t("shell.helpModal.listHeading"))}</b></p>
         <ul style="margin:6px 0 0;padding-left:20px">
-          <li>概览：当前项目、在线中间件、端口与数据规模</li>
-          <li>性能监控：进程与各中间件的连接数、请求速率、运行时长、数据文件</li>
-          <li>设置：项目、服务启停/端口、监听地址、数据目录与日志（写回 config.jsonc）</li>
-          <li>Redis：逻辑库、键空间、类型化值、TTL</li>
-          <li>MongoDB：库/集合、文档 JSON 查询与增删改</li>
-          <li>Elasticsearch：索引、文档分页、q 检索与 DSL</li>
-          <li>Neo4j：节点/关系、图谱视图、Cypher 查询</li>
-          <li>PostgreSQL：表结构、数据预览、只读 SQL 试跑</li>
-          <li>Qdrant：集合、点、相似度检索</li>
-          <li>对象存储：桶、对象上传/下载/预览、目录、批量删除</li>
-          <li>Kafka：topic、分区 offset、消息读取/生产</li>
-          <li>MQTT：保留消息、会话订阅、发布测试消息</li>
-          <li>注册配置：服务、实例、心跳、配置、历史版本、命名空间</li>
-          <li>能力覆盖：各中间件的实现完整度与真实环境对比登记</li>
+          ${items.map((key) => `<li>${esc(t(`shell.helpModal.items.${key}`))}</li>`).join("")}
         </ul>
-        <p>每个中间件控制台右上角都有「载入示例 / 清空示例」：示例数据命名固定，
-        清理时不会动你自己创建的数据，适合快速体验控制台交互。</p>
-        <p style="margin-bottom:0"><b>安全提示</b>：控制台没有登录鉴权，默认只监听
-        <code class="mono">127.0.0.1</code>，请勿暴露到公网。</p>
+        <p>${esc(t("shell.helpModal.demoNote"))}</p>
+        <p style="margin-bottom:0"><b>${esc(t("shell.helpModal.securityLabel"))}</b>${t("shell.helpModal.securityNote")}</p>
       </div>`,
-    footer: `<button class="btn btn-primary" data-close>知道了</button>`,
+    footer: `<button class="btn btn-primary" data-close>${esc(t("shell.helpModal.gotIt"))}</button>`,
   });
 }
 
 // ---------------------------------------------------------------- 启动
 
 function boot() {
+  initI18n();
   const app = document.getElementById("app");
   app.innerHTML = shellHTML();
   initTheme();
@@ -407,6 +443,11 @@ function boot() {
   document.getElementById("btn-help").addEventListener("click", showHelp);
   document.getElementById("project-switch").addEventListener("change", (event) => {
     switchProject(event.target.value);
+  });
+  document.getElementById("lang-switch").addEventListener("change", (event) => {
+    setLocale(event.target.value);
+    updateShellText();
+    renderCurrent();
   });
   document.getElementById("menu-toggle").addEventListener("click", toggleSidebar);
   document.querySelectorAll("[data-nav]").forEach((node) => {

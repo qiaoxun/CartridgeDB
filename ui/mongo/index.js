@@ -1,5 +1,6 @@
 // MongoDB 控制台：库/集合、文档查询与 JSON 增删改。
 import { api, qs } from "../assets/api.js";
+import { t } from "../assets/i18n.js";
 import { icon } from "../assets/icons.js";
 import { bindDemo, demoButtons } from "../assets/demo.js";
 import {
@@ -38,51 +39,51 @@ async function loadCollections() {
 function drawFrame() {
   const root = state.root;
   const dbOptions = state.databases.map((item) =>
-    `<option value="${esc(item.name)}" ${item.name === state.db ? "selected" : ""}>${esc(item.name)}${item.empty ? "（空）" : ""}</option>`).join("");
+    `<option value="${esc(item.name)}" ${item.name === state.db ? "selected" : ""}>${esc(item.name)}${item.empty ? t("mongo.emptySuffix") : ""}</option>`).join("");
   root.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">MongoDB</h1>
-        <p class="page-sub">库 / 集合 / 文档 · 直接读写 data/mongodb.db</p></div>
+        <p class="page-sub">${esc(t("mongo.sub"))}</p></div>
       <div class="actions">
         <select class="select" id="mongo-db" style="min-width:150px">${dbOptions}</select>
         ${demoButtons()}
-        <button class="btn" data-refresh>${icon("refresh-cw", 16)} 刷新</button>
-        <button class="btn" data-new-collection>${icon("folder-plus", 16)} 新建集合</button>
-        <button class="btn btn-primary" data-new-doc>${icon("plus", 16)} 新建文档</button>
+        <button class="btn" data-refresh>${icon("refresh-cw", 16)} ${esc(t("common.refresh"))}</button>
+        <button class="btn" data-new-collection>${icon("folder-plus", 16)} ${esc(t("mongo.newCollection"))}</button>
+        <button class="btn btn-primary" data-new-doc>${icon("plus", 16)} ${esc(t("mongo.newDoc"))}</button>
       </div>
     </div>
     <div class="stat-grid">
-      <div class="stat"><div class="stat-top"><span class="stat-label">数据库</span><span class="stat-icon">${icon("database", 17)}</span></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("mongo.statDbs"))}</span><span class="stat-icon">${icon("database", 17)}</span></div>
         <div class="stat-value">${state.databases.length}</div><div class="stat-hint">${esc(state.db)}</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">集合</span><span class="stat-icon">${icon("layers", 17)}</span></div>
-        <div class="stat-value" id="mongo-collections">${state.collections.length}</div><div class="stat-hint">当前库</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">文档</span><span class="stat-icon">${icon("file-text", 17)}</span></div>
-        <div class="stat-value" id="mongo-docs">—</div><div class="stat-hint">当前集合</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">数据文件</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
-        <div class="stat-value" style="font-size:18px">mongodb.db</div><div class="stat-hint">WAL 单文件</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("mongo.statCollections"))}</span><span class="stat-icon">${icon("layers", 17)}</span></div>
+        <div class="stat-value" id="mongo-collections">${state.collections.length}</div><div class="stat-hint">${esc(t("mongo.currentDb"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("mongo.statDocs"))}</span><span class="stat-icon">${icon("file-text", 17)}</span></div>
+        <div class="stat-value" id="mongo-docs">—</div><div class="stat-hint">${esc(t("mongo.currentCollection"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("common.dataFile"))}</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
+        <div class="stat-value" style="font-size:18px">mongodb.db</div><div class="stat-hint">${esc(t("common.walSingleFile"))}</div></div>
     </div>
     <div class="split stretch">
       <div class="card">
-        <div class="card-head"><h2 class="card-title">集合</h2>
-          <span class="card-meta">${state.collections.length} 个</span></div>
+        <div class="card-head"><h2 class="card-title">${esc(t("mongo.statCollections"))}</h2>
+          <span class="card-meta">${esc(t("common.countItems", { count: state.collections.length }))}</span></div>
         <div id="mongo-collection-list" class="list"></div>
       </div>
       <div class="card">
         <div class="card-head">
-          <div><h2 class="card-title">${esc(state.collection || "未选择集合")}</h2>
-            <p class="card-sub">filter 为 MongoDB 查询 JSON，例如 {"kind":"lepton"}</p></div>
+          <div><h2 class="card-title">${esc(state.collection || t("mongo.noCollectionSelected"))}</h2>
+            <p class="card-sub">${esc(t("mongo.filterSub"))}</p></div>
           <div class="actions">
-            <button class="btn btn-danger" data-drop-collection ${state.collection ? "" : "disabled"}>${icon("trash-2", 15)} 删除集合</button>
+            <button class="btn btn-danger" data-drop-collection ${state.collection ? "" : "disabled"}>${icon("trash-2", 15)} ${esc(t("mongo.dropCollection"))}</button>
           </div>
         </div>
         <div class="toolbar">
           <div class="search-box" style="max-width:none;flex:1">${icon("search", 15)}
             <input class="input mono" id="mongo-filter" value="${esc(state.filter)}" placeholder='{"kind":"lepton"}'></div>
-          <button class="btn" data-apply>${icon("play", 15)} 查询</button>
+          <button class="btn" data-apply>${icon("play", 15)} ${esc(t("common.query"))}</button>
         </div>
         <div class="table-wrap">
           <table class="table">
-            <thead><tr><th>_id</th><th>文档预览</th><th class="actions-cell">操作</th></tr></thead>
+            <thead><tr><th>_id</th><th>${esc(t("mongo.colPreview"))}</th><th class="actions-cell">${esc(t("common.actions"))}</th></tr></thead>
             <tbody id="mongo-rows"></tbody>
           </table>
         </div>
@@ -116,7 +117,7 @@ function drawCollectionList() {
       <span class="icon">${icon("file-text", 16)}</span>
       <span class="list-label">${esc(item.name)}</span>
       <span class="list-badge">${item.count}</span>
-    </button>`).join("") || `<div class="list-empty">没有集合</div>`;
+    </button>`).join("") || `<div class="list-empty">${esc(t("mongo.noCollections"))}</div>`;
   holder.querySelectorAll("[data-collection]").forEach((node) => {
     node.addEventListener("click", async () => {
       state.collection = node.dataset.collection;
@@ -135,10 +136,10 @@ async function loadDocuments() {
   if (!state.collection) {
     rows.innerHTML = "";
     if (pager) pager.innerHTML = "";
-    if (empty) empty.innerHTML = emptyState({ iconName: "layers", title: "先选择一个集合", text: "左侧列表选择集合，或新建一个。" });
+    if (empty) empty.innerHTML = emptyState({ iconName: "layers", title: t("mongo.selectCollTitle"), text: t("mongo.selectCollText") });
     return;
   }
-  rows.innerHTML = `<tr><td colspan="3">${spinner("查询文档…")}</td></tr>`;
+  rows.innerHTML = `<tr><td colspan="3">${spinner(t("mongo.loadingDocs"))}</td></tr>`;
   if (pager) pager.innerHTML = "";
   try {
     const data = await api.get(`/api/mongo/documents${qs({
@@ -159,8 +160,8 @@ async function loadDocuments() {
         <td class="mono" style="max-width:180px;overflow:hidden;text-overflow:ellipsis">${esc(JSON.stringify(doc._id))}</td>
         <td class="mono muted" style="max-width:560px;overflow:hidden;text-overflow:ellipsis">${esc(JSON.stringify(doc))}</td>
         <td class="actions-cell">
-          <button class="icon-btn" data-edit="${index}" title="编辑">${icon("pen-line", 16)}</button>
-          <button class="icon-btn danger" data-delete="${index}" title="删除">${icon("trash-2", 16)}</button>
+          <button class="icon-btn" data-edit="${index}" title="${esc(t("common.edit"))}">${icon("pen-line", 16)}</button>
+          <button class="icon-btn danger" data-delete="${index}" title="${esc(t("common.delete"))}">${icon("trash-2", 16)}</button>
         </td>
       </tr>`).join("");
     rows.querySelectorAll("[data-doc]").forEach((row) => {
@@ -176,8 +177,8 @@ async function loadDocuments() {
       node.addEventListener("click", (event) => { event.stopPropagation(); deleteDocument(state.documents[Number(node.dataset.delete)]); });
     });
     if (empty) empty.innerHTML = state.documents.length ? "" : emptyState({
-      iconName: "file-text", title: "没有文档",
-      text: state.filter === "{}" ? "集合还是空的，新建一条试试。" : "换个 filter，或新建一条。",
+      iconName: "file-text", title: t("mongo.emptyDocsTitle"),
+      text: state.filter === "{}" ? t("mongo.emptyDocsAll") : t("mongo.emptyDocsFiltered"),
     });
     drawPager(pages);
   } catch (error) {
@@ -192,15 +193,15 @@ function drawPager(pages) {
   const total = state.total;
   const page = state.page;
   pager.innerHTML = `
-    <div class="pager-info muted">共 ${formatNumber(total)} 条 · 第 ${page + 1} / ${pages} 页</div>
+    <div class="pager-info muted">${esc(t("common.pagerInfo", { total: formatNumber(total), page: page + 1, pages }))}</div>
     <div class="pager-actions">
-      <select class="select select-sm" id="mongo-page-size" title="每页条数">
-        ${PAGE_SIZES.map((size) => `<option value="${size}" ${state.pageSize === size ? "selected" : ""}>${size} 条/页</option>`).join("")}
+      <select class="select select-sm" id="mongo-page-size" title="${esc(t("common.pageSizeTitle"))}">
+        ${PAGE_SIZES.map((size) => `<option value="${size}" ${state.pageSize === size ? "selected" : ""}>${esc(t("common.perPage", { size }))}</option>`).join("")}
       </select>
-      <button class="btn btn-sm" data-page="first" ${page <= 0 ? "disabled" : ""} title="第一页">${icon("chevron-left", 14)}${icon("chevron-left", 14)}</button>
-      <button class="btn btn-sm" data-page="prev" ${page <= 0 ? "disabled" : ""}>${icon("chevron-left", 14)} 上一页</button>
-      <button class="btn btn-sm" data-page="next" ${page >= pages - 1 ? "disabled" : ""}>下一页 ${icon("chevron-right", 14)}</button>
-      <button class="btn btn-sm" data-page="last" ${page >= pages - 1 ? "disabled" : ""} title="最后一页">${icon("chevron-right", 14)}${icon("chevron-right", 14)}</button>
+      <button class="btn btn-sm" data-page="first" ${page <= 0 ? "disabled" : ""} title="${esc(t("common.firstPage"))}">${icon("chevron-left", 14)}${icon("chevron-left", 14)}</button>
+      <button class="btn btn-sm" data-page="prev" ${page <= 0 ? "disabled" : ""}>${icon("chevron-left", 14)} ${esc(t("common.prevPage"))}</button>
+      <button class="btn btn-sm" data-page="next" ${page >= pages - 1 ? "disabled" : ""}>${esc(t("common.nextPage"))} ${icon("chevron-right", 14)}</button>
+      <button class="btn btn-sm" data-page="last" ${page >= pages - 1 ? "disabled" : ""} title="${esc(t("common.lastPage"))}">${icon("chevron-right", 14)}${icon("chevron-right", 14)}</button>
     </div>`;
   pager.querySelectorAll("[data-page]").forEach((node) => {
     node.addEventListener("click", () => {
@@ -227,20 +228,20 @@ function showDocument(doc) {
     title: "_id " + JSON.stringify(doc._id),
     subtitle: `${state.db}.${state.collection}`,
     body: `<pre class="preview-box" style="margin:0;white-space:pre-wrap">${esc(JSON.stringify(doc, null, 2))}</pre>`,
-    footer: `<button class="btn btn-primary" data-close>关闭</button>`,
+    footer: `<button class="btn btn-primary" data-close>${esc(t("common.close"))}</button>`,
   });
 }
 
 function editDocument(doc) {
   const isEdit = Boolean(doc);
-  const text = doc ? JSON.stringify(doc, null, 2) : '{\n  "name": "电子", "kind": "lepton"\n}';
+  const text = doc ? JSON.stringify(doc, null, 2) : '{\n  "name": "electron", "kind": "lepton"\n}';
   const modal = openModal({
-    title: isEdit ? "编辑文档" : "新建文档",
+    title: isEdit ? t("mongo.editDoc") : t("mongo.newDoc"),
     wide: true,
-    body: `<div class="field"><label>文档 JSON${isEdit ? "（_id 不可修改）" : ""}</label>
+    body: `<div class="field"><label>${esc(isEdit ? t("mongo.docJsonEditLabel") : t("mongo.docJsonLabel"))}</label>
       <textarea class="textarea" id="mongo-doc" style="min-height:360px">${esc(text)}</textarea>
-      <div class="hint">支持 typedjson 标签，如 {"$oid":"..."} / {"$date":1700000000000}。</div></div>`,
-    footer: `<button class="btn" data-close>取消</button><button class="btn btn-primary" data-submit>${icon("save", 15)} 保存</button>`,
+      <div class="hint">${esc(t("mongo.typedJsonHint"))}</div></div>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button><button class="btn btn-primary" data-submit>${icon("save", 15)} ${esc(t("common.save"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-submit]").addEventListener("click", async () => {
         try {
@@ -250,7 +251,7 @@ function editDocument(doc) {
           } else {
             await api.post("/api/mongo/documents", { db: state.db, collection: state.collection, document: value });
           }
-          modal.close(); toast("已保存", "success"); await loadDocuments();
+          modal.close(); toast(t("common.saved"), "success"); await loadDocuments();
         } catch (error) { showError(error); }
       });
     },
@@ -258,18 +259,23 @@ function editDocument(doc) {
 }
 
 async function deleteDocument(doc) {
-  if (!await confirmDialog({ title: "删除文档", message: `删除 _id=${JSON.stringify(doc._id)}？`, confirmText: "删除", danger: true })) return;
+  if (!await confirmDialog({
+    title: t("mongo.deleteDocTitle"),
+    message: t("mongo.deleteDocConfirm", { id: JSON.stringify(doc._id) }),
+    confirmText: t("common.delete"),
+    danger: true,
+  })) return;
   try {
     await api.del("/api/mongo/documents", { db: state.db, collection: state.collection, id: doc._id });
-    toast("已删除", "success"); await loadDocuments();
+    toast(t("common.deleted"), "success"); await loadDocuments();
   } catch (error) { showError(error); }
 }
 
 function createCollection() {
   const modal = openModal({
-    title: "新建集合",
-    body: `<div class="field"><label>集合名</label><input class="input" id="mongo-new-coll" placeholder="particles"></div>`,
-    footer: `<button class="btn" data-close>取消</button><button class="btn btn-primary" data-submit>创建</button>`,
+    title: t("mongo.newCollection"),
+    body: `<div class="field"><label>${esc(t("mongo.collNameLabel"))}</label><input class="input" id="mongo-new-coll" placeholder="particles"></div>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button><button class="btn btn-primary" data-submit>${esc(t("common.create"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-submit]").addEventListener("click", async () => {
         try {
@@ -277,7 +283,7 @@ function createCollection() {
           await api.post("/api/mongo/collections", { db: state.db, name });
           modal.close(); state.collection = name; state.page = 0;
           await loadCollections(); drawFrame(); await loadDocuments();
-          toast("集合已创建", "success");
+          toast(t("mongo.collCreated"), "success");
         } catch (error) { showError(error); }
       });
     },
@@ -286,11 +292,16 @@ function createCollection() {
 
 async function dropCollection() {
   if (!state.collection) return;
-  if (!await confirmDialog({ title: "删除集合", message: `删除 ${state.db}.${state.collection} 及全部文档？`, confirmText: "删除", danger: true })) return;
+  if (!await confirmDialog({
+    title: t("mongo.dropCollection"),
+    message: t("mongo.dropCollConfirm", { db: state.db, collection: state.collection }),
+    confirmText: t("common.delete"),
+    danger: true,
+  })) return;
   try {
     await api.del(`/api/mongo/collections${qs({ db: state.db, collection: state.collection })}`);
     state.collection = ""; state.page = 0;
     await loadCollections(); drawFrame(); await loadDocuments();
-    toast("集合已删除", "success");
+    toast(t("mongo.collDeleted"), "success");
   } catch (error) { showError(error); }
 }

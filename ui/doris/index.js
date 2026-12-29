@@ -1,5 +1,6 @@
 // DorisCompat 控制台：逻辑数据库、表清单/键模型筛选、DDL/外部目录、数据预览与只读 SQL 查询。
 import { api, qs } from "../assets/api.js";
+import { t } from "../assets/i18n.js";
 import { icon } from "../assets/icons.js";
 import { bindDemo, demoButtons } from "../assets/demo.js";
 import {
@@ -53,7 +54,6 @@ export async function render(root, ctx) {
       throw error;
     }
   }
-  // 首次加载未选库时自动选中第一个用户库，避免首页空白
   if (!data.database) {
     const summaries = data.databaseSummaries || [];
     const preferred = summaries.find((db) => !db.system) || summaries[0];
@@ -72,7 +72,7 @@ export async function render(root, ctx) {
   return {
     refresh: () => render(root, ctx),
     title: "Apache Doris",
-    subtitle: `DorisCompat v1 · MySQL 协议 · ${(data.databases || []).length} 个数据库`,
+    subtitle: t("doris.subtitle", { count: (data.databases || []).length }),
   };
 }
 
@@ -127,8 +127,6 @@ function modelBadge(model) {
   return "";
 }
 
-// ---------------------------------------------------------------- 外框
-
 function drawFrame() {
   const root = state.root;
   const overview = state.overview || {};
@@ -145,14 +143,14 @@ function drawFrame() {
     .join(" · ");
   const totalRowsText = overview.totalRows == null ? "—" : formatNumber(overview.totalRows);
   const totalRowsHint = overview.countsSkipped
-    ? (isSystem ? "系统视图" : "大库/超时已跳过全表计数")
-    : "当前库";
+    ? (isSystem ? t("doris.systemView") : t("sql.countsSkipped"))
+    : t("sql.currentDb");
   const userDbCount = summaries.filter((db) => !db.system).length;
 
   const dbOptions = summaries.map((db) => {
-    const tag = db.system ? " · 系统" : "";
+    const tag = db.system ? t("doris.systemSuffix") : "";
     return `<option value="${esc(db.name)}" ${db.name === state.database ? "selected" : ""}>
-      ${esc(db.name)}（${db.tableCount} 张表）${tag}
+      ${esc(t("doris.dbOption", { name: db.name, tables: db.tableCount }))}${esc(tag)}
     </option>`;
   }).join("");
 
@@ -180,54 +178,54 @@ function drawFrame() {
   root.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">Apache Doris</h1>
-        <p class="page-sub">DorisCompat v1 · MySQL 协议 · Duplicate / Unique Key · 端口 ${esc(overview.port ?? 9030)}</p></div>
+        <p class="page-sub">${esc(t("doris.sub", { port: overview.port ?? 9030 }))}</p></div>
       <div class="actions">
         ${demoButtons()}
-        <button class="btn" data-refresh>${icon("refresh-cw", 16)} 刷新</button>
-        <button class="btn btn-primary" data-focus-sql>${icon("terminal", 16)} SQL 查询</button>
+        <button class="btn" data-refresh>${icon("refresh-cw", 16)} ${esc(t("common.refresh"))}</button>
+        <button class="btn btn-primary" data-focus-sql>${icon("terminal", 16)} ${esc(t("doris.sqlQuery"))}</button>
       </div>
     </div>
     <div class="card" style="margin-bottom:var(--gap)">
       <div class="card-body" style="padding:14px 18px">
         <div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
           <div class="field" style="min-width:240px;flex:0 1 320px">
-            <label for="doris-database">逻辑数据库</label>
+            <label for="doris-database">${esc(t("doris.logicalDb"))}</label>
             <select class="select" id="doris-database" data-database>${dbOptions}</select>
           </div>
           <div class="grow" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-height:var(--control-h)">
-            ${isSystem ? '<span class="badge">系统只读库</span>' : ""}
+            ${isSystem ? `<span class="badge">${esc(t("doris.systemReadonlyBadge"))}</span>` : ""}
             <span class="soft" style="font-size:12px">
               ${overview.authEnabled
-                ? `认证用户：<code class="mono">${esc(overview.authUser || "root")}</code>`
-                : "未配置密码认证"}
+                ? `${esc(t("mysql.authUser"))} <code class="mono">${esc(overview.authUser || "root")}</code>`
+                : esc(t("sql.noPasswordAuth"))}
             </span>
-            ${overview.databasesTruncated ? '<span class="badge warning">库清单已截断</span>' : ""}
+            ${overview.databasesTruncated ? `<span class="badge warning">${esc(t("doris.dbsTruncated"))}</span>` : ""}
           </div>
-          <button type="button" class="btn" data-new-db>${icon("plus", 15)} 新建数据库</button>
+          <button type="button" class="btn" data-new-db>${icon("plus", 15)} ${esc(t("sql.newDb"))}</button>
           <button type="button" class="btn" data-scroll-catalogs>
-            ${icon("plug", 15)} 外部目录 <span class="badge" style="margin-left:2px">${catalogs.length}</span>
+            ${icon("plug", 15)} ${esc(t("doris.extCatalogsShort"))} <span class="badge" style="margin-left:2px">${catalogs.length}</span>
           </button>
           <button type="button" class="btn" data-copy-mysql title="${esc(mysqlCommand(overview))}">
-            ${icon("copy", 15)} 复制 mysql
+            ${icon("copy", 15)} ${esc(t("sql.copyMysql"))}
           </button>
         </div>
         ${dbChips}
       </div>
     </div>
     <div class="stat-grid">
-      <div class="stat"><div class="stat-top"><span class="stat-label">逻辑数据库</span>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("doris.logicalDb"))}</span>
         <span class="stat-icon">${icon("layers", 17)}</span></div>
         <div class="stat-value">${formatNumber(summaries.length)}</div>
-        <div class="stat-hint">${userDbCount} 个用户库 · 含 information_schema</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">表</span>
+        <div class="stat-hint">${esc(t("doris.userDbCountHint", { count: userDbCount }))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("sql.statTables"))}</span>
         <span class="stat-icon">${icon("database", 17)}</span></div>
         <div class="stat-value">${formatNumber(overview.tableCount || 0)}</div>
         <div class="stat-hint truncate" title="${esc(kmSummary || state.database)}">${esc(kmSummary || state.database || "—")}</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">总行数</span>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("sql.statRows"))}</span>
         <span class="stat-icon">${icon("bar-chart-3", 17)}</span></div>
         <div class="stat-value">${totalRowsText}</div>
-        <div class="stat-hint">${totalRowsHint}</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">数据文件</span>
+        <div class="stat-hint">${esc(totalRowsHint)}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("common.dataFile"))}</span>
         <span class="stat-icon">${icon("hard-drive", 17)}</span></div>
         <div class="stat-value" style="font-size:18px">${formatBytes(overview.totalSize ?? overview.size ?? 0)}</div>
         <div class="stat-hint truncate" title="${esc(dbFileHint)}">${esc(dbFileHint)}</div></div>
@@ -236,23 +234,23 @@ function drawFrame() {
       <section class="card">
         <div class="card-head">
           <div style="display:flex;align-items:center;gap:8px;min-width:0">
-            <h2 class="card-title">表</h2>
-            <span class="card-meta" id="doris-table-count">${state.tables.length} 张</span>
+            <h2 class="card-title">${esc(t("sql.statTables"))}</h2>
+            <span class="card-meta" id="doris-table-count">${esc(t("sql.tableCount", { count: state.tables.length }))}</span>
           </div>
           <button type="button" class="btn btn-sm btn-primary" data-new-table
-            ${isSystem || !state.database ? 'disabled title="请先选择一个用户数据库"' : ""}>
-            ${icon("plus", 14)} 新建表
+            ${isSystem || !state.database ? `disabled title="${esc(t("doris.selectUserDbFirst"))}"` : ""}>
+            ${icon("plus", 14)} ${esc(t("sql.newTable"))}
           </button>
         </div>
         <div class="toolbar" style="padding:10px 12px;gap:8px">
           <div class="search-box" style="max-width:none;min-width:120px">
             ${icon("search", 15)}
             <input class="input" id="doris-table-filter" type="search"
-              placeholder="筛选表名…" value="${esc(state.tableFilter)}">
+              placeholder="${esc(t("sql.filterTablePh"))}" value="${esc(state.tableFilter)}">
           </div>
           ${hasMultipleModels ? `
-            <select class="select" id="doris-model-filter" aria-label="筛选键模型" style="min-width:96px">
-              <option value="">全部模型</option>
+            <select class="select" id="doris-model-filter" aria-label="${esc(t("doris.filterModelAria"))}" style="min-width:96px">
+              <option value="">${esc(t("doris.allModels"))}</option>
               ${modelOptions.map((m) => `<option value="${m}" ${m === state.modelFilter ? "selected" : ""}>${m}</option>`).join("")}
             </select>` : ""}
         </div>
@@ -262,20 +260,20 @@ function drawFrame() {
         <section class="card">
           <div class="card-head">
             <div>
-              <h2 class="card-title" id="doris-table-title">${esc(state.table || "未选择表")}</h2>
-              <p class="card-sub" id="doris-table-sub">Doris 列结构 · <code>${esc(state.database || "")}</code> · ${formatDate(overview.mtime)}</p>
+              <h2 class="card-title" id="doris-table-title">${esc(state.table || t("sql.noTableSelected"))}</h2>
+              <p class="card-sub" id="doris-table-sub">${esc(t("doris.colSub"))} · <code>${esc(state.database || "")}</code> · ${formatDate(overview.mtime)}</p>
             </div>
             <div class="actions" id="doris-table-badges"></div>
           </div>
           <div class="table-wrap"><table class="table">
-            <thead><tr><th>列名</th><th>Doris 类型</th><th>属性</th><th>默认值</th></tr></thead>
+            <thead><tr><th>${esc(t("sql.colName"))}</th><th>${esc(t("doris.colDorisType"))}</th><th>${esc(t("doris.colAttr"))}</th><th>${esc(t("sql.colDefault"))}</th></tr></thead>
             <tbody id="doris-columns"></tbody></table></div>
           <div id="doris-ddl-wrap"></div>
         </section>
         <section class="card">
           <div class="card-head">
-            <div><h2 class="card-title">数据预览</h2>
-              <p class="card-sub">前 100 行；BLOB 以 \\x 十六进制展示</p></div>
+            <div><h2 class="card-title">${esc(t("sql.previewTitle"))}</h2>
+              <p class="card-sub">${esc(t("sql.previewSub"))}</p></div>
             <span class="card-meta" id="doris-data-meta"></span>
           </div>
           <div class="table-wrap" style="max-height:340px">
@@ -284,12 +282,12 @@ function drawFrame() {
         </section>
         <section class="card">
           <div class="card-head">
-            <div><h2 class="card-title">SQL 查询</h2>
-              <p class="card-sub">只读：SELECT / SHOW / DESC，最多 500 行，5 秒超时</p></div>
+            <div><h2 class="card-title">${esc(t("doris.sqlQuery"))}</h2>
+              <p class="card-sub">${esc(t("doris.sqlSub"))}</p></div>
             <div class="actions">
               <span class="badge mono">${esc(state.database || "")}</span>
-              <button type="button" class="btn" data-clear-sql>清空</button>
-              <button type="button" class="btn btn-primary" data-run>${icon("play", 15)} 执行</button>
+              <button type="button" class="btn" data-clear-sql>${esc(t("common.clear"))}</button>
+              <button type="button" class="btn btn-primary" data-run>${icon("play", 15)} ${esc(t("common.run"))}</button>
             </div>
           </div>
           <div class="card-body" style="padding:14px 18px">
@@ -303,10 +301,10 @@ function drawFrame() {
     <section class="card" id="doris-catalogs-card" style="margin-top:var(--gap)">
       <div class="card-head">
         <div>
-          <h2 class="card-title">外部目录（External Catalogs）</h2>
-          <p class="card-sub">JDBC 联邦查询目录；密码已脱敏存储在本地凭证文件中</p>
+          <h2 class="card-title">${esc(t("doris.extCatalogsTitle"))}</h2>
+          <p class="card-sub">${esc(t("doris.extCatalogsSub"))}</p>
         </div>
-        <button type="button" class="btn btn-sm btn-primary" data-new-catalog>${icon("plus", 14)} 新建目录</button>
+        <button type="button" class="btn btn-sm btn-primary" data-new-catalog>${icon("plus", 14)} ${esc(t("doris.newCatalog"))}</button>
       </div>
       <div id="doris-catalogs-body">${renderCatalogsTable(catalogs)}</div>
     </section>`;
@@ -331,7 +329,7 @@ function drawFrame() {
   root.querySelector("[data-copy-mysql]").addEventListener("click", async () => {
     const cmd = mysqlCommand(overview);
     await copyText(cmd);
-    toast(`已复制：${cmd}`, "success");
+    toast(t("common.copiedValue", { value: cmd }), "success");
   });
   root.querySelector("[data-focus-sql]").addEventListener("click", () => {
     const box = document.getElementById("doris-sql");
@@ -375,7 +373,7 @@ function drawFrame() {
 
 function renderCatalogsTable(catalogs) {
   if (!catalogs.length) {
-    return `<div class="card-body muted">暂无外部目录；点击右上角「新建目录」添加 PostgreSQL JDBC 联邦目录。</div>`;
+    return `<div class="card-body muted">${esc(t("doris.noCatalogs"))}</div>`;
   }
   const rows = catalogs.map((cat) => `
     <tr>
@@ -386,11 +384,11 @@ function renderCatalogsTable(catalogs) {
       <td class="mono muted">${esc(cat.driverClass || "—")}</td>
       <td class="right" style="white-space:nowrap">
         <button type="button" class="btn btn-sm" data-view-catalog="${esc(cat.name)}">DDL</button>
-        <button type="button" class="btn btn-sm btn-danger" data-drop-catalog="${esc(cat.name)}">删除</button>
+        <button type="button" class="btn btn-sm btn-danger" data-drop-catalog="${esc(cat.name)}">${esc(t("common.delete"))}</button>
       </td>
     </tr>`).join("");
   return `<div class="table-wrap"><table class="table">
-    <thead><tr><th>目录名</th><th>类型</th><th>目标地址</th><th>用户</th><th>驱动类</th><th class="right">操作</th></tr></thead>
+    <thead><tr><th>${esc(t("doris.catName"))}</th><th>${esc(t("common.type"))}</th><th>${esc(t("doris.catTarget"))}</th><th>${esc(t("doris.catUser"))}</th><th>${esc(t("doris.catDriver"))}</th><th class="right">${esc(t("common.actions"))}</th></tr></thead>
     <tbody>${rows}</tbody>
   </table></div>`;
 }
@@ -402,16 +400,16 @@ function bindCatalogActions(root) {
       const cat = catalogs.find((item) => item.name === btn.dataset.viewCatalog);
       if (!cat) return;
       openModal({
-        title: `外部目录 DDL：${cat.name}`,
+        title: t("doris.catDdlTitle", { name: cat.name }),
         slim: false,
         body: `<div class="preview-box"><pre>${esc(cat.createSql || "")}</pre></div>`,
         footer: `
-          <button type="button" class="btn" data-copy-cat-ddl>${icon("copy", 15)} 复制</button>
-          <button type="button" class="btn btn-primary" data-close>关闭</button>`,
+          <button type="button" class="btn" data-copy-cat-ddl>${icon("copy", 15)} ${esc(t("common.copy"))}</button>
+          <button type="button" class="btn btn-primary" data-close>${esc(t("common.close"))}</button>`,
         onMount: (m) => {
           m.footer.querySelector("[data-copy-cat-ddl]").addEventListener("click", async () => {
             await copyText(cat.createSql || "");
-            toast("已复制 DDL", "success");
+            toast(t("doris.catDdlCopied"), "success");
           });
         },
       });
@@ -421,14 +419,14 @@ function bindCatalogActions(root) {
     btn.addEventListener("click", async () => {
       const name = btn.dataset.dropCatalog;
       if (!await confirmDialog({
-        title: "删除外部目录",
-        message: `确定删除外部目录「${name}」吗？这不会影响远端数据库本身。`,
-        confirmText: "删除",
+        title: t("doris.dropCatTitle"),
+        message: t("doris.dropCatConfirm", { name }),
+        confirmText: t("common.delete"),
         danger: true,
       })) return;
       try {
         await api.del(`/api/doris/catalogs/${encodeURIComponent(name)}`);
-        toast(`已删除外部目录 ${name}`, "success");
+        toast(t("doris.catDeleted", { name }), "success");
         await render(state.root, state.ctx);
       } catch (error) {
         showError(error);
@@ -462,8 +460,8 @@ function drawTableList() {
   const items = filteredTables();
   if (countEl) {
     countEl.textContent = items.length === state.tables.length
-      ? `${state.tables.length} 张`
-      : `${items.length} / ${state.tables.length} 张`;
+      ? t("sql.tableCount", { count: state.tables.length })
+      : t("sql.tableCountFiltered", { shown: items.length, total: state.tables.length });
   }
   holder.innerHTML = items.map((item) => {
     const rowBadge = item.rows == null ? "—" : formatNumber(item.rows);
@@ -476,8 +474,8 @@ function drawTableList() {
         <span class="list-badge">${rowBadge}</span>
       </button>`;
   }).join("") || (state.tables.length
-    ? `<div class="list-empty">没有匹配当前筛选条件的表。</div>`
-    : `<div class="list-empty">当前数据库还没有表。</div>`);
+    ? `<div class="list-empty">${esc(t("sql.noMatchingTables"))}</div>`
+    : `<div class="list-empty">${esc(t("sql.noTablesInDb"))}</div>`);
 
   holder.querySelectorAll("[data-table]").forEach((node) => {
     node.addEventListener("click", async () => {
@@ -488,7 +486,6 @@ function drawTableList() {
         const sqlBox = document.getElementById("doris-sql");
         if (sqlBox) sqlBox.value = state.sql;
       }
-      // 仅更新高亮状态与右侧详情面板，避免整页重绘丢失滚动位置
       holder.querySelectorAll("[data-table]").forEach((el) => {
         el.classList.toggle("active", el.dataset.table === state.table);
       });
@@ -499,17 +496,15 @@ function drawTableList() {
   });
 }
 
-// ---------------------------------------------------------------- 表详情与预览
-
 async function loadTable() {
   const columnsHolder = document.getElementById("doris-columns");
   const headHolder = document.getElementById("doris-data-head");
   const bodyHolder = document.getElementById("doris-data-body");
   const ddlHolder = document.getElementById("doris-ddl-wrap");
   if (!columnsHolder || !headHolder || !bodyHolder) return;
-  columnsHolder.innerHTML = `<tr><td colspan="4">${spinner("读取列结构…")}</td></tr>`;
+  columnsHolder.innerHTML = `<tr><td colspan="4">${spinner(t("sql.loadingCols"))}</td></tr>`;
   headHolder.innerHTML = "";
-  bodyHolder.innerHTML = `<tr><td>${spinner("读取数据…")}</td></tr>`;
+  bodyHolder.innerHTML = `<tr><td>${spinner(t("sql.loadingData"))}</td></tr>`;
   if (ddlHolder) ddlHolder.innerHTML = "";
   try {
     const data = await api.get(
@@ -542,13 +537,13 @@ function drawColumns(data) {
         <td>${tags.join(" ") || "—"}</td>
         <td class="mono muted">${col.default === null || col.default === undefined ? "—" : esc(col.default)}</td>
       </tr>`;
-  }).join("") || `<tr><td colspan="4" class="muted">没有列</td></tr>`;
+  }).join("") || `<tr><td colspan="4" class="muted">${esc(t("sql.noCols"))}</td></tr>`;
 
   if (badges) {
     const keyInfo = (data.keyColumns || []).length
       ? `<span class="badge mono">KEY(${esc(data.keyColumns.join(", "))})</span>`
       : "";
-    const meta = `<span class="card-meta">${(data.columns || []).length} 列</span>`;
+    const meta = `<span class="card-meta">${esc(t("sql.colCount", { count: (data.columns || []).length }))}</span>`;
     badges.innerHTML = `${modelBadge(data.keyModel)}${keyInfo}${meta}`;
   }
 
@@ -557,17 +552,17 @@ function drawColumns(data) {
       ddlHolder.innerHTML = `
         <details style="border-top:1px solid var(--border);padding:10px 18px">
           <summary style="cursor:pointer;font-size:12.5px;color:var(--text-soft);user-select:none">
-            查看 CREATE TABLE DDL
+            ${esc(t("doris.viewCreateDdl"))}
           </summary>
           <div class="preview-box" style="margin-top:8px;position:relative">
             <button type="button" class="btn btn-sm" data-copy-ddl
-              style="position:absolute;top:8px;right:8px">${icon("copy", 14)} 复制</button>
+              style="position:absolute;top:8px;right:8px">${icon("copy", 14)} ${esc(t("common.copy"))}</button>
             <pre style="padding-right:70px">${esc(data.createSql)}</pre>
           </div>
         </details>`;
       ddlHolder.querySelector("[data-copy-ddl]").addEventListener("click", async () => {
         await copyText(data.createSql);
-        toast("已复制 CREATE TABLE DDL", "success");
+        toast(t("doris.ddlCopied"), "success");
       });
     } else {
       ddlHolder.innerHTML = "";
@@ -588,10 +583,13 @@ function drawData(data) {
       return `<td class="mono" style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(text)}">${cell(value)}</td>`;
     }).join("")}</tr>`)
     .join("") || `<tr><td colspan="${Math.max(1, names.length)}">
-      <div class="muted" style="padding:14px;text-align:center">这张表还没有数据</div></td></tr>`;
-  const totalText = data.totalRows == null ? "未知" : formatNumber(data.totalRows);
+      <div class="muted" style="padding:14px;text-align:center">${esc(t("sql.emptyTable"))}</div></td></tr>`;
+  const totalText = data.totalRows == null ? t("common.unknown") : formatNumber(data.totalRows);
   if (meta) {
-    meta.textContent = `显示 ${formatNumber(data.rowCount)} / ${totalText} 行${data.truncated ? "（已截断）" : ""}`;
+    meta.textContent = t(data.truncated ? "doris.showingRowsTruncated" : "sql.showingRows", {
+      shown: formatNumber(data.rowCount),
+      total: totalText,
+    });
   }
 }
 
@@ -606,17 +604,15 @@ function drawNoTable() {
   if (columnsHolder) {
     columnsHolder.innerHTML = `<tr><td colspan="4"><div class="empty">
       <div class="empty-icon">${icon("database", 24)}</div>
-      <h3>${esc(state.database || "当前库")} 还没有表</h3>
-      <p>点击左侧「新建表」创建 Doris 表，或通过 MySQL 协议连接端口 ${esc(state.overview?.port || 9030)}。</p>
+      <h3>${esc(t("sql.dbNoTables", { db: state.database || t("sql.currentDb") }))}</h3>
+      <p>${esc(t("doris.noTablesTip", { port: state.overview?.port || 9030 }))}</p>
     </div></td></tr>`;
   }
   if (headHolder) headHolder.innerHTML = "";
   if (bodyHolder) {
-    bodyHolder.innerHTML = `<tr><td class="muted" style="padding:14px 16px">选择左侧的表后，这里显示前 100 行。</td></tr>`;
+    bodyHolder.innerHTML = `<tr><td class="muted" style="padding:14px 16px">${esc(t("sql.selectTableHint"))}</td></tr>`;
   }
 }
-
-// ---------------------------------------------------------------- SQL 查询
 
 async function runQuery() {
   const box = document.getElementById("doris-sql");
@@ -625,14 +621,14 @@ async function runQuery() {
   state.sqlDb = state.database;
   state.result = null;
   state.error = "";
-  drawResult(spinner("执行中…"));
+  drawResult(spinner(t("sql.running")));
   try {
     state.result = await api.post("/api/doris/query", {
       database: state.database,
       sql: state.sql,
     });
     drawResult();
-    toast(`返回 ${state.result.rowCount} 行`, "success");
+    toast(t("sql.returnedRows", { count: state.result.rowCount }), "success");
   } catch (error) {
     state.error = error.message || String(error);
     drawResult();
@@ -652,15 +648,17 @@ function drawResult(placeholder = "") {
     return;
   }
   if (!state.result) {
-    holder.innerHTML = `<div class="result-note">执行只读 SQL 后，结果会显示在这里。</div>`;
+    holder.innerHTML = `<div class="result-note">${esc(t("sql.resultPlaceholder"))}</div>`;
     return;
   }
   const result = state.result;
   const names = result.columns || [];
   const rows = result.rows || [];
   const dbLabel = result.database || state.database;
-  const hint = `${dbLabel ? `库 <code class="mono">${esc(dbLabel)}</code> · ` : ""}返回 ${formatNumber(result.rowCount)} 行 · ${result.elapsedMs ?? 0} ms`
-    + (result.truncated ? ' · <span class="badge warning">结果已截断</span>' : "");
+  const hint = (dbLabel
+    ? t("sql.resultMetaDb", { db: esc(dbLabel), rows: formatNumber(result.rowCount), ms: result.elapsedMs ?? 0 })
+    : t("sql.resultMeta", { rows: formatNumber(result.rowCount), ms: result.elapsedMs ?? 0 }))
+    + (result.truncated ? ` · <span class="badge warning">${esc(t("sql.truncated"))}</span>` : "");
   holder.innerHTML = `
     <div class="result-note">${hint}</div>
     <div class="table-wrap" style="max-height:360px"><table class="table">
@@ -672,21 +670,19 @@ function drawResult(placeholder = "") {
       </tbody></table></div>`;
 }
 
-// ---------------------------------------------------------------- 管理弹窗
-
 function openCreateDatabaseModal() {
   openModal({
-    title: "新建 Doris 数据库",
+    title: t("doris.newDbTitle"),
     slim: true,
     body: `
       <div class="field">
-        <label for="doris-new-db-name">数据库名称</label>
+        <label for="doris-new-db-name">${esc(t("sql.dbNameLabel"))}</label>
         <input class="input mono" id="doris-new-db-name" placeholder="analytics_dw" autocomplete="off">
-        <span class="hint">以字母或下划线开头，仅支持字母、数字、下划线和连字符（1-63 位）</span>
+        <span class="hint">${esc(t("doris.dbNameHint"))}</span>
       </div>`,
     footer: `
-      <button type="button" class="btn" data-close>取消</button>
-      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} 创建数据库</button>`,
+      <button type="button" class="btn" data-close>${esc(t("common.cancel"))}</button>
+      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} ${esc(t("sql.createDb"))}</button>`,
     onMount: (modal) => {
       const inp = modal.body.querySelector("#doris-new-db-name");
       const submit = modal.footer.querySelector("[data-submit]");
@@ -694,15 +690,15 @@ function openCreateDatabaseModal() {
       const go = async () => {
         const name = inp.value.trim();
         if (!/^[A-Za-z_][A-Za-z0-9_-]{0,62}$/.test(name)) {
-          toast("数据库名必须以字母或下划线开头（1-63 位）", "error");
+          toast(t("doris.invalidDbName"), "error");
           inp.focus();
           return;
         }
-        setBusy(submit, true, "创建中…");
+        setBusy(submit, true, t("common.creating"));
         try {
           const data = await api.post("/api/doris/databases", { name });
           modal.close();
-          toast(`已创建数据库 ${data.database}`, "success");
+          toast(t("sql.dbCreated", { name: data.database }), "success");
           state.database = data.database;
           state.table = "";
           state.sql = "";
@@ -730,38 +726,38 @@ function openCreateTableModal() {
   ];
 
   openModal({
-    title: `新建 Doris 表（${state.database}）`,
+    title: t("doris.newTableTitle", { db: state.database }),
     wide: true,
     body: `
       <div style="display:flex;flex-direction:column;gap:14px">
         <div class="form-grid">
           <div class="field">
-            <label for="doris-new-tbl-name">表名</label>
+            <label for="doris-new-tbl-name">${esc(t("sql.tableNameLabel"))}</label>
             <input class="input mono" id="doris-new-tbl-name" placeholder="fact_orders" autocomplete="off">
           </div>
           <div class="field">
-            <label for="doris-new-tbl-model">键模型</label>
+            <label for="doris-new-tbl-model">${esc(t("doris.keyModelLabel"))}</label>
             <select class="select mono" id="doris-new-tbl-model">
-              <option value="DUPLICATE">DUPLICATE KEY（明细模型）</option>
-              <option value="UNIQUE">UNIQUE KEY（主键唯一模型）</option>
+              <option value="DUPLICATE">${esc(t("doris.modelDup"))}</option>
+              <option value="UNIQUE">${esc(t("doris.modelUnique"))}</option>
             </select>
           </div>
         </div>
         <div class="field">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <label>列定义</label>
-            <button type="button" class="btn btn-sm" data-add-col>${icon("plus", 14)} 添加列</button>
+            <label>${esc(t("sql.colDefsLabel"))}</label>
+            <button type="button" class="btn btn-sm" data-add-col>${icon("plus", 14)} ${esc(t("sql.addCol"))}</button>
           </div>
           <div class="table-wrap" style="border:1px solid var(--border);border-radius:8px">
             <table class="table">
               <thead>
                 <tr>
-                  <th style="min-width:130px">列名</th>
-                  <th style="min-width:140px">类型</th>
-                  <th class="center" style="width:52px">键列</th>
-                  <th class="center" style="width:52px">可空</th>
-                  <th class="center" style="width:52px">自增</th>
-                  <th style="min-width:110px">默认值</th>
+                  <th style="min-width:130px">${esc(t("sql.colName"))}</th>
+                  <th style="min-width:140px">${esc(t("common.type"))}</th>
+                  <th class="center" style="width:52px">${esc(t("doris.colKey"))}</th>
+                  <th class="center" style="width:52px">${esc(t("doris.colNullable"))}</th>
+                  <th class="center" style="width:52px">${esc(t("sql.colAutoInc"))}</th>
+                  <th style="min-width:110px">${esc(t("sql.colDefault"))}</th>
                   <th style="width:40px"></th>
                 </tr>
               </thead>
@@ -770,13 +766,13 @@ function openCreateTableModal() {
           </div>
         </div>
         <div class="field">
-          <label>DDL 预览</label>
+          <label>${esc(t("sql.ddlPreview"))}</label>
           <div class="preview-box" style="padding:10px 12px;border-radius:8px"><pre data-ddl-preview></pre></div>
         </div>
       </div>`,
     footer: `
-      <button type="button" class="btn" data-close>取消</button>
-      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} 创建表</button>`,
+      <button type="button" class="btn" data-close>${esc(t("common.cancel"))}</button>
+      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} ${esc(t("sql.createTable"))}</button>`,
     onMount: (modal) => {
       const nameInput = modal.body.querySelector("#doris-new-tbl-name");
       const modelSelect = modal.body.querySelector("#doris-new-tbl-model");
@@ -798,7 +794,7 @@ function openCreateTableModal() {
           if (c.default.trim()) parts.push(`DEFAULT ${c.default.trim()}`);
           return `  ${parts.join(" ")}`;
         });
-        const keyLine = keyCols.length ? `${model} KEY(${keyCols.map(q).join(", ")})` : `${model} KEY(/* 请至少勾选一个键列 */)`;
+        const keyLine = keyCols.length ? `${model} KEY(${keyCols.map(q).join(", ")})` : `${model} KEY(/* ${t("doris.selectKeyComment")} */)`;
         const distCol = keyCols[0] ? q(keyCols[0]) : "`...`";
         previewEl.textContent =
           `CREATE TABLE ${q(name)} (\n${defs.join(",\n")}\n)\n${keyLine}\nDISTRIBUTED BY HASH(${distCol}) BUCKETS 1\nPROPERTIES ("replication_num" = "1");`;
@@ -810,13 +806,13 @@ function openCreateTableModal() {
             <td><input class="input mono" style="height:30px;min-height:30px" data-field="name"
               value="${esc(col.name)}" placeholder="col_${idx + 1}"></td>
             <td><select class="select mono" style="height:30px;min-height:30px" data-field="type">
-              ${DORIS_TYPES.map((t) => `<option value="${esc(t)}" ${t === col.type ? "selected" : ""}>${esc(t)}</option>`).join("")}
+              ${DORIS_TYPES.map((tp) => `<option value="${esc(tp)}" ${tp === col.type ? "selected" : ""}>${esc(tp)}</option>`).join("")}
             </select></td>
             <td class="center"><input type="checkbox" data-field="isKey" ${col.isKey ? "checked" : ""}></td>
             <td class="center"><input type="checkbox" data-field="nullable" ${col.nullable ? "checked" : ""}></td>
             <td class="center"><input type="checkbox" data-field="autoIncrement" ${col.autoIncrement ? "checked" : ""}></td>
             <td><input class="input mono" style="height:30px;min-height:30px" data-field="default"
-              value="${esc(col.default)}" placeholder="可选"></td>
+              value="${esc(col.default)}" placeholder="${esc(t("common.optional"))}"></td>
             <td class="center">
               <button type="button" class="icon-btn danger" data-remove-col="${idx}"
                 ${columns.length <= 1 ? "disabled" : ""}>${icon("trash-2", 15)}</button>
@@ -855,7 +851,7 @@ function openCreateTableModal() {
       submit.addEventListener("click", async () => {
         const name = nameInput.value.trim();
         if (!/^[A-Za-z_][A-Za-z0-9_-]{0,62}$/.test(name)) {
-          toast("表名必须以字母或下划线开头（1-63 位）", "error");
+          toast(t("sql.invalidTableName"), "error");
           nameInput.focus();
           return;
         }
@@ -868,14 +864,14 @@ function openCreateTableModal() {
           default: c.default.trim(),
         }));
         if (cleaned.some((c) => !c.name)) {
-          toast("存在空的列名，请填写或删除该列", "error");
+          toast(t("sql.emptyColName"), "error");
           return;
         }
         if (!cleaned.some((c) => c.isKey)) {
-          toast("请至少勾选一个键列", "error");
+          toast(t("doris.keyColRequired"), "error");
           return;
         }
-        setBusy(submit, true, "创建中…");
+        setBusy(submit, true, t("common.creating"));
         try {
           const data = await api.post("/api/doris/tables", {
             database: state.database,
@@ -884,7 +880,7 @@ function openCreateTableModal() {
             columns: cleaned,
           });
           modal.close();
-          toast(`已在 ${data.database} 创建表 ${data.name}`, "success");
+          toast(t("sql.tableCreatedInDb", { db: data.database, name: data.name }), "success");
           state.table = data.name;
           state.sql = defaultSqlForTable(data.name);
           state.sqlDb = data.database;
@@ -905,37 +901,37 @@ function openCreateTableModal() {
 
 function openCreateCatalogModal() {
   openModal({
-    title: "新建外部目录（JDBC PostgreSQL）",
+    title: t("doris.newCatTitle"),
     slim: false,
     body: `
       <div style="display:flex;flex-direction:column;gap:12px">
         <div class="field">
-          <label for="doris-cat-name">目录名</label>
+          <label for="doris-cat-name">${esc(t("doris.catName"))}</label>
           <input class="input mono" id="doris-cat-name" placeholder="pg_analytics" autocomplete="off">
         </div>
         <div class="field">
           <label for="doris-cat-url">JDBC URL</label>
           <input class="input mono" id="doris-cat-url" value="jdbc:postgresql://127.0.0.1:5432/" autocomplete="off">
-          <span class="hint">仅允许配置白名单中的 PostgreSQL 主机（默认本机回环地址）。</span>
+          <span class="hint">${esc(t("doris.catUrlHint"))}</span>
         </div>
         <div class="form-grid">
           <div class="field">
-            <label for="doris-cat-user">用户名</label>
+            <label for="doris-cat-user">${esc(t("sql.username"))}</label>
             <input class="input mono" id="doris-cat-user" value="postgres" autocomplete="off">
           </div>
           <div class="field">
-            <label for="doris-cat-pass">密码</label>
+            <label for="doris-cat-pass">${esc(t("sql.password"))}</label>
             <input class="input mono" id="doris-cat-pass" type="password" autocomplete="new-password">
           </div>
         </div>
         <div class="field">
-          <label for="doris-cat-driver">驱动类</label>
+          <label for="doris-cat-driver">${esc(t("doris.catDriver"))}</label>
           <input class="input mono" id="doris-cat-driver" value="org.postgresql.Driver" autocomplete="off">
         </div>
       </div>`,
     footer: `
-      <button type="button" class="btn" data-close>取消</button>
-      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} 创建目录</button>`,
+      <button type="button" class="btn" data-close>${esc(t("common.cancel"))}</button>
+      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} ${esc(t("doris.createCat"))}</button>`,
     onMount: (modal) => {
       const nameInput = modal.body.querySelector("#doris-cat-name");
       const urlInput = modal.body.querySelector("#doris-cat-url");
@@ -951,16 +947,16 @@ function openCreateCatalogModal() {
         const password = passInput.value;
         const driverClass = driverInput.value.trim() || "org.postgresql.Driver";
         if (!name || !jdbcUrl || !user || !password) {
-          toast("请填写目录名、JDBC URL、用户名和密码", "error");
+          toast(t("doris.catFieldsRequired"), "error");
           return;
         }
-        setBusy(submit, true, "创建中…");
+        setBusy(submit, true, t("common.creating"));
         try {
           await api.post("/api/doris/catalogs", {
             name, jdbcUrl, user, password, driverClass,
           });
           modal.close();
-          toast(`已创建外部目录 ${name}`, "success");
+          toast(t("doris.catCreated", { name }), "success");
           await render(state.root, state.ctx);
         } catch (error) {
           showError(error);
@@ -971,8 +967,6 @@ function openCreateCatalogModal() {
     },
   });
 }
-
-// ---------------------------------------------------------------- 小工具
 
 function cell(value) {
   if (value === null || value === undefined) {

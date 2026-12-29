@@ -1,4 +1,6 @@
 // 控制台 API 客户端：同源 /api，统一解析 {ok, data, error}。
+import { t } from "./i18n.js";
+
 export class ApiError extends Error {
   constructor(message, { code = "Error", status = 0, ...details } = {}) {
     super(message);
@@ -24,10 +26,10 @@ async function request(path, { method = "GET", body, headers, raw = false } = {}
   try {
     response = await fetch(path, options);
   } catch (err) {
-    throw new ApiError(`无法连接控制台服务：${err.message}`, { code: "NetworkError" });
+    throw new ApiError(t("api.networkError", { message: err.message }), { code: "NetworkError" });
   }
   if (raw) {
-    if (!response.ok) throw new ApiError(`请求失败（HTTP ${response.status}）`, { status: response.status });
+    if (!response.ok) throw new ApiError(t("api.httpError", { status: response.status }), { status: response.status });
     return response;
   }
   const text = await response.text();
@@ -37,7 +39,7 @@ async function request(path, { method = "GET", body, headers, raw = false } = {}
     const error = payload && payload.error ? payload.error : {};
     const { message: errorMessage, code = "Error", ...details } = error;
     throw new ApiError(
-      errorMessage || text || `请求失败（HTTP ${response.status}）`,
+      errorMessage || text || t("api.httpError", { status: response.status }),
       { code, status: response.status, ...details });
   }
   return payload.data;

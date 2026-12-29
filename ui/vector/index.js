@@ -1,5 +1,6 @@
 // Qdrant 控制台：collection 列表、配置、点预览与相似检索。
 import { api } from "../assets/api.js";
+import { intlLocale, t } from "../assets/i18n.js";
 import { icon } from "../assets/icons.js";
 import { bindDemo, demoButtons } from "../assets/demo.js";
 import { esc, showError, spinner, toast } from "../assets/ui.js";
@@ -25,18 +26,16 @@ export async function render(root, ctx) {
     if (holder) {
       holder.innerHTML = `<div class="card"><div class="empty">
         <div class="empty-icon">${icon("database", 24)}</div>
-        <h3>还没有 collection</h3>
-        <p>先 PUT /collections/{name} 建一个，或用 qdrant-client 写入。</p></div></div>`;
+        <h3>${esc(t("vector.emptyTitle"))}</h3>
+        <p>${esc(t("vector.emptyText"))}</p></div></div>`;
     }
   }
   return {
     refresh: () => render(root, ctx),
     title: "Qdrant",
-    subtitle: "向量检索 · REST 兼容子集",
+    subtitle: t("vector.subtitle"),
   };
 }
-
-// ---------------------------------------------------------------- 工具
 
 function formatBytes(value) {
   const bytes = Number(value) || 0;
@@ -64,10 +63,8 @@ function payloadText(payload) {
 
 function numberText(value) {
   const number = Number(value);
-  return Number.isFinite(number) ? number.toLocaleString("zh-CN") : "0";
+  return Number.isFinite(number) ? number.toLocaleString(intlLocale()) : "0";
 }
-
-// ---------------------------------------------------------------- 骨架
 
 function drawFrame(data) {
   const root = state.root;
@@ -77,27 +74,27 @@ function drawFrame(data) {
   root.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">Qdrant</h1>
-        <p class="page-sub">collection / 点 / 相似检索 · 单文件暴力向量检索子集</p></div>
+        <p class="page-sub">${esc(t("vector.sub"))}</p></div>
       <div class="actions">
         ${demoButtons()}
-        <button class="btn" data-refresh>${icon("refresh-cw", 16)} 刷新</button>
+        <button class="btn" data-refresh>${icon("refresh-cw", 16)} ${esc(t("common.refresh"))}</button>
       </div>
     </div>
     <div class="stat-grid">
       <div class="stat"><div class="stat-top"><span class="stat-label">Collection</span><span class="stat-icon">${icon("database", 17)}</span></div>
-        <div class="stat-value">${(data.collections || []).length}</div><div class="stat-hint">单文件命名空间</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">点数</span><span class="stat-icon">${icon("layers", 17)}</span></div>
-        <div class="stat-value">${numberText(totalPoints)}</div><div class="stat-hint">全部 collection</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">维度</span><span class="stat-icon">${icon("hash", 17)}</span></div>
-        <div class="stat-value" style="font-size:20px">${dimensions.size ? [...dimensions].sort((a, b) => a - b).join(" / ") : "—"}</div><div class="stat-hint">每个 collection 固定维度</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">数据文件</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
+        <div class="stat-value">${(data.collections || []).length}</div><div class="stat-hint">${esc(t("vector.statCollHint"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("vector.statPoints"))}</span><span class="stat-icon">${icon("layers", 17)}</span></div>
+        <div class="stat-value">${numberText(totalPoints)}</div><div class="stat-hint">${esc(t("vector.statPointsHint"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("vector.statDims"))}</span><span class="stat-icon">${icon("hash", 17)}</span></div>
+        <div class="stat-value" style="font-size:20px">${dimensions.size ? [...dimensions].sort((a, b) => a - b).join(" / ") : "—"}</div><div class="stat-hint">${esc(t("vector.statDimsHint"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("common.dataFile"))}</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
         <div class="stat-value" style="font-size:18px">${formatBytes(data.dataSize)}</div><div class="stat-hint">${esc(data.dataFile || "vector.db")}</div></div>
     </div>
     <div class="split">
       <div class="card"><div class="card-head"><h2 class="card-title">Collections</h2>
-        <span class="card-meta">${state.collections.length} 个</span></div>
+        <span class="card-meta">${esc(t("common.countItems", { count: state.collections.length }))}</span></div>
         <div id="vector-collection-list" class="list"></div></div>
-      <div id="vector-detail">${spinner("读取 collection…")}</div>
+      <div id="vector-detail">${spinner(t("vector.loadingColl"))}</div>
     </div>`;
   root.querySelector("[data-refresh]").addEventListener("click", () => render(state.root, state.ctx));
   drawCollectionList();
@@ -112,7 +109,7 @@ function drawCollectionList() {
       <span class="icon">${icon("database", 16)}</span>
       <span class="list-label">${esc(item.name)}</span>
       <span class="list-badge">${numberText(item.points_count)}</span></button>`).join("")
-    || `<div class="list-empty">还没有 collection；用 Qdrant REST 或 qdrant-client 建一个。</div>`;
+    || `<div class="list-empty">${esc(t("vector.noCollections"))}</div>`;
   holder.querySelectorAll("[data-collection]").forEach((node) => {
     node.addEventListener("click", async () => {
       state.name = node.dataset.collection;
@@ -123,12 +120,10 @@ function drawCollectionList() {
   });
 }
 
-// ---------------------------------------------------------------- 详情
-
 async function loadCollection() {
   const holder = document.getElementById("vector-detail");
   if (!holder) return;
-  holder.innerHTML = spinner("读取 collection…");
+  holder.innerHTML = spinner(t("vector.loadingColl"));
   try {
     const detail = await api.get(
       `/api/vector/collection?name=${encodeURIComponent(state.name)}`);
@@ -149,46 +144,46 @@ function drawDetail() {
   holder.innerHTML = `
     <div class="card">
       <div class="card-head"><div><h2 class="card-title">${esc(detail.name)}</h2>
-        <p class="card-sub">距离 ${esc(detail.distance)} · ${numberText(detail.points_count)} 个点</p></div>
+        <p class="card-sub">${esc(t("vector.detailSub", { distance: detail.distance, count: numberText(detail.points_count) }))}</p></div>
         <div class="actions"><span class="badge success">${icon("check", 13)} ${esc(detail.status || "green")}</span></div></div>
       <div class="card-body">
         <dl class="kv">
-          <dt>向量维度</dt><dd class="mono">${detail.size}</dd>
-          <dt>距离函数</dt><dd>${esc(detail.distance)}</dd>
-          <dt>点数 / 向量数</dt><dd class="mono">${numberText(detail.points_count)} / ${numberText(detail.vectors_count)}</dd>
-          <dt>索引向量</dt><dd class="mono">0（暴力扫描，无 HNSW）</dd>
-          <dt>payload 字段</dt><dd>${schemaKeys.length
+          <dt>${esc(t("vector.dimLabel"))}</dt><dd class="mono">${detail.size}</dd>
+          <dt>${esc(t("vector.distanceLabel"))}</dt><dd>${esc(detail.distance)}</dd>
+          <dt>${esc(t("vector.pointsVectors"))}</dt><dd class="mono">${numberText(detail.points_count)} / ${numberText(detail.vectors_count)}</dd>
+          <dt>${esc(t("vector.indexedLabel"))}</dt><dd class="mono">${esc(t("vector.indexedVal"))}</dd>
+          <dt>${esc(t("vector.payloadFields"))}</dt><dd>${schemaKeys.length
             ? schemaKeys.map((key) => `<span class="badge outline" style="margin:0 4px 4px 0">${esc(key)} · ${esc(detail.payload_schema[key].data_type)}</span>`).join("")
-            : '<span class="muted">暂无</span>'}</dd>
+            : `<span class="muted">${esc(t("common.none"))}</span>`}</dd>
         </dl>
       </div>
     </div>
     <div class="card">
-      <div class="card-head"><div><h2 class="card-title" style="font-size:14px">点预览</h2>
-        <p class="card-sub">按 id 升序，最多 100 个；向量只显示前 8 维</p></div>
+      <div class="card-head"><div><h2 class="card-title" style="font-size:14px">${esc(t("vector.previewTitle"))}</h2>
+        <p class="card-sub">${esc(t("vector.previewSub"))}</p></div>
         <span class="muted" style="font-size:12px">${points.length} / ${numberText(detail.points_count)}</span></div>
       <div class="table-wrap"><table class="table">
-        <thead><tr><th>id</th><th>payload</th><th>向量（前 8 维）</th><th>版本</th></tr></thead>
+        <thead><tr><th>id</th><th>payload</th><th>${esc(t("vector.colVector"))}</th><th>${esc(t("vector.colVersion"))}</th></tr></thead>
         <tbody>${points.map((point) => `
           <tr><td class="mono">${esc(point.id)}</td>
             <td class="mono">${esc(payloadText(point.payload))}</td>
             <td class="mono">${esc((point.vectorPreview || []).map((value) => Number(value).toFixed(3)).join(", "))}
-              <span class="muted">（${point.vectorSize} 维）</span></td>
+              <span class="muted">${esc(t("vector.dimUnit", { n: point.vectorSize }))}</span></td>
             <td class="mono">${point.version}</td></tr>`).join("")}</tbody></table></div>
       ${points.length ? "" : `<div class="empty"><div class="empty-icon">${icon("database", 24)}</div>
-        <h3>collection 里还没有点</h3><p>用 PUT /collections/${esc(detail.name)}/points 写入。</p></div>`}
+        <h3>${esc(t("vector.noPointsTitle"))}</h3><p>${esc(t("vector.noPointsText", { name: detail.name }))}</p></div>`}
     </div>
     <div class="card">
-      <div class="card-head"><div><h2 class="card-title" style="font-size:14px">相似检索</h2>
-        <p class="card-sub">POST /collections/${esc(detail.name)}/points/search 的同源实现</p></div></div>
+      <div class="card-head"><div><h2 class="card-title" style="font-size:14px">${esc(t("vector.searchTitle"))}</h2>
+        <p class="card-sub">${esc(t("vector.searchSub", { name: detail.name }))}</p></div></div>
       <div class="card-body">
         <div class="form-grid">
-          <div class="field full"><label>查询向量（逗号或空格分隔，需要 ${detail.size} 维）</label>
-            <input class="input mono" id="vector-query" placeholder="例如 0.1, 0.2, 0.3, 0.4"></div>
+          <div class="field full"><label>${esc(t("vector.queryLabel", { size: detail.size }))}</label>
+            <input class="input mono" id="vector-query" placeholder="${esc(t("vector.queryPh"))}"></div>
           <div class="field"><label>limit</label>
             <input class="input" id="vector-limit" type="number" min="1" max="10000" value="10"></div>
           <div class="field" style="justify-content:flex-end">
-            <button class="btn btn-primary" id="vector-search">${icon("search", 15)} 检索</button></div>
+            <button class="btn btn-primary" id="vector-search">${icon("search", 15)} ${esc(t("es.searchBtn"))}</button></div>
         </div>
         <div id="vector-results"></div>
       </div>
@@ -203,14 +198,14 @@ function drawDetail() {
 function readQueryVector() {
   const input = document.getElementById("vector-query");
   const raw = input ? input.value.trim() : "";
-  if (!raw) return { error: "请输入查询向量" };
+  if (!raw) return { error: t("vector.errEmpty") };
   const values = raw.split(/[\s,，]+/).filter(Boolean).map(Number);
   if (values.some((value) => !Number.isFinite(value))) {
-    return { error: "查询向量里含有非数字" };
+    return { error: t("vector.errNaN") };
   }
   const size = Number(state.detail?.size) || 0;
   if (values.length !== size) {
-    return { error: `向量维度是 ${values.length}，collection 要求 ${size}` };
+    return { error: t("vector.errDim", { got: values.length, expected: size }) };
   }
   return { values };
 }
@@ -224,14 +219,14 @@ async function runSearch() {
   const holder = document.getElementById("vector-results");
   if (!holder) return;
   state.searching = true;
-  holder.innerHTML = spinner("暴力扫描 collection…");
+  holder.innerHTML = spinner(t("vector.scanning"));
   try {
     const data = await api.post("/api/vector/search", {
       collection: state.name, vector: parsed.values, limit,
     });
     state.search = data;
     drawSearchResults();
-    toast(`命中 ${data.results.length} 条`, "success");
+    toast(t("vector.hitsToast", { count: data.results.length }), "success");
   } catch (error) {
     holder.innerHTML = "";
     showError(error);
@@ -254,5 +249,5 @@ function drawSearchResults() {
             <td class="mono">${Number(item.score).toFixed(6)}</td>
             <td class="mono">${esc(payloadText(item.payload))}</td></tr>`).join("")}</tbody></table></div>`
     : `<div class="empty" style="margin-top:14px"><div class="empty-icon">${icon("search", 24)}</div>
-        <h3>没有命中</h3><p>换个查询向量，或先把点写进这个 collection。</p></div>`;
+        <h3>${esc(t("es.noHitsTitle"))}</h3><p>${esc(t("vector.noHitsText"))}</p></div>`;
 }

@@ -16,6 +16,10 @@ ui/
 │  ├─ app.css              # 设计变量、布局、表格、弹窗、抽屉、图谱、响应式、深浅色
 │  ├─ app.js               # 外壳：侧栏、hash 路由、项目切换、主题、刷新、帮助
 │  ├─ api.js               # /api 客户端（统一 {ok,data,error} 解析）
+│  ├─ i18n.js              # 轻量离线 i18n（中文 / English，自动探测 + localStorage 记忆）
+│  ├─ locales/
+│  │  ├─ zh-CN.js          # 简体中文词条
+│  │  └─ en.js             # 英文词条
 │  ├─ demo.js              # 各页通用的「载入示例 / 清空示例」按钮
 │  ├─ ui.js                # 转义/格式化/Toast/Modal/Drawer/空状态等
 │  ├─ icons.js             # Lucide 图标子集（离线内置，无 CDN）
@@ -255,5 +259,6 @@ PY
 - **移动端**：<900px 侧栏抽屉化，表格横向滚动；<1120px `.split` 竖排；桌面端侧栏可折叠为
   76px 图标栏，状态记在 `localStorage`；
 - **深浅色**：`localStorage` 记住选择，首次跟随系统；
+- **多语言（i18n）**：内置 `zh-CN` / `en`（`ui/assets/i18n.js` + `ui/assets/locales/`），首次按浏览器语言探测，顶栏可即时切换并写入 `localStorage`（`sa-lang`），无需刷新或打包；新增语言只需新增词条文件并在 `ui/assets/i18n.js` 的 `LOCALES` / `DICTIONARIES` 注册；
 - **示例数据**：每个中间件页固定提供「载入示例 / 清空示例」，后端统一在
   `server/console/demo.py`，新增控制台时只要在 `_SEEDERS`/`_CLEARERS` 注册即可。

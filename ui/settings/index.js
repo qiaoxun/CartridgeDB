@@ -1,6 +1,7 @@
 // 设置：项目管理、服务与端口、连接、数据与日志、关于。
 // 交互参照 Chrome 设置：左侧二级导航 + 右侧分组行；改动即时写回 config.jsonc。
 import { api } from "../assets/api.js";
+import { t } from "../assets/i18n.js";
 import { icon } from "../assets/icons.js";
 import {
   confirmDialog, esc, formatBytes, formatNumber, openModal, setBusy,
@@ -8,11 +9,11 @@ import {
 } from "../assets/ui.js";
 
 const PAGES = [
-  { id: "projects", label: "项目", icon: "folder-tree" },
-  { id: "services", label: "服务与端口", icon: "server" },
-  { id: "connection", label: "连接", icon: "globe" },
-  { id: "storage", label: "数据与日志", icon: "hard-drive" },
-  { id: "about", label: "关于", icon: "info" },
+  { id: "projects", labelKey: "settings.navProjects", icon: "folder-tree" },
+  { id: "services", labelKey: "settings.navServices", icon: "server" },
+  { id: "connection", labelKey: "settings.navConnection", icon: "globe" },
+  { id: "storage", labelKey: "settings.navStorage", icon: "hard-drive" },
+  { id: "about", labelKey: "settings.navAbout", icon: "info" },
 ];
 
 const SERVICE_ICONS = {
@@ -31,10 +32,10 @@ const SERVICE_ICONS = {
 
 function formatUptime(seconds) {
   const total = Math.max(0, Math.floor(Number(seconds) || 0));
-  if (total < 60) return `${total} 秒`;
-  if (total < 3600) return `${Math.floor(total / 60)} 分钟`;
-  if (total < 86400) return `${Math.floor(total / 3600)} 小时`;
-  return `${Math.floor(total / 86400)} 天`;
+  if (total < 60) return t("settings.uptimeSec", { n: total });
+  if (total < 3600) return t("settings.uptimeMin", { n: Math.floor(total / 60) });
+  if (total < 86400) return t("settings.uptimeHour", { n: Math.floor(total / 3600) });
+  return t("settings.uptimeDay", { n: Math.floor(total / 86400) });
 }
 
 function pageIdFrom(route) {
@@ -49,8 +50,6 @@ export async function render(root, ctx) {
     chain: Promise.resolve(),
   };
 
-  // ------------------------------------------------------------ 动作队列
-  // 同一页面上的写操作串行执行：连点开关、改端口又点重启都不会互相踩。
   function mutate(task, done) {
     state.chain = state.chain
       .then(async () => {
@@ -70,31 +69,32 @@ export async function render(root, ctx) {
     return state.data.services.find((item) => item.name === name) || {};
   }
 
-  // ------------------------------------------------------------ 页面骨架
   function shell() {
     const data = state.data;
     const project = data.project || {};
     return `
       <div class="page-head">
         <div>
-          <h1 class="page-title">设置</h1>
-          <p class="page-sub">当前项目 <b>${esc(project.name || "")}</b>；修改会同步写回
-            <span class="mono">${esc(shortPath((state.data.server || {}).configPath))}</span>。</p>
+          <h1 class="page-title">${esc(t("settings.title"))}</h1>
+          <p class="page-sub">${t("settings.sub", {
+            project: esc(project.name || ""),
+            config: esc(shortPath((state.data.server || {}).configPath)),
+          })}</p>
         </div>
         <div class="actions">
           <span class="badge ${data.running ? "success" : "outline"}">
             <span class="dot ${data.running ? "up" : "down"}"></span>
-            当前项目运行中 ${data.running} / ${data.total}
+            ${esc(t("settings.runningBadge", { running: data.running, total: data.total }))}
           </span>
-          <button class="btn btn-sm" id="settings-refresh">${icon("refresh-cw", 15)} 刷新</button>
+          <button class="btn btn-sm" id="settings-refresh">${icon("refresh-cw", 15)} ${esc(t("common.refresh"))}</button>
         </div>
       </div>
       <div class="settings-layout">
-        <aside class="settings-nav" aria-label="设置分类">
+        <aside class="settings-nav" aria-label="${esc(t("settings.navAria"))}">
           ${PAGES.map((page) => `
             <button class="settings-nav-item ${page.id === state.active ? "active" : ""}"
                     data-pane="${page.id}">
-              ${icon(page.icon, 16)}<span>${esc(page.label)}</span>
+              ${icon(page.icon, 16)}<span>${esc(t(page.labelKey))}</span>
             </button>`).join("")}
         </aside>
         <div class="settings-panes">
@@ -113,7 +113,6 @@ export async function render(root, ctx) {
     return parts[parts.length - 1] || path;
   }
 
-  // ------------------------------------------------------------ 项目
   function paneProjects() {
     const data = state.data;
     const projects = data.projects || [];
@@ -122,11 +121,11 @@ export async function render(root, ctx) {
                data-pane-body="projects">
         <div class="settings-toolbar">
           <div class="settings-toolbar-text">
-            <span class="dot up"></span>共 ${projects.length} 个项目；每个项目独立端口与数据目录
+            <span class="dot up"></span>${esc(t("settings.projectsToolbar", { count: projects.length }))}
           </div>
           <div class="actions">
             <button class="btn btn-sm btn-primary" data-new-project>
-              ${icon("plus", 14)} 新建项目
+              ${icon("plus", 14)} ${esc(t("settings.newProject"))}
             </button>
           </div>
         </div>
@@ -135,8 +134,7 @@ export async function render(root, ctx) {
         </div>
         <div class="settings-note" style="margin-top:14px">
           ${icon("info", 15)}
-          <div>切换项目只切换控制台读写的数据目录，不会停掉其它项目已启动的端口；
-          删除项目只删配置，不删数据目录里的 <span class="mono">.db</span> 文件。</div>
+          <div>${t("settings.projectsNote")}</div>
         </div>
       </section>`;
   }
@@ -150,20 +148,20 @@ export async function render(root, ctx) {
         <div class="settings-row-main">
           <div class="settings-row-title">
             <span>${esc(project.name)}</span>
-            ${active ? `<span class="badge success">当前项目</span>` : ""}
+            ${active ? `<span class="badge success">${esc(t("settings.currentProject"))}</span>` : ""}
             <span class="badge outline mono">${esc(project.id)}</span>
           </div>
           <div class="settings-row-meta">
             <span class="mono">${esc(project.data)}</span>
-            <span>运行 ${project.running} / ${project.total}</span>
+            <span>${esc(t("settings.projectRunning", { running: project.running, total: project.total }))}</span>
           </div>
         </div>
         <div class="settings-row-controls">
-          ${active ? "" : `<button class="btn btn-sm" data-activate>${icon("circle-dot", 14)} 切换</button>`}
-          <button class="btn btn-sm" data-rename>${icon("pen-line", 14)} 重命名</button>
+          ${active ? "" : `<button class="btn btn-sm" data-activate>${icon("circle-dot", 14)} ${esc(t("settings.switchProject"))}</button>`}
+          <button class="btn btn-sm" data-rename>${icon("pen-line", 14)} ${esc(t("settings.rename"))}</button>
           <button class="btn btn-sm btn-danger" data-remove ${canDelete ? "" : "disabled"}
-                  title="${canDelete ? "删除项目（保留数据文件）" : "至少保留一个项目"}">
-            ${icon("trash-2", 14)} 删除
+                  title="${esc(canDelete ? t("settings.deleteProjectTitle") : t("settings.deleteProjectDisabled"))}">
+            ${icon("trash-2", 14)} ${esc(t("common.delete"))}
           </button>
         </div>
       </div>`;
@@ -174,20 +172,20 @@ export async function render(root, ctx) {
       title,
       body: `
         <div class="field">
-          <label for="project-name">项目名</label>
+          <label for="project-name">${esc(t("settings.projectName"))}</label>
           <input class="input" id="project-name" maxlength="60"
-                 value="${esc(project ? project.name : "")}" placeholder="例如：物理实验">
+                 value="${esc(project ? project.name : "")}" placeholder="${esc(t("settings.projectNamePh"))}">
         </div>
         ${withData ? `
         <div class="field">
-          <label for="project-data">数据目录（可选）</label>
+          <label for="project-data">${esc(t("settings.projectDataDir"))}</label>
           <input class="input mono" id="project-data" spellcheck="false"
                  value="${esc(project ? project.data : "")}"
-                 placeholder="留空则使用 data/&lt;项目 id&gt;">
-          <span class="hint">相对路径相对 config.jsonc 所在目录；不会自动搬迁已有 .db。</span>
+                 placeholder="${esc(t("settings.projectDataDirPh"))}">
+          <span class="hint">${esc(t("settings.projectDataDirHint"))}</span>
         </div>` : ""}`,
-      footer: `<button class="btn" data-close>取消</button>
-               <button class="btn btn-primary" data-save>${icon("save", 15)} 保存</button>`,
+      footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button>
+               <button class="btn btn-primary" data-save>${icon("save", 15)} ${esc(t("common.save"))}</button>`,
       onMount(instance) {
         const save = instance.footer.querySelector("[data-save]");
         const input = instance.body.querySelector("#project-name");
@@ -195,7 +193,7 @@ export async function render(root, ctx) {
         const submit = () => {
           const name = input.value.trim();
           if (!name) {
-            toast("项目名不能为空", "warning");
+            toast(t("settings.projectNameRequired"), "warning");
             return;
           }
           const dataInput = instance.body.querySelector("#project-data");
@@ -211,24 +209,22 @@ export async function render(root, ctx) {
     return modal;
   }
 
-  // ------------------------------------------------------------ 服务与端口
   function paneServices() {
     const data = state.data;
     const project = data.project || {};
     return `
       <section class="settings-pane ${state.active === "services" ? "" : "hidden"}"
                data-pane-body="services">
-        <h2 class="settings-heading">服务与端口</h2>
-        <p class="settings-sub">项目 <b>${esc(project.name || "")}</b> 的中间件；开关控制是否监听，
-        改端口会立即用新端口重启（失败自动回滚），并写回 config.jsonc。</p>
+        <h2 class="settings-heading">${esc(t("settings.servicesHeading"))}</h2>
+        <p class="settings-sub">${t("settings.servicesSub", { project: esc(project.name || "") })}</p>
         <div class="settings-toolbar">
           <div class="settings-toolbar-text">
             <span class="dot ${data.running ? "up" : "down"}"></span>
-            ${data.running} 个服务正在监听，${data.total - data.running} 个已停止
+            ${esc(t("settings.servicesToolbar", { running: data.running, stopped: data.total - data.running }))}
           </div>
           <div class="actions">
-            <button class="btn btn-sm" data-bulk="start">${icon("play", 14)} 全部启动</button>
-            <button class="btn btn-sm btn-danger" data-bulk="stop">${icon("unplug", 14)} 全部停止</button>
+            <button class="btn btn-sm" data-bulk="start">${icon("play", 14)} ${esc(t("settings.startAll"))}</button>
+            <button class="btn btn-sm btn-danger" data-bulk="stop">${icon("unplug", 14)} ${esc(t("settings.stopAll"))}</button>
           </div>
         </div>
         <div class="settings-card">
@@ -236,8 +232,7 @@ export async function render(root, ctx) {
         </div>
         <div class="settings-note" style="margin-top:14px">
           ${icon("info", 15)}
-          <div>「全部启动」只启动当前项目里已配置过的服务；每个项目同一时间只能有一个同名服务，
-          端口冲突会逐条报错。控制台端口与全局日志在「连接」「数据与日志」里改。</div>
+          <div>${esc(t("settings.servicesNote"))}</div>
         </div>
       </section>`;
   }
@@ -247,10 +242,10 @@ export async function render(root, ctx) {
     const since = item.since ? Date.now() / 1000 - item.since : 0;
     const meta = [
       `<span class="mono">:${item.port}</span>`,
-      item.autoStart ? "随 serve 自启动" : "需手动启动",
+      esc(item.autoStart ? t("settings.autoStart") : t("settings.manualStart")),
       `${esc(item.dataFile)} · ${formatBytes(item.dataSize || 0)}`,
     ];
-    if (item.running && since) meta.push(`已运行 ${formatUptime(since)}`);
+    if (item.running && since) meta.push(esc(t("settings.uptimeLabel", { uptime: formatUptime(since) })));
     return `
       <div class="settings-row" data-row="${item.name}">
         <div class="settings-row-icon">${icon(iconName, 19)}</div>
@@ -266,26 +261,25 @@ export async function render(root, ctx) {
             <span>${esc(item.error)}</span></div>` : ""}
         </div>
         <div class="settings-row-controls">
-          <label class="switch" title="启动 / 停止">
+          <label class="switch" title="${esc(t("settings.toggleTitle"))}">
             <input type="checkbox" data-toggle ${item.running ? "checked" : ""}>
             <span class="track"></span>
-            <span class="switch-label">${item.running ? "已启动" : "已停止"}</span>
+            <span class="switch-label">${esc(item.running ? t("settings.stateRunning") : t("settings.stateStopped"))}</span>
           </label>
-          <label class="port-field" title="修改端口并写回 config.jsonc">
-            <span>端口</span>
+          <label class="port-field" title="${esc(t("settings.portTitle"))}">
+            <span>${esc(t("settings.portLabel"))}</span>
             <input class="input" type="number" inputmode="numeric" min="1" max="65535"
                    value="${item.port}" data-port>
           </label>
-          <button class="btn btn-sm" data-restart title="用当前端口重启">
-            ${icon("rotate-ccw", 14)} 重启
+          <button class="btn btn-sm" data-restart title="${esc(t("settings.restartTitle"))}">
+            ${icon("rotate-ccw", 14)} ${esc(t("settings.restart"))}
           </button>
           ${item.console ? `<a class="btn btn-sm btn-ghost" href="#/${item.name}"
-            title="打开 ${esc(item.label)} 控制台">${icon("arrow-up-right", 14)} 控制台</a>` : ""}
+            title="${esc(t("settings.openConsoleTitle", { label: item.label }))}">${icon("arrow-up-right", 14)} ${esc(t("settings.openConsole"))}</a>` : ""}
         </div>
       </div>`;
   }
 
-  // ------------------------------------------------------------ 连接
   function paneConnection() {
     const server = state.data.server || {};
     const bind = server.configBind || server.bind || "127.0.0.1";
@@ -293,51 +287,47 @@ export async function render(root, ctx) {
     return `
       <section class="settings-pane ${state.active === "connection" ? "" : "hidden"}"
                data-pane-body="connection">
-        <h2 class="settings-heading">连接</h2>
-        <p class="settings-sub">进程级设置（所有项目共用）。保存后写入 config.jsonc，
-        重启 serve 生效；正在运行的端口不会因为这里改了地址就立刻换绑。</p>
+        <h2 class="settings-heading">${esc(t("settings.connHeading"))}</h2>
+        <p class="settings-sub">${esc(t("settings.connSub"))}</p>
         <div class="settings-card">
           <div class="settings-form">
             ${server.legacy ? `
             <div class="settings-note">
               ${icon("circle-alert", 15)}
-              <div>当前是旧 app.ini 兼容模式（只读），设置不能保存。删除 app.ini 后重启
-              serve 会自动生成 config.jsonc。</div>
+              <div>${esc(t("settings.legacyNote"))}</div>
             </div>` : ""}
             <div class="field">
-              <label for="set-bind">监听地址</label>
+              <label for="set-bind">${esc(t("settings.bindAddress"))}</label>
               <select class="select" id="set-bind">
                 <option value="127.0.0.1" ${bind === "127.0.0.1" ? "selected" : ""}>
-                  127.0.0.1 — 仅本机访问（推荐）
+                  ${esc(t("settings.bindLocal"))}
                 </option>
                 <option value="0.0.0.0" ${bind === "0.0.0.0" ? "selected" : ""}>
-                  0.0.0.0 — 允许局域网访问
+                  ${esc(t("settings.bindLan"))}
                 </option>
-                ${known ? "" : `<option value="${esc(bind)}" selected>${esc(bind)}（自定义）</option>`}
+                ${known ? "" : `<option value="${esc(bind)}" selected>${esc(t("settings.bindCustom", { bind }))}</option>`}
               </select>
             </div>
             <div class="field">
-              <label for="set-ui-port">控制台端口</label>
+              <label for="set-ui-port">${esc(t("settings.uiPort"))}</label>
               <input class="input mono" id="set-ui-port" type="number" inputmode="numeric"
                      min="1" max="65535" value="${Number(server.uiPort) || 8080}">
-              <span class="hint">当前进程实际监听
-                <span class="mono">:${server.uiPortActual || "—"}</span>；保存后重启 serve 生效。</span>
+              <span class="hint">${t("settings.uiPortHint", { port: esc(server.uiPortActual || "—") })}</span>
             </div>
             <div class="field">
               <label class="check" style="font-weight:600;color:var(--text-soft)">
                 <input type="checkbox" id="set-verbose" ${server.verbose ? "checked" : ""}>
-                记录客户端连接与每条请求（verbose）
+                ${esc(t("settings.verboseLabel"))}
               </label>
-              <span class="hint">重启后生效；日志量会明显增加。</span>
+              <span class="hint">${esc(t("settings.verboseHint"))}</span>
             </div>
             <div class="settings-note">
               ${icon("circle-alert", 15)}
-              <div>控制台和所有中间件都没有登录鉴权。改成 <span class="mono">0.0.0.0</span>
-              后，同一局域网内的任何人都能读写这些数据文件；只在可信网络里这么做。</div>
+              <div>${t("settings.connSecurityNote")}</div>
             </div>
             <div class="settings-form-actions">
               <button class="btn btn-primary" data-save-connection ${server.legacy ? "disabled" : ""}>
-                ${icon("save", 15)} 保存连接设置
+                ${icon("save", 15)} ${esc(t("settings.saveConnection"))}
               </button>
             </div>
           </div>
@@ -345,40 +335,36 @@ export async function render(root, ctx) {
       </section>`;
   }
 
-  // ------------------------------------------------------------ 数据与日志
   function paneStorage() {
     const server = state.data.server || {};
     const project = state.data.project || {};
     return `
       <section class="settings-pane ${state.active === "storage" ? "" : "hidden"}"
                data-pane-body="storage">
-        <h2 class="settings-heading">数据与日志</h2>
-        <p class="settings-sub">项目数据目录按项目隔离；日志是进程级的。修改只写回
-        config.jsonc，重启 serve 后生效，不会自动搬迁已有的 <span class="mono">.db</span> 文件。</p>
+        <h2 class="settings-heading">${esc(t("settings.storageHeading"))}</h2>
+        <p class="settings-sub">${t("settings.storageSub")}</p>
         <div class="settings-card">
           <div class="settings-form">
             <div class="field">
-              <label for="set-project-data">项目数据目录（${esc(project.name || "")}）</label>
+              <label for="set-project-data">${esc(t("settings.storageProjectData", { project: project.name || "" }))}</label>
               <input class="input mono" id="set-project-data" value="${esc(project.data || "")}"
                      spellcheck="false">
-              <span class="hint">先停止该项目下所有服务才能改；相对路径相对 config.jsonc 所在目录。</span>
+              <span class="hint">${esc(t("settings.storageProjectDataHint"))}</span>
             </div>
             <div class="field">
-              <label for="set-log">日志文件（全局）</label>
+              <label for="set-log">${esc(t("settings.storageLog"))}</label>
               <input class="input mono" id="set-log" value="${esc(server.log || "")}"
-                     placeholder="留空表示不写日志文件" spellcheck="false">
-              <span class="hint">统一落在项目根 <span class="mono">logs/</span> 下；留空则只打 stderr。</span>
+                     placeholder="${esc(t("settings.storageLogPh"))}" spellcheck="false">
+              <span class="hint">${t("settings.storageLogHint")}</span>
             </div>
             <div class="field">
-              <label>配置文件</label>
+              <label>${esc(t("settings.storageConfig"))}</label>
               <div class="settings-readonly mono">${esc(server.configPath || "config.jsonc")}</div>
-              <span class="hint">${server.configExists
-                ? "设置页的写入都落在这个文件；保存时会规范化重写（手写注释会丢失）。"
-                : "文件尚不存在，第一次保存设置时会自动创建。"}</span>
+              <span class="hint">${esc(server.configExists ? t("settings.storageConfigExists") : t("settings.storageConfigNew"))}</span>
             </div>
             <div class="settings-form-actions">
               <button class="btn btn-primary" data-save-storage ${server.legacy ? "disabled" : ""}>
-                ${icon("save", 15)} 保存数据与日志设置
+                ${icon("save", 15)} ${esc(t("settings.saveStorage"))}
               </button>
             </div>
           </div>
@@ -386,7 +372,6 @@ export async function render(root, ctx) {
       </section>`;
   }
 
-  // ------------------------------------------------------------ 关于
   function paneAbout() {
     const data = state.data;
     const server = data.server || {};
@@ -394,36 +379,32 @@ export async function render(root, ctx) {
     return `
       <section class="settings-pane ${state.active === "about" ? "" : "hidden"}"
                data-pane-body="about">
-        <h2 class="settings-heading">关于</h2>
-        <p class="settings-sub">CartridgeDB 把一个 Python 服务 + SQLite 变成一排中间件的真协议端口；
-        多项目共用进程，各自一套端口与数据目录。</p>
+        <h2 class="settings-heading">${esc(t("settings.aboutHeading"))}</h2>
+        <p class="settings-sub">${esc(t("settings.aboutSub"))}</p>
         <div class="settings-card">
           <div class="settings-about">
             <dl class="settings-kv">
-              <dt>控制台</dt><dd>CartridgeDB Console · 1.0</dd>
-              <dt>项目</dt><dd>${formatNumber((data.projects || []).length)} 个（当前 ${esc(project.name || "")}）</dd>
-              <dt>配置文件</dt><dd class="mono">${esc(server.configPath || "")}</dd>
-              <dt>当前数据目录</dt><dd class="mono">${esc(project.data || "")}</dd>
-              <dt>监听地址</dt><dd class="mono">${esc(server.configBind || server.bind || "")}
-                （当前进程 ${esc(server.bind || "")}）</dd>
-              <dt>控制台端口</dt><dd class="mono">${server.uiPortActual || "—"}（配置 ${server.uiPort}）</dd>
-              <dt>日志</dt><dd class="mono">${esc(server.log || "（只输出到 stderr）")}</dd>
+              <dt>${esc(t("settings.aboutConsole"))}</dt><dd>CartridgeDB Console · 1.0</dd>
+              <dt>${esc(t("settings.aboutProjects"))}</dt><dd>${esc(t("settings.aboutProjectsVal", { count: formatNumber((data.projects || []).length), current: project.name || "" }))}</dd>
+              <dt>${esc(t("settings.aboutConfig"))}</dt><dd class="mono">${esc(server.configPath || "")}</dd>
+              <dt>${esc(t("settings.aboutDataDir"))}</dt><dd class="mono">${esc(project.data || "")}</dd>
+              <dt>${esc(t("settings.aboutBind"))}</dt><dd class="mono">${esc(t("settings.aboutBindVal", { config: server.configBind || server.bind || "", actual: server.bind || "" }))}</dd>
+              <dt>${esc(t("settings.aboutUiPort"))}</dt><dd class="mono">${esc(t("settings.aboutUiPortVal", { actual: server.uiPortActual || "—", config: server.uiPort }))}</dd>
+              <dt>${esc(t("settings.aboutLog"))}</dt><dd class="mono">${esc(server.log || t("settings.aboutLogStderr"))}</dd>
             </dl>
             <div class="settings-note" style="margin-top:16px">
               ${icon("shield-check", 15)}
-              <div>默认只监听 <span class="mono">127.0.0.1</span>，没有登录鉴权；控制台能直接读写数据文件，
-              不要暴露到公网。能力覆盖与各中间件的支持边界见「能力覆盖」页。</div>
+              <div>${t("settings.aboutSecurityNote")}</div>
             </div>
             <div class="settings-form-actions">
-              <a class="btn" href="#/overview">${icon("layout-dashboard", 15)} 概览</a>
-              <a class="btn" href="#/completeness">${icon("shield-check", 15)} 能力覆盖</a>
+              <a class="btn" href="#/overview">${icon("layout-dashboard", 15)} ${esc(t("shell.nav.overview"))}</a>
+              <a class="btn" href="#/completeness">${icon("shield-check", 15)} ${esc(t("shell.nav.completeness"))}</a>
             </div>
           </div>
         </div>
       </section>`;
   }
 
-  // ------------------------------------------------------------ 渲染与事件
   function paint() {
     root.innerHTML = shell();
     bind();
@@ -453,7 +434,7 @@ export async function render(root, ctx) {
     });
     root.querySelector("[data-new-project]")?.addEventListener("click", () => {
       openProjectEditor({
-        title: "新建项目",
+        title: t("settings.newProject"),
         withData: true,
         onSave: ({ name, data }) => mutate(
           async () => {
@@ -461,7 +442,7 @@ export async function render(root, ctx) {
             await ctx.reloadOverview();
             return snapshot;
           },
-          () => toast(`项目 ${name} 已创建并切换`, "success"),
+          () => toast(t("settings.projectCreated", { name }), "success"),
         ),
       });
     });
@@ -477,12 +458,12 @@ export async function render(root, ctx) {
             await ctx.reloadOverview();
             return snapshot;
           },
-          () => toast(`已切换到项目 ${project.name}`, "success"),
+          () => toast(t("shell.switchedProject", { name: project.name }), "success"),
         );
       });
       row.querySelector("[data-rename]")?.addEventListener("click", () => {
         openProjectEditor({
-          title: `重命名项目：${project.name}`,
+          title: t("settings.renameProjectTitle", { name: project.name }),
           project,
           withData: false,
           onSave: ({ name }) => mutate(
@@ -492,16 +473,15 @@ export async function render(root, ctx) {
               await ctx.reloadOverview();
               return snapshot;
             },
-            () => toast("项目名已保存", "success"),
+            () => toast(t("settings.projectRenamed"), "success"),
           ),
         });
       });
       row.querySelector("[data-remove]")?.addEventListener("click", async () => {
         const ok = await confirmDialog({
-          title: "删除项目",
-          message: `确定删除项目「${project.name}」？只会删除配置，`
-            + `数据目录 ${project.data} 里的文件会保留。`,
-          confirmText: "删除项目",
+          title: t("settings.deleteProject"),
+          message: t("settings.deleteProjectConfirm", { name: project.name, data: project.data }),
+          confirmText: t("settings.deleteProject"),
           danger: true,
         });
         if (!ok) return;
@@ -512,7 +492,7 @@ export async function render(root, ctx) {
             await ctx.reloadOverview();
             return snapshot;
           },
-          () => toast(`项目 ${project.name} 已删除`, "info"),
+          () => toast(t("settings.projectDeleted", { name: project.name }), "info"),
         );
       });
     });
@@ -527,12 +507,12 @@ export async function render(root, ctx) {
           if (toggle.checked) {
             mutate(
               () => api.post(`/api/services/${name}/start`, { port: portInput.value }),
-              () => toast(`${item.label} 已启动`, "success"),
+              () => toast(t("settings.serviceStarted", { label: item.label }), "success"),
             );
           } else {
             mutate(
               () => api.post(`/api/services/${name}/stop`),
-              () => toast(`${item.label} 已停止`, "info"),
+              () => toast(t("settings.serviceStopped", { label: item.label }), "info"),
             );
           }
         });
@@ -541,14 +521,14 @@ export async function render(root, ctx) {
         const commit = () => {
           const port = Number(portInput.value);
           if (!Number.isInteger(port) || port < 1 || port > 65535) {
-            toast("端口必须是 1-65535 的整数", "warning");
+            toast(t("settings.invalidPort"), "warning");
             paint();
             return;
           }
           if (port === item.port) return;
           mutate(
             () => api.patch(`/api/services/${name}`, { port }),
-            () => toast(`${item.label} 已切换到端口 ${port}`, "success"),
+            () => toast(t("settings.portChanged", { label: item.label, port }), "success"),
           );
         };
         portInput.addEventListener("change", commit);
@@ -563,7 +543,7 @@ export async function render(root, ctx) {
         restart.addEventListener("click", () => {
           mutate(
             () => api.post(`/api/services/${name}/restart`, { port: portInput.value }),
-            () => toast(`${item.label} 已重启`, "success"),
+            () => toast(t("settings.serviceRestarted", { label: item.label }), "success"),
           );
         });
       }
@@ -578,12 +558,12 @@ export async function render(root, ctx) {
         const uiPort = Number(root.querySelector("#set-ui-port").value);
         const verbose = root.querySelector("#set-verbose").checked;
         if (!Number.isInteger(uiPort) || uiPort < 1 || uiPort > 65535) {
-          toast("控制台端口必须是 1-65535 的整数", "warning");
+          toast(t("settings.invalidUiPort"), "warning");
           return;
         }
         mutate(
           () => api.put("/api/settings", { bind, uiPort, verbose }),
-          () => toast("连接设置已保存，重启 serve 后生效", "success"),
+          () => toast(t("settings.connSaved"), "success"),
         );
       });
     }
@@ -593,14 +573,14 @@ export async function render(root, ctx) {
         const dataDir = root.querySelector("#set-project-data").value.trim();
         const logFile = root.querySelector("#set-log").value.trim();
         if (!dataDir) {
-          toast("项目数据目录不能为空", "warning");
+          toast(t("settings.dataDirRequired"), "warning");
           return;
         }
         const projectId = (state.data.project || {}).id;
         const changedData = dataDir !== (state.data.project || {}).data;
         const changedLog = logFile !== (state.data.server || {}).log;
         if (!changedData && !changedLog) {
-          toast("没有需要保存的修改", "info");
+          toast(t("settings.noChanges"), "info");
           return;
         }
         mutate(
@@ -616,14 +596,14 @@ export async function render(root, ctx) {
             await ctx.reloadOverview();
             return snapshot;
           },
-          () => toast("数据与日志设置已保存，重启 serve 后生效", "success"),
+          () => toast(t("settings.storageSaved"), "success"),
         );
       });
     }
   }
 
   async function bulk(start, button) {
-    setBusy(button, true, start ? "启动中…" : "停止中…");
+    setBusy(button, true, start ? t("shell.starting") : t("settings.stopping"));
     try {
       const data = await api.post(
         `/api/services/${start ? "start-all" : "stop-all"}`);
@@ -632,9 +612,9 @@ export async function render(root, ctx) {
       const errors = data.errors || {};
       const failed = Object.keys(errors);
       if (failed.length) {
-        toast(`部分服务未启动：${failed.join("、")}`, "warning", 6000);
+        toast(t("settings.bulkPartial", { failed: failed.join(", ") }), "warning", 6000);
       } else {
-        toast(start ? "已启动当前项目全部服务" : "已停止当前项目全部服务", "success");
+        toast(start ? t("settings.bulkStarted") : t("settings.bulkStopped"), "success");
       }
     } catch (error) {
       showError(error);
@@ -644,7 +624,7 @@ export async function render(root, ctx) {
   }
 
   async function reload(button) {
-    if (button) setBusy(button, true, "刷新中…");
+    if (button) setBusy(button, true, t("common.refreshing"));
     try {
       state.data = await api.get("/api/services");
       await ctx.reloadOverview();
@@ -657,7 +637,7 @@ export async function render(root, ctx) {
 
   paint();
   return {
-    title: "设置",
+    title: t("settings.title"),
     refresh: () => reload(null),
   };
 }

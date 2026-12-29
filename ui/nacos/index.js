@@ -1,5 +1,6 @@
 // Nacos 注册配置控制台：服务 / 实例 / 配置 / 历史 / 命名空间。
 import { api, qs } from "../assets/api.js";
+import { t } from "../assets/i18n.js";
 import { icon } from "../assets/icons.js";
 import { bindDemo, demoButtons } from "../assets/demo.js";
 import {
@@ -35,7 +36,7 @@ export async function render(root, ctx) {
       drawFrame(root, ctx);
       await drawTab(ctx);
     },
-    title: "注册配置",
+    title: t("nacos.title"),
   };
 }
 
@@ -49,27 +50,27 @@ async function loadOverview() {
 }
 
 const TABS = [
-  { key: "services", label: "服务管理", icon: "server" },
-  { key: "configs", label: "配置管理", icon: "sliders-horizontal" },
-  { key: "namespaces", label: "命名空间", icon: "layers" },
+  { key: "services", labelKey: "nacos.tabServices", icon: "server" },
+  { key: "configs", labelKey: "nacos.tabConfigs", icon: "sliders-horizontal" },
+  { key: "namespaces", labelKey: "nacos.tabNamespaces", icon: "layers" },
 ];
 
 function drawFrame(root, ctx) {
   const namespaceOptions = state.namespaces.map((item) => {
     const value = item.namespace || "";
-    const label = value ? item.namespaceShowName || value : "public（默认）";
+    const label = value ? item.namespaceShowName || value : t("nacos.publicDefault");
     return `<option value="${esc(value)}" ${state.namespaceId === value ? "selected" : ""}>${esc(label)}</option>`;
   }).join("");
   root.innerHTML = `
     <div class="page-head">
       <div>
-        <h1 class="page-title">注册配置</h1>
-        <p class="page-sub">Nacos 兼容 · 单节点服务发现与配置中心</p>
+        <h1 class="page-title">${esc(t("nacos.title"))}</h1>
+        <p class="page-sub">${esc(t("nacos.sub"))}</p>
       </div>
       <div class="actions">
-        <select class="select" id="ns-select" style="min-width:170px" title="命名空间">${namespaceOptions}</select>
+        <select class="select" id="ns-select" style="min-width:170px" title="${esc(t("nacos.nsLabel"))}">${namespaceOptions}</select>
         ${demoButtons()}
-        <button class="btn" data-refresh>${icon("refresh-cw", 16)} 刷新</button>
+        <button class="btn" data-refresh>${icon("refresh-cw", 16)} ${esc(t("common.refresh"))}</button>
       </div>
     </div>
 
@@ -79,9 +80,9 @@ function drawFrame(root, ctx) {
 
     <div class="tabs" id="nacos-tabs">
       ${TABS.map((tab) => `<button class="tab ${state.tab === tab.key ? "active" : ""}" data-tab="${tab.key}">
-        ${icon(tab.icon, 15)} ${tab.label}</button>`).join("")}
+        ${icon(tab.icon, 15)} ${esc(t(tab.labelKey))}</button>`).join("")}
     </div>
-    <div id="nacos-content">${spinner("加载中…")}</div>`;
+    <div id="nacos-content">${spinner(t("common.loading"))}</div>`;
 
   root.querySelector("[data-refresh]").addEventListener("click", () => {
     if (state.ctx) render(state.root, state.ctx).catch(showError);
@@ -99,7 +100,7 @@ function drawFrame(root, ctx) {
 
 function statCard(label, value, hint, iconName) {
   return `<div class="stat">
-    <div class="stat-top"><span class="stat-label">${label}</span>
+    <div class="stat-top"><span class="stat-label">${esc(label)}</span>
       <span class="stat-icon">${icon(iconName, 17)}</span></div>
     <div class="stat-value">${Number(value) || 0}</div>
     <div class="stat-hint">${esc(hint || "")}</div>
@@ -108,10 +109,13 @@ function statCard(label, value, hint, iconName) {
 
 function statsHTML() {
   const stats = state.overview?.stats || {};
-  return statCard("服务", stats.services, "个服务", "server")
-    + statCard("实例", stats.instances, `${stats.healthyInstances || 0} 健康 / ${stats.unhealthyInstances || 0} 异常`, "network")
-    + statCard("配置", stats.configs, "条配置", "sliders-horizontal")
-    + statCard("命名空间", stats.namespaces, "含 public", "layers");
+  return statCard(t("nacos.statServices"), stats.services, t("nacos.hintServices"), "server")
+    + statCard(t("nacos.statInstances"), stats.instances, t("nacos.hintInstances", {
+      healthy: stats.healthyInstances || 0,
+      unhealthy: stats.unhealthyInstances || 0,
+    }), "network")
+    + statCard(t("nacos.statConfigs"), stats.configs, t("nacos.hintConfigs"), "sliders-horizontal")
+    + statCard(t("nacos.statNamespaces"), stats.namespaces, t("nacos.hintNamespaces"), "layers");
 }
 
 async function refreshStats() {
@@ -119,14 +123,13 @@ async function refreshStats() {
     await loadOverview();
     const grid = document.getElementById("nacos-stats");
     if (grid) grid.innerHTML = statsHTML();
-  } catch { /* 统计刷新失败不影响主流程 */ }
+  } catch { /* ignore */ }
 }
 
 async function switchTab(tab) {
   state.tab = tab;
   state.selectedService = null;
   location.hash = `#/nacos?tab=${tab}`;
-  // hashchange 会触发整页重绘；这里不直接 drawTab，避免重复请求
 }
 
 async function drawTab(ctx) {
@@ -142,11 +145,9 @@ async function drawTab(ctx) {
   }
 }
 
-// ---------------------------------------------------------------- 服务
-
 async function drawServices(ctx) {
   const holder = document.getElementById("nacos-content");
-  holder.innerHTML = spinner("正在读取服务…");
+  holder.innerHTML = spinner(t("nacos.loadingServices"));
   const data = await api.get(`/api/nacos/services${qs({
     namespaceId: state.namespaceId,
     groupName: state.groupName,
@@ -161,19 +162,19 @@ async function drawServices(ctx) {
         <div class="form-row" style="flex:1">
           <div class="search-box">
             ${icon("search", 15)}
-            <input class="input" id="svc-filter" placeholder="服务名关键词…" value="${esc(state.serviceFilter)}">
+            <input class="input" id="svc-filter" placeholder="${esc(t("nacos.svcFilterPh"))}" value="${esc(state.serviceFilter)}">
           </div>
-          <input class="input" id="svc-group" placeholder="分组（DEFAULT_GROUP）" value="${esc(state.groupName)}" style="max-width:200px">
+          <input class="input" id="svc-group" placeholder="${esc(t("nacos.svcGroupPh"))}" value="${esc(state.groupName)}" style="max-width:200px">
         </div>
         <div class="actions">
-          <span class="muted" style="font-size:12px">${data.count} 个服务</span>
-          <button class="btn btn-primary btn-sm" data-create-service>${icon("plus", 15)} 新建服务</button>
+          <span class="muted" style="font-size:12px">${esc(t("nacos.servicesCount", { count: data.count }))}</span>
+          <button class="btn btn-primary btn-sm" data-create-service>${icon("plus", 15)} ${esc(t("nacos.newService"))}</button>
         </div>
       </div>
       <div class="table-wrap">
         <table class="table">
-          <thead><tr><th>服务名</th><th>分组</th><th>实例</th><th>健康</th>
-            <th class="hide-sm">保护阈值</th><th class="actions-cell">操作</th></tr></thead>
+          <thead><tr><th>${esc(t("nacos.colServiceName"))}</th><th>${esc(t("nacos.colGroup"))}</th><th>${esc(t("nacos.statInstances"))}</th><th>${esc(t("nacos.colHealthy"))}</th>
+            <th class="hide-sm">${esc(t("nacos.colThreshold"))}</th><th class="actions-cell">${esc(t("common.actions"))}</th></tr></thead>
           <tbody>
             ${services.map((service) => `
               <tr class="row-click" data-service="${esc(service.name)}" data-group="${esc(service.groupName)}">
@@ -185,8 +186,8 @@ async function drawServices(ctx) {
                   : `<span class="badge danger"><span class="dot down"></span>0</span>`}</td>
                 <td class="hide-sm">${(Number(service.protectThreshold) * 100).toFixed(0)}%</td>
                 <td class="actions-cell">
-                  <button class="btn btn-sm" data-detail="${esc(service.name)}">详情 ${icon("chevron-right", 13)}</button>
-                  <button class="icon-btn danger" data-del-service="${esc(service.name)}" title="删除">${icon("trash-2", 16)}</button>
+                  <button class="btn btn-sm" data-detail="${esc(service.name)}">${esc(t("common.detail"))} ${icon("chevron-right", 13)}</button>
+                  <button class="icon-btn danger" data-del-service="${esc(service.name)}" title="${esc(t("common.delete"))}">${icon("trash-2", 16)}</button>
                 </td>
               </tr>`).join("")}
           </tbody>
@@ -199,9 +200,9 @@ async function drawServices(ctx) {
   if (!services.length) {
     empty.innerHTML = emptyState({
       iconName: "server",
-      title: "还没有服务",
-      text: "注册实例会自动创建服务，也可以先显式创建服务。",
-      action: `<button class="btn btn-primary" data-empty-create>${icon("plus", 16)} 新建服务</button>`,
+      title: t("nacos.noServicesTitle"),
+      text: t("nacos.noServicesText"),
+      action: `<button class="btn btn-primary" data-empty-create>${icon("plus", 16)} ${esc(t("nacos.newService"))}</button>`,
     });
     empty.querySelector("[data-empty-create]").addEventListener("click", () => createService(ctx));
   }
@@ -255,7 +256,7 @@ async function drawServiceDetail(ctx) {
   const holder = document.getElementById("nacos-content");
   if (!holder) return;
   const service = state.selectedService;
-  holder.innerHTML = spinner("正在读取服务详情…");
+  holder.innerHTML = spinner(t("nacos.loadingServiceDetail"));
   const data = await api.get(`/api/nacos/service${qs({
     namespaceId: state.namespaceId,
     groupName: service.groupName,
@@ -265,7 +266,7 @@ async function drawServiceDetail(ctx) {
   const instances = data.instances || [];
   const healthy = instances.filter((item) => item.healthy).length;
   holder.innerHTML = `
-    <a class="btn btn-sm btn-ghost" href="javascript:void(0)" data-back style="margin-bottom:10px">${icon("arrow-left", 15)} 服务列表</a>
+    <a class="btn btn-sm btn-ghost" href="javascript:void(0)" data-back style="margin-bottom:10px">${icon("arrow-left", 15)} ${esc(t("nacos.backToServices"))}</a>
     <div class="card" style="margin-bottom:16px">
       <div class="card-body">
         <div class="bucket-head">
@@ -273,32 +274,32 @@ async function drawServiceDetail(ctx) {
           <div style="flex:1;min-width:0">
             <div class="bucket-name">${esc(detail.name)}</div>
             <div class="bucket-meta">
-              <span>分组 <b>${esc(detail.groupName)}</b></span>
-              <span>命名空间 <b>${esc(detail.namespaceId)}</b></span>
-              <span>类型 <b>${detail.ephemeral ? "临时" : "持久"}</b></span>
-              <span>保护阈值 <b>${(Number(detail.protectThreshold) * 100).toFixed(0)}%</b></span>
-              <span>实例 <b>${instances.length}</b> · 健康 <b>${healthy}</b></span>
+              <span>${t("nacos.metaGroup", { group: esc(detail.groupName) })}</span>
+              <span>${t("nacos.metaNs", { ns: esc(detail.namespaceId) })}</span>
+              <span>${t("nacos.metaType", { type: esc(detail.ephemeral ? t("nacos.ephemeral") : t("nacos.persistent")) })}</span>
+              <span>${t("nacos.metaThreshold", { pct: (Number(detail.protectThreshold) * 100).toFixed(0) })}</span>
+              <span>${t("nacos.metaInstances", { total: instances.length, healthy })}</span>
             </div>
           </div>
           <div class="actions">
-            <button class="btn" data-edit-service>${icon("pen-line", 16)} 编辑</button>
-            <button class="btn btn-primary" data-add-instance>${icon("plus", 16)} 注册实例</button>
+            <button class="btn" data-edit-service>${icon("pen-line", 16)} ${esc(t("common.edit"))}</button>
+            <button class="btn btn-primary" data-add-instance>${icon("plus", 16)} ${esc(t("nacos.registerInstance"))}</button>
           </div>
         </div>
         ${Object.keys(detail.metadata || {}).length ? `<div class="muted" style="margin-top:12px;font-size:12px">
-          元数据：${Object.entries(detail.metadata).map(([key, value]) => `<code class="mono">${esc(key)}=${esc(value)}</code>`).join(" ")}</div>` : ""}
+          ${esc(t("nacos.metadataPrefix"))} ${Object.entries(detail.metadata).map(([key, value]) => `<code class="mono">${esc(key)}=${esc(value)}</code>`).join(" ")}</div>` : ""}
       </div>
     </div>
     <div class="card">
       <div class="card-head">
-        <div><h2 class="card-title">实例</h2><p class="card-sub">心跳、权重、启停与元数据</p></div>
-        <div class="actions"><span class="muted" style="font-size:12px">${instances.length} 个实例</span></div>
+        <div><h2 class="card-title">${esc(t("nacos.statInstances"))}</h2><p class="card-sub">${esc(t("nacos.instancesSub"))}</p></div>
+        <div class="actions"><span class="muted" style="font-size:12px">${esc(t("nacos.instancesCount", { count: instances.length }))}</span></div>
       </div>
       <div class="table-wrap">
         <table class="table">
-          <thead><tr><th>IP : PORT</th><th>集群</th><th>权重</th><th>健康</th>
-            <th class="hide-sm">启用</th><th class="hide-sm">临时</th>
-            <th class="hide-sm">最后心跳</th><th class="actions-cell">操作</th></tr></thead>
+          <thead><tr><th>IP : PORT</th><th>${esc(t("nacos.colCluster"))}</th><th>${esc(t("nacos.colWeight"))}</th><th>${esc(t("nacos.colHealthy"))}</th>
+            <th class="hide-sm">${esc(t("nacos.colEnabled"))}</th><th class="hide-sm">${esc(t("nacos.ephemeral"))}</th>
+            <th class="hide-sm">${esc(t("nacos.colLastBeat"))}</th><th class="actions-cell">${esc(t("common.actions"))}</th></tr></thead>
           <tbody>
             ${instances.map((item) => `
               <tr>
@@ -306,15 +307,15 @@ async function drawServiceDetail(ctx) {
                 <td><span class="badge outline">${esc(item.clusterName)}</span></td>
                 <td>${item.weight}</td>
                 <td>${item.healthy
-                  ? `<span class="badge success"><span class="dot up"></span>健康</span>`
-                  : `<span class="badge danger"><span class="dot down"></span>异常</span>`}</td>
-                <td class="hide-sm">${item.enabled ? "是" : '<span class="muted">否</span>'}</td>
-                <td class="hide-sm">${item.ephemeral ? "是" : "否"}</td>
+                  ? `<span class="badge success"><span class="dot up"></span>${esc(t("nacos.healthy"))}</span>`
+                  : `<span class="badge danger"><span class="dot down"></span>${esc(t("nacos.unhealthy"))}</span>`}</td>
+                <td class="hide-sm">${item.enabled ? esc(t("common.yes")) : `<span class="muted">${esc(t("common.no"))}</span>`}</td>
+                <td class="hide-sm">${item.ephemeral ? esc(t("common.yes")) : esc(t("common.no"))}</td>
                 <td class="hide-sm muted" title="${formatDate(item.lastBeat)}">${formatRelative(item.lastBeat)}</td>
                 <td class="actions-cell">
-                  <button class="icon-btn" data-beat="${esc(item.ip)}|${item.port}|${esc(item.clusterName)}" title="发送心跳">${icon("activity", 16)}</button>
-                  <button class="icon-btn" data-edit-instance="${esc(item.ip)}|${item.port}|${esc(item.clusterName)}" title="编辑">${icon("pen-line", 16)}</button>
-                  <button class="icon-btn danger" data-del-instance="${esc(item.ip)}|${item.port}|${esc(item.clusterName)}" title="注销">${icon("trash-2", 16)}</button>
+                  <button class="icon-btn" data-beat="${esc(item.ip)}|${item.port}|${esc(item.clusterName)}" title="${esc(t("nacos.sendBeatTitle"))}">${icon("activity", 16)}</button>
+                  <button class="icon-btn" data-edit-instance="${esc(item.ip)}|${item.port}|${esc(item.clusterName)}" title="${esc(t("common.edit"))}">${icon("pen-line", 16)}</button>
+                  <button class="icon-btn danger" data-del-instance="${esc(item.ip)}|${item.port}|${esc(item.clusterName)}" title="${esc(t("nacos.deregister"))}">${icon("trash-2", 16)}</button>
                 </td>
               </tr>`).join("")}
           </tbody>
@@ -326,9 +327,9 @@ async function drawServiceDetail(ctx) {
   if (!instances.length) {
     holder.querySelector("#inst-empty").innerHTML = emptyState({
       iconName: "network",
-      title: "还没有实例",
-      text: "注册一个实例后，服务才会出现在 Nacos 客户端看到的结果里。",
-      action: `<button class="btn btn-primary" data-empty-instance>${icon("plus", 16)} 注册实例</button>`,
+      title: t("nacos.noInstancesTitle"),
+      text: t("nacos.noInstancesText"),
+      action: `<button class="btn btn-primary" data-empty-instance>${icon("plus", 16)} ${esc(t("nacos.registerInstance"))}</button>`,
     });
     holder.querySelector("[data-empty-instance]").addEventListener("click", () => registerInstance(ctx));
   }
@@ -359,8 +360,6 @@ async function drawServiceDetail(ctx) {
   refreshStats();
 }
 
-// ---------------------------------------------------------------- 服务操作
-
 function metadataString(value) {
   try { return JSON.stringify(value || {}, null, 2); } catch { return "{}"; }
 }
@@ -370,29 +369,29 @@ function parseMetadata(text) {
   if (!value) return {};
   const parsed = JSON.parse(value);
   if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
-    throw new Error("元数据必须是 JSON 对象");
+    throw new Error(t("nacos.metadataErr"));
   }
   return parsed;
 }
 
 function createService(ctx) {
   const modal = openModal({
-    title: "新建服务",
+    title: t("nacos.newService"),
     body: `<div class="form-grid">
-      <div class="field"><label>服务名</label>
+      <div class="field"><label>${esc(t("nacos.colServiceName"))}</label>
         <input class="input" id="svc-name" placeholder="detector-readout" autocomplete="off"></div>
-      <div class="field"><label>分组</label>
+      <div class="field"><label>${esc(t("nacos.colGroup"))}</label>
         <input class="input" id="svc-group-name" value="DEFAULT_GROUP"></div>
-      <div class="field full"><label>保护阈值（0–1）</label>
+      <div class="field full"><label>${esc(t("nacos.thresholdLabel"))}</label>
         <input class="input" id="svc-threshold" value="0" type="number" min="0" max="1" step="0.1">
-        <div class="hint">健康实例比例低于该值时，Nacos 会把全部实例返回给客户端。</div></div>
-      <div class="field full"><label>元数据（JSON）</label>
+        <div class="hint">${esc(t("nacos.thresholdHint"))}</div></div>
+      <div class="field full"><label>${esc(t("nacos.metadataJsonLabel"))}</label>
         <textarea class="textarea" id="svc-metadata" style="min-height:90px">{}</textarea></div>
-      <div class="field full"><label class="check"><input type="checkbox" id="svc-ephemeral" checked> 临时服务（允许注册临时实例）</label>
-        <div class="hint">取消勾选会创建持久服务，只能注册持久实例（与 Nacos 一致）。</div></div>
+      <div class="field full"><label class="check"><input type="checkbox" id="svc-ephemeral" checked> ${esc(t("nacos.ephemeralSvcCheck"))}</label>
+        <div class="hint">${esc(t("nacos.ephemeralSvcHint"))}</div></div>
     </div>`,
-    footer: `<button class="btn" data-close>取消</button>
-             <button class="btn btn-primary" data-submit>${icon("plus", 15)} 创建</button>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button>
+             <button class="btn btn-primary" data-submit>${icon("plus", 15)} ${esc(t("common.create"))}</button>`,
     onMount: (m) => {
       const submit = async () => {
         const button = m.footer.querySelector("[data-submit]");
@@ -408,7 +407,7 @@ function createService(ctx) {
             metadata,
           });
           modal.close();
-          toast("服务已创建", "success");
+          toast(t("nacos.serviceCreated"), "success");
           await drawServices(ctx);
         } catch (error) { showError(error); }
         finally { button.disabled = false; }
@@ -420,17 +419,17 @@ function createService(ctx) {
 
 function editService(detail, ctx) {
   const modal = openModal({
-    title: "编辑服务",
+    title: t("nacos.editService"),
     body: `<div class="form-grid">
-      <div class="field"><label>服务名</label><input class="input" value="${esc(detail.name)}" disabled></div>
-      <div class="field"><label>分组</label><input class="input" value="${esc(detail.groupName)}" disabled></div>
-      <div class="field full"><label>保护阈值（0–1）</label>
+      <div class="field"><label>${esc(t("nacos.colServiceName"))}</label><input class="input" value="${esc(detail.name)}" disabled></div>
+      <div class="field"><label>${esc(t("nacos.colGroup"))}</label><input class="input" value="${esc(detail.groupName)}" disabled></div>
+      <div class="field full"><label>${esc(t("nacos.thresholdLabel"))}</label>
         <input class="input" id="edit-threshold" type="number" min="0" max="1" step="0.1" value="${Number(detail.protectThreshold) || 0}"></div>
-      <div class="field full"><label>元数据（JSON）</label>
+      <div class="field full"><label>${esc(t("nacos.metadataJsonLabel"))}</label>
         <textarea class="textarea" id="edit-metadata" style="min-height:120px">${esc(metadataString(detail.metadata))}</textarea></div>
     </div>`,
-    footer: `<button class="btn" data-close>取消</button>
-             <button class="btn btn-primary" data-submit>${icon("save", 15)} 保存</button>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button>
+             <button class="btn btn-primary" data-submit>${icon("save", 15)} ${esc(t("common.save"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-submit]").addEventListener("click", async () => {
         try {
@@ -442,7 +441,7 @@ function editService(detail, ctx) {
             metadata: parseMetadata(m.body.querySelector("#edit-metadata").value),
           });
           modal.close();
-          toast("服务已更新", "success");
+          toast(t("nacos.serviceUpdated"), "success");
           await drawServiceDetail(ctx);
         } catch (error) { showError(error); }
       });
@@ -452,40 +451,38 @@ function editService(detail, ctx) {
 
 async function deleteService(name, group, ctx) {
   if (!await confirmDialog({
-    title: "删除服务",
-    message: `确定删除服务 ${name}？服务下有实例时无法删除，需先注销实例。`,
-    confirmText: "删除服务", danger: true,
+    title: t("nacos.deleteService"),
+    message: t("nacos.deleteServiceConfirm", { name }),
+    confirmText: t("nacos.deleteService"), danger: true,
   })) return;
   try {
     await api.del(`/api/nacos/service${qs({
       namespaceId: state.namespaceId, groupName: group, serviceName: name,
     })}`);
-    toast("服务已删除", "success");
+    toast(t("nacos.serviceDeleted"), "success");
     state.selectedService = null;
     await drawServices(ctx);
   } catch (error) { showError(error); }
 }
 
-// ---------------------------------------------------------------- 实例操作
-
 function instanceForm(item) {
   return `<div class="form-grid">
     <div class="field"><label>IP</label>
       <input class="input" id="inst-ip" value="${esc(item?.ip || "127.0.0.1")}" ${item ? "disabled" : ""}></div>
-    <div class="field"><label>端口</label>
+    <div class="field"><label>${esc(t("settings.portLabel"))}</label>
       <input class="input" id="inst-port" type="number" value="${item?.port || 8080}" ${item ? "disabled" : ""}></div>
-    <div class="field"><label>集群</label>
+    <div class="field"><label>${esc(t("nacos.colCluster"))}</label>
       <input class="input" id="inst-cluster" value="${esc(item?.clusterName || "DEFAULT")}" ${item ? "disabled" : ""}></div>
-    <div class="field"><label>权重</label>
+    <div class="field"><label>${esc(t("nacos.colWeight"))}</label>
       <input class="input" id="inst-weight" type="number" step="0.1" value="${item?.weight ?? 1}"></div>
-    <div class="field full"><label>状态</label>
+    <div class="field full"><label>${esc(t("common.status"))}</label>
       <div class="form-row">
-        <label class="check"><input type="checkbox" id="inst-enabled" ${item?.enabled === false ? "" : "checked"}> 启用</label>
-        <label class="check"><input type="checkbox" id="inst-healthy" ${item?.healthy === false ? "" : "checked"}> 健康</label>
-        <label class="check"><input type="checkbox" id="inst-ephemeral" ${item?.ephemeral === false ? "" : "checked"}> 临时实例</label>
+        <label class="check"><input type="checkbox" id="inst-enabled" ${item?.enabled === false ? "" : "checked"}> ${esc(t("nacos.colEnabled"))}</label>
+        <label class="check"><input type="checkbox" id="inst-healthy" ${item?.healthy === false ? "" : "checked"}> ${esc(t("nacos.healthy"))}</label>
+        <label class="check"><input type="checkbox" id="inst-ephemeral" ${item?.ephemeral === false ? "" : "checked"}> ${esc(t("nacos.ephemeralInstance"))}</label>
       </div>
-      <div class="hint">临时实例超过心跳超时会被标记不健康，再超时会被删除；持久实例不会过期。</div></div>
-    <div class="field full"><label>元数据（JSON）</label>
+      <div class="hint">${esc(t("nacos.ephemeralInstanceHint"))}</div></div>
+    <div class="field full"><label>${esc(t("nacos.metadataJsonLabel"))}</label>
       <textarea class="textarea" id="inst-metadata" style="min-height:100px">${esc(metadataString(item?.metadata))}</textarea></div>
   </div>`;
 }
@@ -493,10 +490,10 @@ function instanceForm(item) {
 function registerInstance(ctx) {
   const service = state.selectedService;
   const modal = openModal({
-    title: "注册实例",
+    title: t("nacos.registerInstance"),
     body: instanceForm(null),
-    footer: `<button class="btn" data-close>取消</button>
-             <button class="btn btn-primary" data-submit>${icon("plus", 15)} 注册</button>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button>
+             <button class="btn btn-primary" data-submit>${icon("plus", 15)} ${esc(t("nacos.registerBtn"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-submit]").addEventListener("click", async () => {
         try {
@@ -514,7 +511,7 @@ function registerInstance(ctx) {
             metadata: parseMetadata(m.body.querySelector("#inst-metadata").value),
           });
           modal.close();
-          toast("实例已注册", "success");
+          toast(t("nacos.instanceRegistered"), "success");
           await drawServiceDetail(ctx);
         } catch (error) { showError(error); }
       });
@@ -525,10 +522,10 @@ function registerInstance(ctx) {
 function editInstance(item, ctx) {
   const service = state.selectedService;
   const modal = openModal({
-    title: "编辑实例",
+    title: t("nacos.editInstance"),
     body: instanceForm(item),
-    footer: `<button class="btn" data-close>取消</button>
-             <button class="btn btn-primary" data-submit>${icon("save", 15)} 保存</button>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button>
+             <button class="btn btn-primary" data-submit>${icon("save", 15)} ${esc(t("common.save"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-submit]").addEventListener("click", async () => {
         try {
@@ -546,7 +543,7 @@ function editInstance(item, ctx) {
             metadata: parseMetadata(m.body.querySelector("#inst-metadata").value),
           });
           modal.close();
-          toast("实例已更新", "success");
+          toast(t("nacos.instanceUpdated"), "success");
           await drawServiceDetail(ctx);
         } catch (error) { showError(error); }
       });
@@ -564,7 +561,7 @@ async function sendBeat(value, ctx) {
       groupName: service.groupName,
       ip, port: Number(port), clusterName: cluster,
     });
-    toast("心跳已发送", "success");
+    toast(t("nacos.beatSent"), "success");
     await drawServiceDetail(ctx);
   } catch (error) { showError(error); }
 }
@@ -572,9 +569,9 @@ async function sendBeat(value, ctx) {
 async function deleteInstance(ip, port, cluster, ctx) {
   const service = state.selectedService;
   if (!await confirmDialog({
-    title: "注销实例",
-    message: `确定注销实例 ${ip}:${port}？`,
-    confirmText: "注销", danger: true,
+    title: t("nacos.deregisterInstance"),
+    message: t("nacos.deregisterConfirm", { ip, port }),
+    confirmText: t("nacos.deregister"), danger: true,
   })) return;
   try {
     await api.del("/api/nacos/instances", {
@@ -583,16 +580,14 @@ async function deleteInstance(ip, port, cluster, ctx) {
       groupName: service.groupName,
       ip, port: Number(port), clusterName: cluster,
     });
-    toast("实例已注销", "success");
+    toast(t("nacos.instanceDeregistered"), "success");
     await drawServiceDetail(ctx);
   } catch (error) { showError(error); }
 }
 
-// ---------------------------------------------------------------- 配置
-
 async function drawConfigs(ctx) {
   const holder = document.getElementById("nacos-content");
-  holder.innerHTML = spinner("正在读取配置…");
+  holder.innerHTML = spinner(t("nacos.loadingConfigs"));
   const data = await api.get(`/api/nacos/configs${qs({
     namespaceId: state.namespaceId,
     group: state.configGroup,
@@ -607,19 +602,19 @@ async function drawConfigs(ctx) {
         <div class="form-row" style="flex:1">
           <div class="search-box">
             ${icon("search", 15)}
-            <input class="input" id="cfg-filter" placeholder="Data ID 模糊搜索…" value="${esc(state.configFilter)}">
+            <input class="input" id="cfg-filter" placeholder="${esc(t("nacos.cfgFilterPh"))}" value="${esc(state.configFilter)}">
           </div>
-          <input class="input" id="cfg-group" placeholder="分组（全部）" value="${esc(state.configGroup)}" style="max-width:220px">
+          <input class="input" id="cfg-group" placeholder="${esc(t("nacos.cfgGroupPh"))}" value="${esc(state.configGroup)}" style="max-width:220px">
         </div>
         <div class="actions">
-          <span class="muted" style="font-size:12px">${data.count} 条配置</span>
-          <button class="btn btn-primary btn-sm" data-create-config>${icon("plus", 15)} 新建配置</button>
+          <span class="muted" style="font-size:12px">${esc(t("nacos.configsCount", { count: data.count }))}</span>
+          <button class="btn btn-primary btn-sm" data-create-config>${icon("plus", 15)} ${esc(t("nacos.newConfig"))}</button>
         </div>
       </div>
       <div class="table-wrap">
         <table class="table">
-          <thead><tr><th>Data ID</th><th>Group</th><th>格式</th>
-            <th class="hide-sm">归属应用</th><th class="hide-sm">更新时间</th><th class="actions-cell">操作</th></tr></thead>
+          <thead><tr><th>Data ID</th><th>Group</th><th>${esc(t("nacos.colFormat"))}</th>
+            <th class="hide-sm">${esc(t("nacos.colApp"))}</th><th class="hide-sm">${esc(t("s3.colModified"))}</th><th class="actions-cell">${esc(t("common.actions"))}</th></tr></thead>
           <tbody>
             ${configs.map((item) => `
               <tr class="row-click" data-config="${esc(item.dataId)}" data-cfg-group="${esc(item.group)}">
@@ -629,9 +624,9 @@ async function drawConfigs(ctx) {
                 <td class="hide-sm muted">${esc(item.appName || "—")}</td>
                 <td class="hide-sm muted">${formatDate(item.modified)}</td>
                 <td class="actions-cell">
-                  <button class="icon-btn" data-cfg-edit="${esc(item.dataId)}|${esc(item.group)}" title="编辑">${icon("pen-line", 16)}</button>
-                  <button class="icon-btn" data-cfg-history="${esc(item.dataId)}|${esc(item.group)}" title="历史版本">${icon("history", 16)}</button>
-                  <button class="icon-btn danger" data-cfg-del="${esc(item.dataId)}|${esc(item.group)}" title="删除">${icon("trash-2", 16)}</button>
+                  <button class="icon-btn" data-cfg-edit="${esc(item.dataId)}|${esc(item.group)}" title="${esc(t("common.edit"))}">${icon("pen-line", 16)}</button>
+                  <button class="icon-btn" data-cfg-history="${esc(item.dataId)}|${esc(item.group)}" title="${esc(t("nacos.historyTitle"))}">${icon("history", 16)}</button>
+                  <button class="icon-btn danger" data-cfg-del="${esc(item.dataId)}|${esc(item.group)}" title="${esc(t("common.delete"))}">${icon("trash-2", 16)}</button>
                 </td>
               </tr>`).join("")}
           </tbody>
@@ -643,9 +638,9 @@ async function drawConfigs(ctx) {
   if (!configs.length) {
     holder.querySelector("#cfg-empty").innerHTML = emptyState({
       iconName: "sliders-horizontal",
-      title: "还没有配置",
-      text: "创建第一条配置，然后用 Nacos 客户端或 /nacos/v1/cs/configs 读取。",
-      action: `<button class="btn btn-primary" data-empty-config>${icon("plus", 16)} 新建配置</button>`,
+      title: t("nacos.noConfigsTitle"),
+      text: t("nacos.noConfigsText"),
+      action: `<button class="btn btn-primary" data-empty-config>${icon("plus", 16)} ${esc(t("nacos.newConfig"))}</button>`,
     });
     holder.querySelector("[data-empty-config]").addEventListener("click", () => editConfig(null, null, ctx));
   }
@@ -709,27 +704,27 @@ async function editConfig(dataId, group, ctx) {
   }
   const isEdit = Boolean(dataId);
   const modal = openModal({
-    title: isEdit ? "编辑配置" : "新建配置",
+    title: isEdit ? t("nacos.editConfig") : t("nacos.newConfig"),
     wide: true,
     body: `<div class="form-grid">
       <div class="field"><label>Data ID</label>
         <input class="input" id="cfg-data-id" value="${esc(item.dataId)}" ${isEdit ? "disabled" : ""} placeholder="application.yaml"></div>
       <div class="field"><label>Group</label>
         <input class="input" id="cfg-group-name" value="${esc(item.group)}" ${isEdit ? "disabled" : ""}></div>
-      <div class="field"><label>格式</label>
+      <div class="field"><label>${esc(t("nacos.colFormat"))}</label>
         <select class="select" id="cfg-type">
-          ${["yaml", "properties", "json", "xml", "text", "html"].map((type) => `<option value="${type}" ${item.type === type ? "selected" : ""}>${type}</option>`).join("")}
+          ${["yaml", "properties", "json", "xml", "text", "html"].map((tp) => `<option value="${tp}" ${item.type === tp ? "selected" : ""}>${tp}</option>`).join("")}
         </select></div>
-      <div class="field"><label>归属应用</label>
+      <div class="field"><label>${esc(t("nacos.colApp"))}</label>
         <input class="input" id="cfg-app" value="${esc(item.appName || "")}" placeholder="demo"></div>
-      <div class="field full"><label>标签</label>
-        <input class="input" id="cfg-tags" value="${esc(item.tags || "")}" placeholder="逗号分隔"></div>
-      <div class="field full"><label>配置内容</label>
+      <div class="field full"><label>${esc(t("nacos.tagsLabel"))}</label>
+        <input class="input" id="cfg-tags" value="${esc(item.tags || "")}" placeholder="${esc(t("nacos.tagsPh"))}"></div>
+      <div class="field full"><label>${esc(t("nacos.contentLabel"))}</label>
         <textarea class="textarea" id="cfg-content" style="min-height:300px" spellcheck="false">${esc(item.content || "")}</textarea></div>
     </div>`,
-    footer: `<span class="left muted" style="font-size:12px">${isEdit ? `当前 MD5：${esc(item.md5 || "")}` : "保存后立即可被 Nacos 客户端读取"}</span>
-             <button class="btn" data-close>取消</button>
-             <button class="btn btn-primary" data-submit>${icon("save", 15)} 发布</button>`,
+    footer: `<span class="left muted" style="font-size:12px">${esc(isEdit ? t("nacos.currentMd5", { md5: item.md5 || "" }) : t("nacos.publishImmediateHint"))}</span>
+             <button class="btn" data-close>${esc(t("common.cancel"))}</button>
+             <button class="btn btn-primary" data-submit>${icon("save", 15)} ${esc(t("mqtt.publishBtn"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-submit]").addEventListener("click", async () => {
         try {
@@ -743,7 +738,7 @@ async function editConfig(dataId, group, ctx) {
             content: m.body.querySelector("#cfg-content").value,
           });
           modal.close();
-          toast("配置已发布", "success");
+          toast(t("nacos.configPublished"), "success");
           await drawConfigs(ctx);
         } catch (error) { showError(error); }
       });
@@ -753,15 +748,15 @@ async function editConfig(dataId, group, ctx) {
 
 async function deleteConfig(dataId, group, ctx) {
   if (!await confirmDialog({
-    title: "删除配置",
-    message: `确定删除 ${group} / ${dataId}？历史版本会保留。`,
-    confirmText: "删除", danger: true,
+    title: t("nacos.deleteConfig"),
+    message: t("nacos.deleteConfigConfirm", { group, dataId }),
+    confirmText: t("common.delete"), danger: true,
   })) return;
   try {
     await api.del(`/api/nacos/configs${qs({
       namespaceId: state.namespaceId, group, dataId,
     })}`);
-    toast("配置已删除", "success");
+    toast(t("nacos.configDeleted"), "success");
     await drawConfigs(ctx);
   } catch (error) { showError(error); }
 }
@@ -772,28 +767,28 @@ async function showHistory(dataId, group) {
       namespaceId: state.namespaceId, group, dataId, pageSize: 50,
     })}`);
     const items = data.history || [];
-    const modal = openModal({
-      title: `历史版本 · ${dataId}`,
+    openModal({
+      title: t("nacos.historyModalTitle", { dataId }),
       wide: true,
-      body: `<div class="muted" style="font-size:12px;margin-bottom:8px">${group} · 共 ${data.count || items.length} 个版本</div>
+      body: `<div class="muted" style="font-size:12px;margin-bottom:8px">${esc(t("nacos.historyMeta", { group, count: data.count || items.length }))}</div>
         <div class="table-wrap" style="max-height:260px">
-          <table class="table"><thead><tr><th>操作</th><th>时间</th><th>来源</th><th></th></tr></thead>
-          <tbody>${items.map((item, index) => `
+          <table class="table"><thead><tr><th>${esc(t("nacos.colOp"))}</th><th>${esc(t("common.time"))}</th><th>${esc(t("nacos.colSource"))}</th><th></th></tr></thead>
+          <tbody>${items.map((item) => `
             <tr class="row-click" data-history="${esc(item.id)}">
               <td>${opBadge(item.opType)}</td>
               <td class="muted">${esc(formatIso(item.lastModifiedTime || item.createdTime))}</td>
               <td class="muted">${esc(item.srcUser || item.srcIp || "—")}</td>
-              <td class="actions-cell"><button class="link-btn">查看</button></td>
+              <td class="actions-cell"><button class="link-btn">${esc(t("nacos.viewBtn"))}</button></td>
             </tr>`).join("")}</tbody></table>
         </div>
-        <div class="field full"><label>版本内容</label>
-          <div class="preview-box" id="history-preview" style="min-height:140px"><span class="muted">选择一条历史记录查看内容</span></div></div>`,
-      footer: `<button class="btn" data-close>关闭</button>`,
+        <div class="field full"><label>${esc(t("nacos.versionContent"))}</label>
+          <div class="preview-box" id="history-preview" style="min-height:140px"><span class="muted">${esc(t("nacos.selectHistoryHint"))}</span></div></div>`,
+      footer: `<button class="btn" data-close>${esc(t("common.close"))}</button>`,
       onMount: (m) => {
         const preview = m.body.querySelector("#history-preview");
         m.body.querySelectorAll("[data-history]").forEach((row) => {
           row.addEventListener("click", async () => {
-            preview.innerHTML = spinner("读取中…");
+            preview.innerHTML = spinner(t("common.loading"));
             try {
               const detail = await api.get(`/api/nacos/config/history/detail?id=${encodeURIComponent(row.dataset.history)}`);
               preview.innerHTML = `<pre>${esc(detail.content || "")}</pre>`;
@@ -808,39 +803,37 @@ async function showHistory(dataId, group) {
 
 function opBadge(opType) {
   const value = String(opType || "").trim();
-  if (value === "I") return `<span class="badge success">新增</span>`;
-  if (value === "U") return `<span class="badge info">更新</span>`;
-  if (value === "D") return `<span class="badge danger">删除</span>`;
+  if (value === "I") return `<span class="badge success">${esc(t("nacos.opInsert"))}</span>`;
+  if (value === "U") return `<span class="badge info">${esc(t("nacos.opUpdate"))}</span>`;
+  if (value === "D") return `<span class="badge danger">${esc(t("nacos.opDelete"))}</span>`;
   return `<span class="badge outline">${esc(value || "—")}</span>`;
 }
 
-// ---------------------------------------------------------------- 命名空间
-
 async function drawNamespaces(ctx) {
   const holder = document.getElementById("nacos-content");
-  holder.innerHTML = spinner("正在读取命名空间…");
+  holder.innerHTML = spinner(t("nacos.loadingNamespaces"));
   const data = await api.get("/api/nacos/namespaces");
   const namespaces = data.namespaces || [];
   holder.innerHTML = `
     <div class="card">
       <div class="card-head">
-        <div><h2 class="card-title">命名空间</h2>
-          <p class="card-sub">public 是默认命名空间；自定义命名空间用于隔离服务与配置</p></div>
-        <button class="btn btn-primary btn-sm" data-create-ns>${icon("plus", 15)} 新建命名空间</button>
+        <div><h2 class="card-title">${esc(t("nacos.statNamespaces"))}</h2>
+          <p class="card-sub">${esc(t("nacos.nsSub"))}</p></div>
+        <button class="btn btn-primary btn-sm" data-create-ns>${icon("plus", 15)} ${esc(t("nacos.newNamespace"))}</button>
       </div>
       <div class="table-wrap">
         <table class="table">
-          <thead><tr><th>ID</th><th>名称</th><th class="hide-sm">描述</th><th>配置数</th><th>类型</th><th class="actions-cell">操作</th></tr></thead>
+          <thead><tr><th>ID</th><th>${esc(t("common.name"))}</th><th class="hide-sm">${esc(t("nacos.colDesc"))}</th><th>${esc(t("nacos.colConfigCount"))}</th><th>${esc(t("common.type"))}</th><th class="actions-cell">${esc(t("common.actions"))}</th></tr></thead>
           <tbody>${namespaces.map((item) => `
             <tr>
               <td class="mono">${esc(item.namespace || "public")}</td>
               <td class="name-cell">${esc(item.namespaceShowName)}</td>
               <td class="hide-sm muted">${esc(item.namespaceDesc || "—")}</td>
               <td>${item.configCount}</td>
-              <td>${item.type === 0 ? '<span class="badge success">public</span>' : '<span class="badge outline">自定义</span>'}</td>
+              <td>${item.type === 0 ? '<span class="badge success">public</span>' : `<span class="badge outline">${esc(t("nacos.customBadge"))}</span>`}</td>
               <td class="actions-cell">${item.namespace
-                ? `<button class="icon-btn danger" data-del-ns="${esc(item.namespace)}" title="删除">${icon("trash-2", 16)}</button>`
-                : '<span class="muted" style="font-size:12px">不可删除</span>'}</td>
+                ? `<button class="icon-btn danger" data-del-ns="${esc(item.namespace)}" title="${esc(t("common.delete"))}">${icon("trash-2", 16)}</button>`
+                : `<span class="muted" style="font-size:12px">${esc(t("nacos.cannotDelete"))}</span>`}</td>
             </tr>`).join("")}</tbody>
         </table>
       </div>
@@ -854,17 +847,17 @@ async function drawNamespaces(ctx) {
 
 function createNamespace(ctx) {
   const modal = openModal({
-    title: "新建命名空间",
+    title: t("nacos.newNamespace"),
     body: `<div class="form-grid">
-      <div class="field"><label>命名空间 ID</label>
-        <input class="input" id="ns-id" placeholder="留空自动生成"></div>
-      <div class="field"><label>名称</label>
-        <input class="input" id="ns-name" placeholder="开发环境"></div>
-      <div class="field full"><label>描述</label>
-        <input class="input" id="ns-desc" placeholder="可选"></div>
+      <div class="field"><label>${esc(t("nacos.nsIdLabel"))}</label>
+        <input class="input" id="ns-id" placeholder="${esc(t("nacos.nsIdPh"))}"></div>
+      <div class="field"><label>${esc(t("common.name"))}</label>
+        <input class="input" id="ns-name" placeholder="${esc(t("nacos.nsNamePh"))}"></div>
+      <div class="field full"><label>${esc(t("nacos.colDesc"))}</label>
+        <input class="input" id="ns-desc" placeholder="${esc(t("common.optional"))}"></div>
     </div>`,
-    footer: `<button class="btn" data-close>取消</button>
-             <button class="btn btn-primary" data-submit>${icon("plus", 15)} 创建</button>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button>
+             <button class="btn btn-primary" data-submit>${icon("plus", 15)} ${esc(t("common.create"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-submit]").addEventListener("click", async () => {
         try {
@@ -874,7 +867,7 @@ function createNamespace(ctx) {
             namespaceDesc: m.body.querySelector("#ns-desc").value.trim(),
           });
           modal.close();
-          toast("命名空间已创建", "success");
+          toast(t("nacos.nsCreated"), "success");
           await loadOverview();
           drawFrame(state.root, state.ctx);
           await drawNamespaces(ctx);
@@ -886,13 +879,13 @@ function createNamespace(ctx) {
 
 async function deleteNamespace(id, ctx) {
   if (!await confirmDialog({
-    title: "删除命名空间",
-    message: `确定删除命名空间 ${id}？只有不含服务和配置的命名空间才能删除。`,
-    confirmText: "删除", danger: true,
+    title: t("nacos.deleteNamespace"),
+    message: t("nacos.deleteNsConfirm", { id }),
+    confirmText: t("common.delete"), danger: true,
   })) return;
   try {
     await api.del(`/api/nacos/namespaces/${encodeURIComponent(id)}`);
-    toast("命名空间已删除", "success");
+    toast(t("nacos.nsDeleted"), "success");
     if (state.namespaceId === id) state.namespaceId = "";
     await loadOverview();
     drawFrame(state.root, state.ctx);

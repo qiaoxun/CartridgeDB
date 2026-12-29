@@ -185,7 +185,8 @@ button { cursor: pointer; }
 .topbar-title { font-size: 15px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .topbar-title .muted { font-weight: 400; color: var(--text-muted); }
 .topbar-actions { display: flex; align-items: center; gap: 8px; }
-.select.project-select {
+.select.project-select,
+.select.lang-select {
   width: auto;
   max-width: 200px;
   height: 32px;
@@ -195,6 +196,7 @@ button { cursor: pointer; }
   border-radius: 8px;
   background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
 }
+.select.lang-select { max-width: 112px; }
 .menu-toggle { display: inline-grid; }
 
 .content { padding: 26px 28px 64px; max-width: 1320px; width: 100%; margin: 0 auto; }
@@ -751,6 +753,8 @@ button { cursor: pointer; }
   .modal-backdrop { padding: 10px; }
   .modal { max-height: 94vh; }
   .topbar-actions .btn-label { display: none; }
+  .select.project-select { max-width: 128px; }
+  .select.lang-select { max-width: 88px; }
 }
 
 /* ---------------------------------------------------------------- 设置（Chrome 式左导航） */

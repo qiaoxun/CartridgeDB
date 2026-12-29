@@ -1,6 +1,7 @@
 // Neo4j 控制台：Cypher 查询、标签/节点浏览、属性编辑，以及图谱可视化。
 // 表格与图谱共用同一个标签过滤；图谱使用纯前端力导向布局（无第三方依赖）。
 import { api, qs } from "../assets/api.js";
+import { t } from "../assets/i18n.js";
 import { icon } from "../assets/icons.js";
 import { bindDemo, demoButtons } from "../assets/demo.js";
 import {
@@ -33,32 +34,32 @@ export async function render(root, ctx) {
 
 function drawFrame() {
   const root = state.root;
-  const labelOptions = `<option value="">全部标签</option>` + state.labels.map((label) =>
+  const labelOptions = `<option value="">${esc(t("neo4j.allLabels"))}</option>` + state.labels.map((label) =>
     `<option value="${esc(label)}" ${state.label === label ? "selected" : ""}>${esc(label)}</option>`).join("");
   root.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">Neo4j</h1>
-        <p class="page-sub">Cypher 子集 · 节点/关系浏览 · 图谱视图 · 直接读写 data/neo4j.db</p></div>
+        <p class="page-sub">${esc(t("neo4j.sub"))}</p></div>
       <div class="actions">
         ${demoButtons()}
-        <button class="btn" data-refresh>${icon("refresh-cw", 16)} 刷新</button>
-        <button class="btn btn-primary" data-new-node>${icon("plus", 16)} 新建节点</button>
+        <button class="btn" data-refresh>${icon("refresh-cw", 16)} ${esc(t("common.refresh"))}</button>
+        <button class="btn btn-primary" data-new-node>${icon("plus", 16)} ${esc(t("neo4j.newNode"))}</button>
       </div>
     </div>
     <div class="stat-grid">
-      <div class="stat"><div class="stat-top"><span class="stat-label">节点</span><span class="stat-icon">${icon("circle-dot", 17)}</span></div>
-        <div class="stat-value">${state.counts.nodes ?? state.counts.nodes_created ?? 0}</div><div class="stat-hint">全部标签</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">关系</span><span class="stat-icon">${icon("waypoints", 17)}</span></div>
-        <div class="stat-value">${state.counts.relationships ?? state.counts.rels ?? 0}</div><div class="stat-hint">全部类型</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">标签</span><span class="stat-icon">${icon("tag", 17)}</span></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("neo4j.statNodes"))}</span><span class="stat-icon">${icon("circle-dot", 17)}</span></div>
+        <div class="stat-value">${state.counts.nodes ?? state.counts.nodes_created ?? 0}</div><div class="stat-hint">${esc(t("neo4j.allLabels"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("neo4j.statRels"))}</span><span class="stat-icon">${icon("waypoints", 17)}</span></div>
+        <div class="stat-value">${state.counts.relationships ?? state.counts.rels ?? 0}</div><div class="stat-hint">${esc(t("neo4j.allTypes"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("neo4j.statLabels"))}</span><span class="stat-icon">${icon("tag", 17)}</span></div>
         <div class="stat-value">${state.labels.length}</div><div class="stat-hint">${state.labels.slice(0, 3).join(" / ") || "—"}</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">关系类型</span><span class="stat-icon">${icon("share-2", 17)}</span></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("neo4j.statRelTypes"))}</span><span class="stat-icon">${icon("share-2", 17)}</span></div>
         <div class="stat-value">${state.relTypes.length}</div><div class="stat-hint">${state.relTypes.slice(0, 3).join(" / ") || "—"}</div></div>
     </div>
     <div class="card" style="margin-bottom:16px">
       <div class="card-head"><div><h2 class="card-title">Cypher</h2>
-        <p class="card-sub">支持 MATCH / CREATE / MERGE / SET / DELETE / RETURN / WHERE / LIMIT</p></div>
-        <button class="btn btn-primary btn-sm" data-run>${icon("play", 15)} 执行</button></div>
+        <p class="card-sub">${esc(t("neo4j.cypherSub"))}</p></div>
+        <button class="btn btn-primary btn-sm" data-run>${icon("play", 15)} ${esc(t("common.run"))}</button></div>
       <div class="card-body">
         <textarea class="textarea" id="neo-query" style="min-height:150px" spellcheck="false">${esc(state.query)}</textarea>
         <div id="neo-result" style="margin-top:12px"></div>
@@ -66,18 +67,18 @@ function drawFrame() {
     </div>
     <div class="card">
       <div class="card-head">
-        <div><h2 class="card-title">节点</h2>
-          <p class="card-sub">表格看属性，图谱看结构；点击节点查看详情</p></div>
+        <div><h2 class="card-title">${esc(t("neo4j.statNodes"))}</h2>
+          <p class="card-sub">${esc(t("neo4j.nodesSub"))}</p></div>
         <div class="actions">
-          <div class="segmented" role="tablist" aria-label="节点展示模式">
-            <button class="seg ${state.view === "table" ? "active" : ""}" data-view="table">${icon("list-filter", 14)} 表格</button>
-            <button class="seg ${state.view === "graph" ? "active" : ""}" data-view="graph">${icon("git-branch", 14)} 图谱</button>
+          <div class="segmented" role="tablist" aria-label="${esc(t("neo4j.viewModeAria"))}">
+            <button class="seg ${state.view === "table" ? "active" : ""}" data-view="table">${icon("list-filter", 14)} ${esc(t("neo4j.viewTable"))}</button>
+            <button class="seg ${state.view === "graph" ? "active" : ""}" data-view="graph">${icon("git-branch", 14)} ${esc(t("neo4j.viewGraph"))}</button>
           </div>
           <select class="select" id="neo-label" style="min-width:150px">${labelOptions}</select>
           <span class="muted" style="font-size:12px" id="neo-count"></span>
         </div>
       </div>
-      <div id="neo-body">${spinner("读取节点…")}</div>
+      <div id="neo-body">${spinner(t("neo4j.loadingNodes"))}</div>
     </div>`;
   root.querySelector("[data-refresh]").addEventListener("click", () => render(state.root, state.ctx));
   root.querySelector("[data-new-node]").addEventListener("click", createNode);
@@ -100,23 +101,21 @@ function drawFrame() {
   bindDemo(root, "neo4j", { onChange: () => render(state.root, state.ctx) });
 }
 
-// ---------------------------------------------------------------- 视图切换
-
 async function renderBody() {
   const holder = document.getElementById("neo-body");
   if (!holder) return;
   if (state.view === "graph") {
     holder.innerHTML = `
       <div class="graph-toolbar">
-        <span class="muted" id="neo-graph-meta">正在读取图谱…</span>
+        <span class="muted" id="neo-graph-meta">${esc(t("neo4j.loadingGraph"))}</span>
         <div class="actions">
-          <button class="btn btn-sm" data-graph-fit>${icon("mouse-pointer-click", 14)} 适应视图</button>
-          <button class="btn btn-sm" data-graph-relayout>${icon("refresh-cw", 14)} 重新布局</button>
+          <button class="btn btn-sm" data-graph-fit>${icon("mouse-pointer-click", 14)} ${esc(t("neo4j.fitView"))}</button>
+          <button class="btn btn-sm" data-graph-relayout>${icon("refresh-cw", 14)} ${esc(t("neo4j.relayout"))}</button>
         </div>
       </div>
       <div class="graph-wrap" id="neo-graph">
-        <svg class="graph-svg" id="neo-svg" role="img" aria-label="Neo4j 图谱"></svg>
-        <div class="graph-hint">拖动节点调整位置 · 滚轮缩放 · 拖拽空白处平移</div>
+        <svg class="graph-svg" id="neo-svg" role="img" aria-label="${esc(t("neo4j.graphAria"))}"></svg>
+        <div class="graph-hint">${esc(t("neo4j.graphHint"))}</div>
         <div class="graph-legend" id="neo-legend"></div>
       </div>`;
     holder.querySelector("[data-graph-fit]").addEventListener("click", () => fitGraph());
@@ -125,33 +124,31 @@ async function renderBody() {
   } else {
     holder.innerHTML = `
       <div class="table-wrap"><table class="table">
-        <thead><tr><th style="width:70px">id</th><th>标签</th><th>属性</th><th class="actions-cell">操作</th></tr></thead>
+        <thead><tr><th style="width:70px">id</th><th>${esc(t("neo4j.statLabels"))}</th><th>${esc(t("neo4j.colProps"))}</th><th class="actions-cell">${esc(t("common.actions"))}</th></tr></thead>
         <tbody id="neo-rows"></tbody></table></div>
       <div id="neo-empty"></div>`;
     await loadNodes();
   }
 }
 
-// ---------------------------------------------------------------- 表格
-
 async function loadNodes() {
   const rows = document.getElementById("neo-rows");
   const empty = document.getElementById("neo-empty");
   if (!rows) return;
-  rows.innerHTML = `<tr><td colspan="4">${spinner("读取节点…")}</td></tr>`;
+  rows.innerHTML = `<tr><td colspan="4">${spinner(t("neo4j.loadingNodes"))}</td></tr>`;
   try {
     const data = await api.get(`/api/neo4j/nodes${qs({ label: state.label, limit: 200 })}`);
     state.nodes = data.nodes || [];
     const count = document.getElementById("neo-count");
-    if (count) count.textContent = `${data.total} 个节点`;
+    if (count) count.textContent = t("neo4j.nodeCount", { count: data.total });
     rows.innerHTML = state.nodes.map((node) => `
       <tr class="row-click" data-node="${node.id}">
         <td class="mono">${node.id}</td>
         <td>${(node.labels || []).map((label) => `<span class="badge accent">${esc(label)}</span>`).join(" ")}</td>
         <td class="mono muted" style="max-width:640px;overflow:hidden;text-overflow:ellipsis">${esc(JSON.stringify(node.properties || {}))}</td>
         <td class="actions-cell">
-          <button class="btn btn-sm" data-detail="${node.id}">详情 ${icon("chevron-right", 13)}</button>
-          <button class="icon-btn danger" data-del="${node.id}" title="删除">${icon("trash-2", 16)}</button>
+          <button class="btn btn-sm" data-detail="${node.id}">${esc(t("common.detail"))} ${icon("chevron-right", 13)}</button>
+          <button class="icon-btn danger" data-del="${node.id}" title="${esc(t("common.delete"))}">${icon("trash-2", 16)}</button>
         </td></tr>`).join("");
     rows.querySelectorAll("[data-node]").forEach((row) => {
       row.addEventListener("click", (event) => {
@@ -166,29 +163,30 @@ async function loadNodes() {
       node.addEventListener("click", (event) => { event.stopPropagation(); deleteNode(Number(node.dataset.del)); });
     });
     if (empty) empty.innerHTML = state.nodes.length ? "" : emptyState({
-      iconName: "git-branch", title: "没有节点",
-      text: state.label ? `标签 ${state.label} 下没有节点。` : "用 Cypher CREATE 或新建节点写一条。",
+      iconName: "git-branch", title: t("neo4j.emptyTitle"),
+      text: state.label ? t("neo4j.emptyLabel", { label: state.label }) : t("neo4j.emptyAll"),
     });
   } catch (error) { rows.innerHTML = ""; showError(error); }
 }
-
-// ---------------------------------------------------------------- 图谱
 
 async function loadGraph() {
   const svg = document.getElementById("neo-svg");
   const meta = document.getElementById("neo-graph-meta");
   if (!svg) return;
   state.graphLoading = true;
-  svg.innerHTML = `<text x="50%" y="50%" text-anchor="middle" class="graph-loading">读取图谱…</text>`;
+  svg.innerHTML = `<text x="50%" y="50%" text-anchor="middle" class="graph-loading">${esc(t("neo4j.loadingGraph"))}</text>`;
   try {
     const data = await api.get(`/api/neo4j/graph${qs({ label: state.label, limit: 300 })}`);
     state.graph = data;
     state.graphLoading = false;
     const count = document.getElementById("neo-count");
-    if (count) count.textContent = `${data.totalNodes} 个节点 · ${data.totalRelationships} 条关系`;
+    if (count) count.textContent = t("neo4j.graphCount", { nodes: data.totalNodes, rels: data.totalRelationships });
     if (meta) {
-      meta.textContent = `显示 ${data.nodes.length} / ${data.totalNodes} 个节点`
-        + (data.truncated ? `（超过 ${data.limit}，仅展示前 ${data.limit} 个）` : "");
+      meta.textContent = t(data.truncated ? "neo4j.graphMetaTruncated" : "neo4j.graphMeta", {
+        shown: data.nodes.length,
+        total: data.totalNodes,
+        limit: data.limit,
+      });
     }
     if (!data.nodes.length) {
       svg.innerHTML = "";
@@ -196,8 +194,8 @@ async function loadGraph() {
       if (holder) {
         holder.innerHTML = `<div class="empty" style="margin:40px auto">
           <div class="empty-icon">${icon("git-branch", 24)}</div>
-          <h3>没有可展示的节点</h3>
-          <p>${state.label ? `标签 ${esc(state.label)} 下没有节点。` : "先用 Cypher 或新建节点写一条。"}</p>
+          <h3>${esc(t("neo4j.graphEmptyTitle"))}</h3>
+          <p>${esc(state.label ? t("neo4j.emptyLabel", { label: state.label }) : t("neo4j.graphEmptyAll"))}</p>
         </div>`;
       }
       return;
@@ -272,7 +270,6 @@ function buildGraph(svg, data) {
   const nodeRadius = (node) => 18 + Math.min(12, node.degree * 3);
   for (const node of nodes) node.r = nodeRadius(node);
 
-  // 边与节点用 DOM 创建，后续 tick 只改坐标属性。
   const edgeEls = links.map((link) => {
     const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
     line.setAttribute("class", "graph-edge");
@@ -314,7 +311,7 @@ function buildGraph(svg, data) {
     group.addEventListener("pointerdown", (event) => startNodeDrag(event, node, group));
     return { node, group };
   });
-  // 图例
+
   const legend = document.getElementById("neo-legend");
   if (legend) {
     const labels = [...new Set(nodes.flatMap((node) => node.labels || []))]
@@ -322,10 +319,9 @@ function buildGraph(svg, data) {
     const hasDemo = nodes.some((node) => (node.labels || []).includes("Demo"));
     legend.innerHTML = labels.map((label) =>
       `<span class="legend-item"><i style="background:${labelColor([label])}"></i>${esc(label)}</span>`).join("")
-      + (hasDemo ? `<span class="legend-item"><i class="legend-demo"></i>Demo（示例）</span>` : "");
+      + (hasDemo ? `<span class="legend-item"><i class="legend-demo"></i>${esc(t("neo4j.legendDemo"))}</span>` : "");
   }
 
-  // 力导向布局（纯前端，rAF 分帧，避免卡住页面）
   let alpha = 1;
   const centerX = width / 2;
   const centerY = height / 2;
@@ -399,7 +395,6 @@ function buildGraph(svg, data) {
     viewport.setAttribute("transform", `translate(${x} ${y}) scale(${k})`);
   }
 
-  // 节点拖动：用 group 自己的 pointer capture，避免每次重排都给 window 加监听
   let dragMoved = false;
   function startNodeDrag(event, node, group) {
     event.stopPropagation();
@@ -424,7 +419,6 @@ function buildGraph(svg, data) {
     };
   }
 
-  // 背景平移 + 滚轮缩放（用 on* 属性，重排时覆盖而不是叠加）
   let pan = null;
   svg.onpointerdown = (event) => {
     if (event.target.closest(".graph-node")) return;
@@ -453,7 +447,6 @@ function buildGraph(svg, data) {
     drawPositions();
   };
 
-  // 暴露给「适应视图」按钮
   graphFit = () => {
     const points = nodes;
     if (!points.length) return;
@@ -499,15 +492,13 @@ function truncateLabel(text, length = 9) {
 
 function showRelationship(link) {
   openDrawer({
-    title: `关系 #${link.id}`,
+    title: t("neo4j.relDrawerTitle", { id: link.id }),
     subtitle: `${link.source?.properties?.name || link.start} —[${link.type}]→ ${link.target?.properties?.name || link.end}`,
     body: `<pre class="preview-box" style="margin:0;white-space:pre-wrap">${esc(JSON.stringify(link.properties || {}, null, 2))}</pre>
       <div class="muted" style="font-size:12px;margin-top:10px">start #${link.start} · end #${link.end}</div>`,
-    footer: `<button class="btn" data-close>关闭</button>`,
+    footer: `<button class="btn" data-close>${esc(t("common.close"))}</button>`,
   });
 }
-
-// ---------------------------------------------------------------- Cypher
 
 async function runQuery() {
   const textarea = document.getElementById("neo-query");
@@ -530,7 +521,7 @@ function renderResult(result) {
   holder.innerHTML = records.length
     ? `<div class="table-wrap"><table class="table"><thead><tr>${fields.map((field) => `<th>${esc(field)}</th>`).join("")}</tr></thead>
        <tbody>${records.map((row) => `<tr>${row.map((value) => `<td class="mono">${esc(cell(value))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
-    : `<div class="muted" style="font-size:12px">无返回记录${stats.length ? "；" + stats.map(([key, value]) => `${key}=${value}`).join(", ") : ""}</div>`;
+    : `<div class="muted" style="font-size:12px">${esc(t("neo4j.noRecords"))}${stats.length ? "; " + stats.map(([key, value]) => `${key}=${value}`).join(", ") : ""}</div>`;
 }
 
 function cell(value) {
@@ -539,23 +530,21 @@ function cell(value) {
   return JSON.stringify(value);
 }
 
-// ---------------------------------------------------------------- 详情/增删
-
 async function showNode(nodeId) {
   try {
     const data = await api.get(`/api/neo4j/node${qs({ id: nodeId })}`);
     const node = data.node;
     const rels = data.relationships || [];
     openDrawer({
-      title: `节点 #${node.id}`,
-      subtitle: (node.labels || []).join(" : ") || "无标签",
+      title: t("neo4j.nodeDrawerTitle", { id: node.id }),
+      subtitle: (node.labels || []).join(" : ") || t("neo4j.noLabels"),
       body: `
-        <div class="field"><label>属性 JSON</label>
+        <div class="field"><label>${esc(t("neo4j.propsJsonLabel"))}</label>
           <textarea class="textarea" id="neo-props" style="min-height:180px">${esc(JSON.stringify(node.properties || {}, null, 2))}</textarea></div>
-        <div><div class="muted" style="font-size:12px;margin-bottom:6px">关系（${rels.length}）</div>
-          ${rels.length ? `<div class="preview-box"><pre>${esc(JSON.stringify(rels, null, 2))}</pre></div>` : '<span class="muted">没有关系</span>'}</div>`,
-      footer: `<button class="btn btn-danger" data-delete>${icon("trash-2", 15)} 删除</button>
-               <button class="btn btn-primary" data-save>${icon("save", 15)} 保存属性</button>`,
+        <div><div class="muted" style="font-size:12px;margin-bottom:6px">${esc(t("neo4j.relsCount", { count: rels.length }))}</div>
+          ${rels.length ? `<div class="preview-box"><pre>${esc(JSON.stringify(rels, null, 2))}</pre></div>` : `<span class="muted">${esc(t("neo4j.noRels"))}</span>`}</div>`,
+      footer: `<button class="btn btn-danger" data-delete>${icon("trash-2", 15)} ${esc(t("common.delete"))}</button>
+               <button class="btn btn-primary" data-save>${icon("save", 15)} ${esc(t("neo4j.saveProps"))}</button>`,
       onMount: (d) => {
         d.footer.querySelector("[data-delete]").addEventListener("click", async () => {
           d.close(); await deleteNode(node.id);
@@ -564,7 +553,7 @@ async function showNode(nodeId) {
           try {
             const properties = JSON.parse(d.body.querySelector("#neo-props").value);
             await api.put("/api/neo4j/node", { id: node.id, properties });
-            toast("节点已更新", "success"); d.close();
+            toast(t("neo4j.nodeUpdated"), "success"); d.close();
             if (state.view === "graph") await loadGraph(); else await loadNodes();
           } catch (error) { showError(error); }
         });
@@ -575,18 +564,18 @@ async function showNode(nodeId) {
 
 function createNode() {
   const modal = openModal({
-    title: "新建节点", wide: true,
+    title: t("neo4j.newNode"), wide: true,
     body: `<div class="form-grid">
-      <div class="field full"><label>标签（逗号分隔）</label><input class="input" id="neo-new-labels" placeholder="Particle, Experiment"></div>
-      <div class="field full"><label>属性 JSON</label><textarea class="textarea" id="neo-new-props" style="min-height:220px">{\n  "name": "W 玻色子", "mass_GeV": 80.4\n}</textarea></div></div>`,
-    footer: `<button class="btn" data-close>取消</button><button class="btn btn-primary" data-submit>${icon("plus", 15)} 创建</button>`,
+      <div class="field full"><label>${esc(t("neo4j.labelsInputLabel"))}</label><input class="input" id="neo-new-labels" placeholder="Particle, Experiment"></div>
+      <div class="field full"><label>${esc(t("neo4j.propsJsonLabel"))}</label><textarea class="textarea" id="neo-new-props" style="min-height:220px">{\n  "name": "W boson", "mass_GeV": 80.4\n}</textarea></div></div>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button><button class="btn btn-primary" data-submit>${icon("plus", 15)} ${esc(t("common.create"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-submit]").addEventListener("click", async () => {
         try {
           const labels = m.body.querySelector("#neo-new-labels").value.split(",").map((item) => item.trim()).filter(Boolean);
           const properties = JSON.parse(m.body.querySelector("#neo-new-props").value);
           await api.post("/api/neo4j/nodes", { labels, properties });
-          modal.close(); toast("节点已创建", "success"); await render(state.root, state.ctx);
+          modal.close(); toast(t("neo4j.nodeCreated"), "success"); await render(state.root, state.ctx);
         } catch (error) { showError(error); }
       });
     },
@@ -594,10 +583,15 @@ function createNode() {
 }
 
 async function deleteNode(nodeId) {
-  if (!await confirmDialog({ title: "删除节点", message: `删除节点 #${nodeId}？有关系的节点需要先删关系（或用 Cypher DETACH DELETE）。`, confirmText: "删除", danger: true })) return;
+  if (!await confirmDialog({
+    title: t("neo4j.deleteNodeTitle"),
+    message: t("neo4j.deleteNodeConfirm", { id: nodeId }),
+    confirmText: t("common.delete"),
+    danger: true,
+  })) return;
   try {
     await api.del(`/api/neo4j/node${qs({ id: nodeId, detach: 1 })}`);
-    toast("节点已删除", "success");
+    toast(t("neo4j.nodeDeleted"), "success");
     if (state.view === "graph") await loadGraph(); else await loadNodes();
   } catch (error) { showError(error); }
 }

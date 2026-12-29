@@ -1,5 +1,6 @@
 // PostgreSQL 控制台：多库切换、表清单/模式筛选、列结构、数据预览与只读 SQL 试跑。
 import { api, qs } from "../assets/api.js";
+import { t } from "../assets/i18n.js";
 import { icon } from "../assets/icons.js";
 import { demoButtons } from "../assets/demo.js";
 import {
@@ -58,8 +59,8 @@ export async function render(root, ctx) {
     refresh: () => render(root, ctx),
     title: "PostgreSQL",
     subtitle: data.multiDb
-      ? `wire 协议 · 多库模式（${(data.databases || []).length} 个库）`
-      : "wire 协议 · psql / psycopg / JDBC 直连",
+      ? t("pgwire.subtitleMulti", { count: (data.databases || []).length })
+      : t("pgwire.subtitleSingle"),
   };
 }
 
@@ -108,8 +109,6 @@ function psqlCommand(overview) {
   return `psql -h 127.0.0.1 -p ${port} -U ${user} -d ${db}`;
 }
 
-// ---------------------------------------------------------------- 外框
-
 function drawFrame() {
   const root = state.root;
   const overview = state.overview || {};
@@ -125,19 +124,19 @@ function drawFrame() {
     ? "—"
     : formatNumber(overview.totalRows);
   const totalRowsHint = overview.countsSkipped
-    ? "大库/超时已跳过全表计数"
-    : "当前库";
+    ? t("sql.countsSkipped")
+    : t("sql.currentDb");
   const modeSub = multiDb
-    ? `PostgreSQL 3.0 wire · 多库 SQLite 映射（pgwire/&lt;db&gt;.db）· 端口 ${esc(overview.port ?? 5432)}`
-    : `PostgreSQL 3.0 wire · 单文件 SQLite · 单库映射 · 端口 ${esc(overview.port ?? 5432)}`;
+    ? t("pgwire.subMulti", { port: overview.port ?? 5432 })
+    : t("pgwire.subSingle", { port: overview.port ?? 5432 });
 
   const dbOptions = databases.map((db) => {
     const tags = [];
-    if (db.isDefault) tags.push("默认");
-    if (!db.configured) tags.push("未配置");
+    if (db.isDefault) tags.push(t("pgwire.tagDefault"));
+    if (!db.configured) tags.push(t("pgwire.tagUnconfigured"));
     const suffix = tags.length ? ` · ${tags.join("/")}` : "";
     return `<option value="${esc(db.name)}" ${db.name === state.database ? "selected" : ""}>
-      ${esc(db.name)}（${db.tableCount} 张表 · ${formatBytes(db.totalSize ?? db.size)}）${suffix}
+      ${esc(t("pgwire.dbOption", { name: db.name, tables: db.tableCount, size: formatBytes(db.totalSize ?? db.size) }))}${esc(suffix)}
     </option>`;
   }).join("");
 
@@ -148,7 +147,7 @@ function drawFrame() {
           const empty = !db.tableCount;
           return `<button type="button" class="btn btn-sm ${active ? "btn-primary" : ""}"
             data-db-chip="${esc(db.name)}"
-            title="${esc(db.file)} · ${formatBytes(db.totalSize ?? db.size)}${db.configured ? "" : " · 未在 config.jsonc 中配置"}"
+            title="${esc(db.file)} · ${formatBytes(db.totalSize ?? db.size)}${db.configured ? "" : esc(t("pgwire.unconfiguredHint"))}"
             style="${!active && empty ? "opacity:.72" : ""}">
             <span class="mono">${esc(db.name)}</span>
             <span class="badge ${active ? "" : (empty ? "" : "success")}"
@@ -161,8 +160,8 @@ function drawFrame() {
     : "";
 
   const schemaSelect = schemas.length > 1
-    ? `<select class="select" id="pg-schema-filter" aria-label="筛选模式" style="min-width:110px">
-        <option value="">全部模式 (${schemas.length})</option>
+    ? `<select class="select" id="pg-schema-filter" aria-label="${esc(t("pgwire.filterSchemaAria"))}" style="min-width:110px">
+        <option value="">${esc(t("pgwire.allSchemas", { count: schemas.length }))}</option>
         ${schemas.map((s) => `<option value="${esc(s)}" ${s === state.schemaFilter ? "selected" : ""}>${esc(s)}</option>`).join("")}
       </select>`
     : "";
@@ -173,48 +172,48 @@ function drawFrame() {
         <p class="page-sub">${modeSub}</p></div>
       <div class="actions">
         ${demoButtons()}
-        <button class="btn" data-refresh>${icon("refresh-cw", 16)} 刷新</button>
-        <button class="btn btn-primary" data-focus-sql>${icon("terminal", 16)} SQL 试跑</button>
+        <button class="btn" data-refresh>${icon("refresh-cw", 16)} ${esc(t("common.refresh"))}</button>
+        <button class="btn btn-primary" data-focus-sql>${icon("terminal", 16)} ${esc(t("sql.sandbox"))}</button>
       </div>
     </div>
     <div class="card" style="margin-bottom:var(--gap)">
       <div class="card-body" style="padding:14px 18px">
         <div style="display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap">
           <div class="field" style="min-width:260px;flex:0 1 340px">
-            <label for="pg-database">当前数据库</label>
+            <label for="pg-database">${esc(t("sql.currentDb"))}</label>
             <select class="select" id="pg-database" data-database>${dbOptions}</select>
           </div>
           <div class="grow" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-height:var(--control-h)">
-            ${overview.database === overview.defaultDatabase ? '<span class="badge">默认库</span>' : ""}
-            ${overview.configured === false ? '<span class="badge warning">未配置</span>' : ""}
+            ${overview.database === overview.defaultDatabase ? `<span class="badge">${esc(t("pgwire.defaultDb"))}</span>` : ""}
+            ${overview.configured === false ? `<span class="badge warning">${esc(t("pgwire.tagUnconfigured"))}</span>` : ""}
             ${allowedUsers.length
-              ? `<span class="soft" style="font-size:12px">授权用户：${allowedUsers.map((u) => `<code class="mono">${esc(u)}</code>`).join(" ")}</span>`
-              : `<span class="soft" style="font-size:12px">未配置密码认证</span>`}
+              ? `<span class="soft" style="font-size:12px">${esc(t("pgwire.authUsers"))} ${allowedUsers.map((u) => `<code class="mono">${esc(u)}</code>`).join(" ")}</span>`
+              : `<span class="soft" style="font-size:12px">${esc(t("sql.noPasswordAuth"))}</span>`}
           </div>
           <button type="button" class="btn" data-manage-users>
-            ${icon("users", 15)} 用户管理
+            ${icon("users", 15)} ${esc(t("pgwire.manageUsers"))}
           </button>
-          <button type="button" class="btn" data-new-db ${multiDb ? "" : 'disabled title="单库兼容模式不支持新建数据库"'}>
-            ${icon("plus", 15)} 新建数据库
+          <button type="button" class="btn" data-new-db ${multiDb ? "" : `disabled title="${esc(t("pgwire.newDbDisabled"))}"`}>
+            ${icon("plus", 15)} ${esc(t("sql.newDb"))}
           </button>
           <button type="button" class="btn" data-copy-psql title="${esc(psqlCommand(overview))}">
-            ${icon("copy", 15)} 复制 psql
+            ${icon("copy", 15)} ${esc(t("pgwire.copyPsql"))}
           </button>
         </div>
         ${dbChips}
       </div>
     </div>
     <div class="stat-grid">
-      <div class="stat"><div class="stat-top"><span class="stat-label">数据库</span><span class="stat-icon">${icon("layers", 17)}</span></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("sql.statDbs"))}</span><span class="stat-icon">${icon("layers", 17)}</span></div>
         <div class="stat-value">${formatNumber(databases.length)}</div>
-        <div class="stat-hint">${multiDb ? "多库模式（pgwire/）" : "单库兼容模式"}</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">表</span><span class="stat-icon">${icon("database", 17)}</span></div>
+        <div class="stat-hint">${esc(multiDb ? t("pgwire.modeMulti") : t("pgwire.modeSingle"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("sql.statTables"))}</span><span class="stat-icon">${icon("database", 17)}</span></div>
         <div class="stat-value">${formatNumber(overview.tableCount || 0)}</div>
-        <div class="stat-hint">${esc(overview.database || "")}${schemas.length > 1 ? ` · ${schemas.length} 个模式` : ""}</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">总行数</span><span class="stat-icon">${icon("file-text", 17)}</span></div>
+        <div class="stat-hint">${esc(overview.database || "")}${schemas.length > 1 ? ` · ${esc(t("pgwire.schemaCount", { count: schemas.length }))}` : ""}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("sql.statRows"))}</span><span class="stat-icon">${icon("file-text", 17)}</span></div>
         <div class="stat-value">${totalRowsText}</div>
-        <div class="stat-hint">${totalRowsHint}</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">数据文件</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
+        <div class="stat-hint">${esc(totalRowsHint)}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("common.dataFile"))}</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
         <div class="stat-value" style="font-size:18px">${formatBytes(overview.totalSize ?? overview.size)}</div>
         <div class="stat-hint truncate" title="${esc(dbFileHint)}">${esc(dbFileHint)}</div></div>
     </div>
@@ -222,19 +221,19 @@ function drawFrame() {
       <div class="card">
         <div class="card-head">
           <div style="display:flex;align-items:center;gap:8px;min-width:0">
-            <h2 class="card-title">表</h2>
-            <span class="card-meta" id="pg-table-count">${state.tables.length} 张</span>
+            <h2 class="card-title">${esc(t("sql.statTables"))}</h2>
+            <span class="card-meta" id="pg-table-count">${esc(t("sql.tableCount", { count: state.tables.length }))}</span>
           </div>
           <button type="button" class="btn btn-sm btn-primary" data-new-table
-            ${overview.multiDb && overview.configured === false ? 'disabled title="未在配置中声明的数据库，不支持建表"' : ""}>
-            ${icon("plus", 14)} 新建表
+            ${overview.multiDb && overview.configured === false ? `disabled title="${esc(t("pgwire.unconfiguredTableDisabled"))}"` : ""}>
+            ${icon("plus", 14)} ${esc(t("sql.newTable"))}
           </button>
         </div>
         <div class="toolbar" style="padding:10px 12px;gap:8px">
           <div class="search-box" style="max-width:none;min-width:120px">
             ${icon("search", 15)}
             <input class="input" id="pg-table-filter" type="search"
-              placeholder="筛选表名…" value="${esc(state.tableFilter)}">
+              placeholder="${esc(t("sql.filterTablePh"))}" value="${esc(state.tableFilter)}">
           </div>
           ${schemaSelect}
         </div>
@@ -243,18 +242,18 @@ function drawFrame() {
       <div>
         <div class="card">
           <div class="card-head">
-            <div><h2 class="card-title" id="pg-table-title">${esc(state.table || "未选择表")}</h2>
-              <p class="card-sub">列结构（PRAGMA table_info） · <code>${esc(overview.database || "")}</code> · 服务端 ${esc(overview.serverVersion || "16.2")} · ${formatDate(overview.mtime)}</p></div>
+            <div><h2 class="card-title" id="pg-table-title">${esc(state.table || t("sql.noTableSelected"))}</h2>
+              <p class="card-sub">${esc(t("pgwire.colSub"))} · <code>${esc(overview.database || "")}</code> · ${esc(t("pgwire.serverVer", { version: overview.serverVersion || "16.2" }))} · ${formatDate(overview.mtime)}</p></div>
             <span class="card-meta" id="pg-table-meta"></span>
           </div>
           <div class="table-wrap"><table class="table">
-            <thead><tr><th>列名</th><th>声明类型</th><th>非空</th><th>主键</th><th>默认值</th></tr></thead>
+            <thead><tr><th>${esc(t("sql.colName"))}</th><th>${esc(t("sql.colType"))}</th><th>${esc(t("sql.colNotNull"))}</th><th>${esc(t("sql.colPk"))}</th><th>${esc(t("sql.colDefault"))}</th></tr></thead>
             <tbody id="pg-columns"></tbody></table></div>
         </div>
         <div class="card">
           <div class="card-head">
-            <div><h2 class="card-title">数据预览</h2>
-              <p class="card-sub">前 100 行；BLOB 以 \\x 十六进制展示</p></div>
+            <div><h2 class="card-title">${esc(t("sql.previewTitle"))}</h2>
+              <p class="card-sub">${esc(t("sql.previewSub"))}</p></div>
             <span class="card-meta" id="pg-data-meta"></span>
           </div>
           <div class="table-wrap" style="max-height:340px">
@@ -263,12 +262,12 @@ function drawFrame() {
         </div>
         <div class="card">
           <div class="card-head">
-            <div><h2 class="card-title">SQL 试跑</h2>
-              <p class="card-sub">只读：SELECT / PRAGMA / EXPLAIN，最多 500 行，5 秒超时</p></div>
+            <div><h2 class="card-title">${esc(t("sql.sandbox"))}</h2>
+              <p class="card-sub">${esc(t("pgwire.sqlSub"))}</p></div>
             <div class="actions">
               <span class="badge mono">${esc(overview.database || "")}</span>
-              <button class="btn" data-clear-sql>清空</button>
-              <button class="btn btn-primary" data-run-sql>${icon("play", 15)} 执行</button>
+              <button class="btn" data-clear-sql>${esc(t("common.clear"))}</button>
+              <button class="btn btn-primary" data-run-sql>${icon("play", 15)} ${esc(t("common.run"))}</button>
             </div>
           </div>
           <div class="card-body" style="padding:14px 18px">
@@ -296,7 +295,7 @@ function drawFrame() {
   root.querySelector("[data-copy-psql]").addEventListener("click", async () => {
     const cmd = psqlCommand(overview);
     await copyText(cmd);
-    toast(`已复制：${cmd}`, "success");
+    toast(t("common.copiedValue", { value: cmd }), "success");
   });
   root.querySelector("[data-focus-sql]").addEventListener("click", () => {
     const box = document.getElementById("pg-sql");
@@ -343,12 +342,12 @@ function bindPgDemo(root, overview) {
   const disabled = overview.multiDb && overview.configured === false;
   if (seed) {
     seed.disabled = disabled;
-    if (disabled) seed.title = "未在配置中声明的数据库，不支持写入示例数据";
+    if (disabled) seed.title = t("pgwire.demoSeedDisabled");
     seed.addEventListener("click", async () => {
-      setBusy(seed, true, "写入中…");
+      setBusy(seed, true, t("demo.seeding"));
       try {
         const data = await api.post(`/api/pgwire/demo${dbQuery}`);
-        toast(`已向 ${state.database} 载入示例数据：${data.summary}`, "success", 5200);
+        toast(t("pgwire.demoSeeded", { db: state.database, summary: data.summary }), "success", 5200);
         await render(state.root, state.ctx);
       } catch (error) {
         showError(error);
@@ -359,18 +358,18 @@ function bindPgDemo(root, overview) {
   }
   if (clear) {
     clear.disabled = disabled;
-    if (disabled) clear.title = "未在配置中声明的数据库，不支持清理示例数据";
+    if (disabled) clear.title = t("pgwire.demoClearDisabled");
     clear.addEventListener("click", async () => {
       if (!await confirmDialog({
-        title: "清空示例数据",
-        message: `只删除数据库「${state.database}」中由「载入示例」写入的固定命名表，不会动你自己创建的数据。继续？`,
-        confirmText: "清空示例",
+        title: t("demo.confirmTitle"),
+        message: t("pgwire.demoClearConfirm", { db: state.database }),
+        confirmText: t("demo.clear"),
         danger: true,
       })) return;
-      setBusy(clear, true, "清理中…");
+      setBusy(clear, true, t("demo.clearing"));
       try {
         const data = await api.del(`/api/pgwire/demo${dbQuery}`);
-        toast(`已清理 ${state.database} 示例数据：${data.summary}`, "success", 5200);
+        toast(t("pgwire.demoCleared", { db: state.database, summary: data.summary }), "success", 5200);
         await render(state.root, state.ctx);
       } catch (error) {
         showError(error);
@@ -405,8 +404,8 @@ function drawTableList() {
   const items = filteredTables();
   if (countEl) {
     countEl.textContent = items.length === state.tables.length
-      ? `${state.tables.length} 张`
-      : `${items.length} / ${state.tables.length} 张`;
+      ? t("sql.tableCount", { count: state.tables.length })
+      : t("sql.tableCountFiltered", { shown: items.length, total: state.tables.length });
   }
   holder.innerHTML = items.map((item) => {
     const schemaTag = item.schema && item.schema !== "public"
@@ -420,8 +419,8 @@ function drawTableList() {
         ${schemaTag}
         <span class="list-badge">${rowBadge}</span></button>`;
   }).join("") || (state.tables.length
-    ? `<div class="list-empty">没有匹配当前筛选条件的表。</div>`
-    : `<div class="list-empty">当前数据库还没有用户表。</div>`);
+    ? `<div class="list-empty">${esc(t("sql.noMatchingTables"))}</div>`
+    : `<div class="list-empty">${esc(t("sql.noTablesInDb"))}</div>`);
 
   holder.querySelectorAll("[data-table]").forEach((node) => {
     node.addEventListener("click", async () => {
@@ -439,10 +438,8 @@ function drawTableList() {
 
 function drawFrameTableTitle() {
   const title = document.getElementById("pg-table-title");
-  if (title) title.textContent = state.table || "未选择表";
+  if (title) title.textContent = state.table || t("sql.noTableSelected");
 }
-
-// ---------------------------------------------------------------- 用户管理
 
 function generatePassword(length = 24) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -459,18 +456,16 @@ function generatePassword(length = 24) {
 
 function openUsersModal() {
   let payload = null;
-  let editing = null; // null | { mode: "create" | "edit", user: ... }
-  const revealed = new Map(); // username -> plaintext password (cleared on close)
+  let editing = null;
+  const revealed = new Map();
 
   const modal = openModal({
-    title: "PostgreSQL 用户管理",
+    title: t("pgwire.usersModalTitle"),
     wide: true,
-    body: `<div data-users-root>${spinner("加载用户列表…")}</div>`,
-    footer: `<button type="button" class="btn" data-close>关闭</button>`,
+    body: `<div data-users-root>${spinner(t("pgwire.loadingUsers"))}</div>`,
+    footer: `<button type="button" class="btn" data-close>${esc(t("common.close"))}</button>`,
     onMount: async (m) => {
       const container = m.body.querySelector("[data-users-root]");
-
-      // 弹窗关闭时清理内存中的明文密码缓存
       const origClose = m.close;
       m.close = () => {
         revealed.clear();
@@ -499,48 +494,48 @@ function openUsersModal() {
           <div class="card" style="margin-bottom:14px;background:var(--panel-2)">
             <div class="card-head" style="padding:10px 14px">
               <h3 class="card-title" style="font-size:14px">
-                ${isEdit ? `编辑用户：${esc(target.name)}` : "新建用户"}
+                ${esc(isEdit ? t("pgwire.editUserTitle", { name: target.name }) : t("pgwire.newUser"))}
               </h3>
-              <button type="button" class="btn btn-sm" data-cancel-form>取消</button>
+              <button type="button" class="btn btn-sm" data-cancel-form>${esc(t("common.cancel"))}</button>
             </div>
             <div class="card-body" style="padding:14px;display:flex;flex-direction:column;gap:12px">
               <div class="form-grid">
                 <div class="field">
-                  <label for="pg-user-name">用户名</label>
+                  <label for="pg-user-name">${esc(t("sql.username"))}</label>
                   <input class="input mono" id="pg-user-name" value="${esc(target.name)}"
                     placeholder="app_reader" autocomplete="off" ${isEdit ? "readonly" : ""}>
                 </div>
                 <div class="field">
-                  <label for="pg-user-pass">${isEdit ? "新密码（留空则保留原密码）" : "密码"}</label>
+                  <label for="pg-user-pass">${esc(isEdit ? t("sql.newPassKeep") : t("sql.password"))}</label>
                   <div style="display:flex;gap:6px">
                     <input class="input mono" id="pg-user-pass" type="text" autocomplete="new-password"
-                      placeholder="${isEdit ? "留空则保留原密码" : "输入或点击生成"}">
-                    <button type="button" class="btn" data-gen-pass title="生成 24 位随机密码">生成</button>
-                    <button type="button" class="btn" data-copy-form-pass title="复制当前输入框密码">${icon("copy", 15)}</button>
+                      placeholder="${esc(isEdit ? t("sql.keepPassPh") : t("sql.enterOrGenPass"))}">
+                    <button type="button" class="btn" data-gen-pass title="${esc(t("sql.genPassTitle"))}">${esc(t("sql.generate"))}</button>
+                    <button type="button" class="btn" data-copy-form-pass title="${esc(t("sql.copyPass"))}">${icon("copy", 15)}</button>
                   </div>
                 </div>
               </div>
               <div class="field">
                 <label class="check">
                   <input type="checkbox" id="pg-user-all-dbs" ${target.allDatabases ? "checked" : ""}>
-                  <span>全部数据库（含未来新建的库）</span>
+                  <span>${esc(t("pgwire.allDbsCheck"))}</span>
                 </label>
               </div>
               <div class="field" id="pg-user-dbs-wrap" ${target.allDatabases ? 'style="display:none"' : ""}>
-                <label>可访问的数据库</label>
+                <label>${esc(t("pgwire.allowedDbsLabel"))}</label>
                 <div style="display:flex;flex-wrap:wrap;gap:10px">
                   ${dbs.map((db) => `
                     <label class="check">
                       <input type="checkbox" data-user-db value="${esc(db)}"
                         ${(target.databases || []).includes(db) ? "checked" : ""}>
                       <span class="mono">${esc(db)}</span>
-                    </label>`).join("") || '<span class="muted">暂无数据库</span>'}
+                    </label>`).join("") || `<span class="muted">${esc(t("pgwire.noDbs"))}</span>`}
                 </div>
               </div>
               <div style="display:flex;justify-content:flex-end;gap:8px">
-                <button type="button" class="btn" data-cancel-form>取消</button>
+                <button type="button" class="btn" data-cancel-form>${esc(t("common.cancel"))}</button>
                 <button type="button" class="btn btn-primary" data-save-user>
-                  ${isEdit ? "保存修改" : "创建用户"}
+                  ${esc(isEdit ? t("pgwire.saveChanges") : t("pgwire.createUser"))}
                 </button>
               </div>
             </div>
@@ -551,19 +546,15 @@ function openUsersModal() {
         const users = (payload && payload.users) || [];
         const authMode = (payload && payload.authMode) || "trust";
         const banner = authMode === "auth"
-          ? `<div class="result-note" style="border:1px solid var(--border);border-radius:8px;margin-bottom:12px">
-              当前为旧版单用户 <code>auth</code> 模式。新建用户时会自动迁移为多用户 <code>users</code> 模式，并保留现有账号的全部数据库权限。
-            </div>`
+          ? `<div class="result-note" style="border:1px solid var(--border);border-radius:8px;margin-bottom:12px">${t("pgwire.legacyAuthBanner")}</div>`
           : authMode === "trust"
-            ? `<div class="result-note" style="border:1px solid var(--border);border-radius:8px;margin-bottom:12px">
-                当前为 Trust（无认证）模式。新建首个用户后将自动启用口令认证（仅对新连接生效）。
-              </div>`
+            ? `<div class="result-note" style="border:1px solid var(--border);border-radius:8px;margin-bottom:12px">${esc(t("pgwire.trustBanner"))}</div>`
             : "";
 
         const rows = users.map((user) => {
           const isShown = revealed.has(user.name);
           const dbText = user.allDatabases
-            ? `<span class="badge success">全部数据库（含未来新建）</span>`
+            ? `<span class="badge success">${esc(t("pgwire.allDbsBadge"))}</span>`
             : (user.databases || []).map((db) =>
               `<span class="badge mono" style="margin:2px 4px 2px 0">${esc(db)}</span>`).join("")
               || '<span class="muted">—</span>';
@@ -576,33 +567,33 @@ function openUsersModal() {
                 <div style="display:flex;align-items:center;gap:6px">
                   <code class="mono" style="min-width:100px">${isShown ? esc(revealed.get(user.name)) : "••••••••"}</code>
                   <button type="button" class="icon-btn" data-toggle-pass="${esc(user.name)}"
-                    title="${isShown ? "隐藏密码" : "显示密码"}">
+                    title="${esc(isShown ? t("pgwire.hidePass") : t("pgwire.showPass"))}">
                     ${icon("eye", 15)}
                   </button>
                   <button type="button" class="icon-btn" data-copy-pass="${esc(user.name)}"
-                    title="复制密码">
+                    title="${esc(t("sql.copyPass"))}">
                     ${icon("copy", 15)}
                   </button>
                 </div>
               </td>
               <td style="white-space:nowrap;text-align:right">
-                <button type="button" class="btn btn-sm" data-edit-user="${esc(user.name)}">编辑</button>
+                <button type="button" class="btn btn-sm" data-edit-user="${esc(user.name)}">${esc(t("common.edit"))}</button>
                 <button type="button" class="btn btn-sm btn-danger" data-del-user="${esc(user.name)}"
-                  ${canDelete ? "" : 'disabled title="至少保留一个用户，避免切换为 Trust 无认证模式"'}>删除</button>
+                  ${canDelete ? "" : `disabled title="${esc(t("pgwire.deleteUserDisabled"))}"`}>${esc(t("common.delete"))}</button>
               </td>
             </tr>`;
-        }).join("") || `<tr><td colspan="4" class="muted center" style="padding:18px">暂无配置用户</td></tr>`;
+        }).join("") || `<tr><td colspan="4" class="muted center" style="padding:18px">${esc(t("pgwire.noUsers"))}</td></tr>`;
 
         container.innerHTML = `
           ${banner}
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px">
-            <span class="soft" style="font-size:12.5px">共 ${users.length} 个用户 · 修改对新连接立即生效（已建立连接保持不变）</span>
-            ${editing ? "" : `<button type="button" class="btn btn-sm btn-primary" data-open-create>${icon("plus", 14)} 新建用户</button>`}
+            <span class="soft" style="font-size:12.5px">${esc(t("pgwire.usersCountHint", { count: users.length }))}</span>
+            ${editing ? "" : `<button type="button" class="btn btn-sm btn-primary" data-open-create>${icon("plus", 14)} ${esc(t("pgwire.newUser"))}</button>`}
           </div>
           ${drawForm()}
           <div class="table-wrap" style="border:1px solid var(--border);border-radius:8px">
             <table class="table">
-              <thead><tr><th>用户名</th><th>数据库权限</th><th>密码</th><th class="right">操作</th></tr></thead>
+              <thead><tr><th>${esc(t("sql.username"))}</th><th>${esc(t("pgwire.colDbPerms"))}</th><th>${esc(t("sql.password"))}</th><th class="right">${esc(t("common.actions"))}</th></tr></thead>
               <tbody>${rows}</tbody>
             </table>
           </div>`;
@@ -621,10 +612,7 @@ function openUsersModal() {
         }
 
         container.querySelectorAll("[data-cancel-form]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            editing = null;
-            draw();
-          });
+          btn.addEventListener("click", () => { editing = null; draw(); });
         });
 
         const allDbsToggle = container.querySelector("#pg-user-all-dbs");
@@ -639,10 +627,7 @@ function openUsersModal() {
         if (genBtn) {
           genBtn.addEventListener("click", () => {
             const passInput = container.querySelector("#pg-user-pass");
-            if (passInput) {
-              passInput.value = generatePassword(24);
-              passInput.focus();
-            }
+            if (passInput) { passInput.value = generatePassword(24); passInput.focus(); }
           });
         }
 
@@ -651,11 +636,11 @@ function openUsersModal() {
           copyFormPassBtn.addEventListener("click", async () => {
             const passInput = container.querySelector("#pg-user-pass");
             if (!passInput || !passInput.value) {
-              toast("请先输入或生成密码", "warning");
+              toast(t("sql.enterOrGenPassFirst"), "warning");
               return;
             }
             await copyText(passInput.value);
-            toast("已复制密码", "success");
+            toast(t("sql.passCopied"), "success");
           });
         }
 
@@ -671,35 +656,32 @@ function openUsersModal() {
             const databases = Array.from(container.querySelectorAll("[data-user-db]:checked"))
               .map((el) => el.value);
             if (!isEdit && !/^[A-Za-z_][A-Za-z0-9_-]{0,62}$/.test(name)) {
-              toast("用户名必须以字母或下划线开头（1-63 位）", "error");
+              toast(t("sql.invalidUserName"), "error");
               nameInput.focus();
               return;
             }
             if (!isEdit && !password) {
-              toast("请输入或生成密码", "error");
+              toast(t("sql.enterOrGenPassFirst"), "error");
               passInput.focus();
               return;
             }
             if (!allDatabases && !databases.length) {
-              toast("请至少选择一个数据库，或勾选「全部数据库」", "error");
+              toast(t("pgwire.selectDbOrAll"), "error");
               return;
             }
-            setBusy(saveBtn, true, "保存中…");
+            setBusy(saveBtn, true, t("common.saving"));
             try {
               if (isEdit) {
                 const body = { allDatabases, databases };
                 if (password) body.password = password;
                 await api.put(`/api/pgwire/users/${encodeURIComponent(name)}`, body);
                 if (password) revealed.delete(name);
-                toast(`已更新用户 ${name}`, "success");
+                toast(t("pgwire.userUpdated", { name }), "success");
               } else {
                 const res = await api.post("/api/pgwire/users", {
-                  name,
-                  password,
-                  allDatabases,
-                  databases,
+                  name, password, allDatabases, databases,
                 });
-                toast(res.notice || `已创建用户 ${name}`, "success", res.notice ? 5200 : 3200);
+                toast(res.notice || t("pgwire.userCreated", { name }), "success", res.notice ? 5200 : 3200);
               }
               editing = null;
               await reloadUsers();
@@ -720,12 +702,7 @@ function openUsersModal() {
               draw();
               return;
             }
-            try {
-              await fetchPassword(username);
-              draw();
-            } catch (error) {
-              showError(error);
-            }
+            try { await fetchPassword(username); draw(); } catch (error) { showError(error); }
           });
         });
 
@@ -737,10 +714,8 @@ function openUsersModal() {
                 ? revealed.get(username)
                 : (await api.get(`/api/pgwire/users/${encodeURIComponent(username)}/password`)).password;
               await copyText(pwd);
-              toast(`已复制 ${username} 的密码`, "success");
-            } catch (error) {
-              showError(error);
-            }
+              toast(t("pgwire.userPassCopied", { name: username }), "success");
+            } catch (error) { showError(error); }
           });
         });
 
@@ -765,20 +740,18 @@ function openUsersModal() {
           btn.addEventListener("click", async () => {
             const username = btn.dataset.delUser;
             if (!await confirmDialog({
-              title: "删除用户",
-              message: `确定删除用户「${username}」吗？新连接将立即拒绝该用户；已建立的连接不受影响。`,
-              confirmText: "删除",
+              title: t("pgwire.deleteUserTitle"),
+              message: t("pgwire.deleteUserConfirm", { name: username }),
+              confirmText: t("common.delete"),
               danger: true,
             })) return;
             try {
               await api.del(`/api/pgwire/users/${encodeURIComponent(username)}`);
               revealed.delete(username);
-              toast(`已删除用户 ${username}`, "success");
+              toast(t("pgwire.userDeleted", { name: username }), "success");
               await reloadUsers();
               await render(state.root, state.ctx);
-            } catch (error) {
-              showError(error);
-            }
+            } catch (error) { showError(error); }
           });
         });
       };
@@ -794,8 +767,6 @@ function openUsersModal() {
   return modal;
 }
 
-// ---------------------------------------------------------------- 新建数据库 / 新建表
-
 const COLUMN_TYPES = [
   "INTEGER", "BIGINT", "SMALLINT", "TEXT", "VARCHAR(255)",
   "REAL", "DOUBLE PRECISION", "NUMERIC", "BOOLEAN",
@@ -809,7 +780,7 @@ function openCreateDatabaseModal(overview) {
     : (allUsers.length ? [allUsers[0]] : []);
   const usersSection = allUsers.length
     ? `<div class="field">
-        <label>授权用户</label>
+        <label>${esc(t("pgwire.authUsersLabel"))}</label>
         <div style="display:flex;flex-wrap:wrap;gap:12px">
           ${allUsers.map((user) => `
             <label class="check">
@@ -818,25 +789,25 @@ function openCreateDatabaseModal(overview) {
               <span class="mono">${esc(user)}</span>
             </label>`).join("")}
         </div>
-        <span class="hint">勾选的用户可立即通过 PostgreSQL 协议连接新库。</span>
+        <span class="hint">${esc(t("pgwire.authUsersHint"))}</span>
       </div>`
-    : `<div class="soft" style="font-size:12.5px">当前未配置多用户认证，新库将直接对客户端可见。</div>`;
+    : `<div class="soft" style="font-size:12.5px">${esc(t("pgwire.noMultiAuthHint"))}</div>`;
 
   openModal({
-    title: "新建数据库",
+    title: t("sql.newDb"),
     slim: true,
     body: `
       <div style="display:flex;flex-direction:column;gap:14px">
         <div class="field">
-          <label for="pg-new-db-name">数据库名称</label>
+          <label for="pg-new-db-name">${esc(t("sql.dbNameLabel"))}</label>
           <input class="input mono" id="pg-new-db-name" placeholder="analytics_dev" autocomplete="off">
-          <span class="hint" id="pg-new-db-hint">将创建 <code>pgwire/&lt;name&gt;.db</code> 并写入 <code>config.jsonc</code>（仅支持字母、数字、下划线和连字符，1-63 位）</span>
+          <span class="hint" id="pg-new-db-hint">${t("pgwire.newDbHintEmpty")}</span>
         </div>
         ${usersSection}
       </div>`,
     footer: `
-      <button type="button" class="btn" data-close>取消</button>
-      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} 创建数据库</button>`,
+      <button type="button" class="btn" data-close>${esc(t("common.cancel"))}</button>
+      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} ${esc(t("sql.createDb"))}</button>`,
     onMount: (modal) => {
       const nameInput = modal.body.querySelector("#pg-new-db-name");
       const hint = modal.body.querySelector("#pg-new-db-hint");
@@ -845,24 +816,24 @@ function openCreateDatabaseModal(overview) {
       nameInput.addEventListener("input", () => {
         const val = nameInput.value.trim();
         hint.innerHTML = val
-          ? `将创建 <code>pgwire/${esc(val)}.db</code> 并写入 <code>config.jsonc</code>`
-          : `将创建 <code>pgwire/&lt;name&gt;.db</code> 并写入 <code>config.jsonc</code>（仅支持字母、数字、下划线和连字符，1-63 位）`;
+          ? t("pgwire.newDbHintVal", { name: esc(val) })
+          : t("pgwire.newDbHintEmpty");
       });
       const doCreate = async () => {
         const name = nameInput.value.trim();
         if (!/^[A-Za-z0-9_-]{1,63}$/.test(name)) {
-          toast("数据库名仅支持字母、数字、下划线和连字符（1-63 位）", "error");
+          toast(t("pgwire.invalidDbName"), "error");
           nameInput.focus();
           return;
         }
         const users = Array.from(modal.body.querySelectorAll("[data-db-user]:checked"))
           .map((el) => el.value);
-        setBusy(submit, true, "创建中…");
+        setBusy(submit, true, t("common.creating"));
         try {
           const payload = allUsers.length ? { name, users } : { name };
           const data = await api.post("/api/pgwire/databases", payload);
           modal.close();
-          toast(`已创建数据库 ${data.database}`, "success");
+          toast(t("sql.dbCreated", { name: data.database }), "success");
           state.database = data.database;
           state.table = "";
           state.schemaFilter = "";
@@ -894,13 +865,13 @@ function openCreateTableModal(overview) {
   ];
 
   openModal({
-    title: `新建表（${overview.database || ""}）`,
+    title: t("sql.newTableTitle", { db: overview.database || "" }),
     wide: true,
     body: `
       <div style="display:flex;flex-direction:column;gap:14px">
         <div class="form-grid">
           <div class="field">
-            <label for="pg-new-table-schema">模式（Schema）</label>
+            <label for="pg-new-table-schema">${esc(t("pgwire.schemaLabel"))}</label>
             <input class="input mono" id="pg-new-table-schema" list="pg-schema-options"
               value="${esc(state.schemaFilter || "public")}" placeholder="public" autocomplete="off">
             <datalist id="pg-schema-options">
@@ -908,24 +879,24 @@ function openCreateTableModal(overview) {
             </datalist>
           </div>
           <div class="field">
-            <label for="pg-new-table-name">表名</label>
+            <label for="pg-new-table-name">${esc(t("sql.tableNameLabel"))}</label>
             <input class="input mono" id="pg-new-table-name" placeholder="customers" autocomplete="off">
           </div>
         </div>
         <div class="field">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <label>列定义</label>
-            <button type="button" class="btn btn-sm" data-add-col>${icon("plus", 14)} 添加列</button>
+            <label>${esc(t("sql.colDefsLabel"))}</label>
+            <button type="button" class="btn btn-sm" data-add-col>${icon("plus", 14)} ${esc(t("sql.addCol"))}</button>
           </div>
           <div class="table-wrap" style="border:1px solid var(--border);border-radius:8px">
             <table class="table">
               <thead>
                 <tr>
-                  <th style="min-width:140px">列名</th>
-                  <th style="min-width:140px">类型</th>
-                  <th class="center" style="width:56px">主键</th>
-                  <th class="center" style="width:56px">非空</th>
-                  <th style="min-width:120px">默认值</th>
+                  <th style="min-width:140px">${esc(t("sql.colName"))}</th>
+                  <th style="min-width:140px">${esc(t("common.type"))}</th>
+                  <th class="center" style="width:56px">${esc(t("sql.colPk"))}</th>
+                  <th class="center" style="width:56px">${esc(t("sql.colNotNull"))}</th>
+                  <th style="min-width:120px">${esc(t("sql.colDefault"))}</th>
                   <th style="width:44px"></th>
                 </tr>
               </thead>
@@ -934,13 +905,13 @@ function openCreateTableModal(overview) {
           </div>
         </div>
         <div class="field">
-          <label>DDL 预览</label>
+          <label>${esc(t("sql.ddlPreview"))}</label>
           <div class="preview-box" style="padding:10px 12px;border-radius:8px"><pre data-ddl-preview></pre></div>
         </div>
       </div>`,
     footer: `
-      <button type="button" class="btn" data-close>取消</button>
-      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} 创建表</button>`,
+      <button type="button" class="btn" data-close>${esc(t("common.cancel"))}</button>
+      <button type="button" class="btn btn-primary" data-submit>${icon("plus", 15)} ${esc(t("sql.createTable"))}</button>`,
     onMount: (modal) => {
       const schemaInput = modal.body.querySelector("#pg-new-table-schema");
       const nameInput = modal.body.querySelector("#pg-new-table-name");
@@ -975,15 +946,15 @@ function openCreateTableModal(overview) {
             <td><input class="input mono" style="height:30px;min-height:30px" data-field="name"
               value="${esc(col.name)}" placeholder="col_${idx + 1}"></td>
             <td><select class="select mono" style="height:30px;min-height:30px" data-field="type">
-              ${COLUMN_TYPES.map((t) => `<option value="${esc(t)}" ${t === col.type ? "selected" : ""}>${esc(t)}</option>`).join("")}
+              ${COLUMN_TYPES.map((tp) => `<option value="${esc(tp)}" ${tp === col.type ? "selected" : ""}>${esc(tp)}</option>`).join("")}
             </select></td>
             <td class="center"><input type="checkbox" data-field="primaryKey" ${col.primaryKey ? "checked" : ""}></td>
             <td class="center"><input type="checkbox" data-field="notNull" ${col.notNull ? "checked" : ""}></td>
             <td><input class="input mono" style="height:30px;min-height:30px" data-field="default"
-              value="${esc(col.default)}" placeholder="可选"></td>
+              value="${esc(col.default)}" placeholder="${esc(t("common.optional"))}"></td>
             <td class="center">
               <button type="button" class="icon-btn danger" data-remove-col="${idx}"
-                aria-label="删除列" ${columns.length <= 1 ? "disabled" : ""}>${icon("trash-2", 15)}</button>
+                aria-label="${esc(t("sql.removeColAria"))}" ${columns.length <= 1 ? "disabled" : ""}>${icon("trash-2", 15)}</button>
             </td>
           </tr>`).join("");
         rowsBody.querySelectorAll("[data-col-idx]").forEach((tr) => {
@@ -1021,7 +992,7 @@ function openCreateTableModal(overview) {
         const schema = schemaInput.value.trim() || "public";
         const name = nameInput.value.trim();
         if (!/^[A-Za-z_][A-Za-z0-9_-]{0,62}$/.test(name)) {
-          toast("表名必须以字母或下划线开头（1-63 位）", "error");
+          toast(t("sql.invalidTableName"), "error");
           nameInput.focus();
           return;
         }
@@ -1033,10 +1004,10 @@ function openCreateTableModal(overview) {
           default: col.default.trim(),
         }));
         if (cleaned.some((col) => !col.name)) {
-          toast("存在空的列名，请填写或删除该列", "error");
+          toast(t("sql.emptyColName"), "error");
           return;
         }
-        setBusy(submit, true, "创建中…");
+        setBusy(submit, true, t("common.creating"));
         try {
           const data = await api.post("/api/pgwire/tables", {
             database: overview.database,
@@ -1045,7 +1016,7 @@ function openCreateTableModal(overview) {
             columns: cleaned,
           });
           modal.close();
-          toast(`已在 ${data.database} 创建表 ${data.name}`, "success");
+          toast(t("sql.tableCreatedInDb", { db: data.database, name: data.name }), "success");
           state.table = data.name;
           state.sql = defaultSqlForTable(data.name);
           state.sqlDb = data.database;
@@ -1063,16 +1034,14 @@ function openCreateTableModal(overview) {
   });
 }
 
-// ---------------------------------------------------------------- 表数据
-
 async function loadTable() {
   const columnsHolder = document.getElementById("pg-columns");
   const headHolder = document.getElementById("pg-data-head");
   const bodyHolder = document.getElementById("pg-data-body");
   if (!columnsHolder || !headHolder || !bodyHolder) return;
-  columnsHolder.innerHTML = `<tr><td colspan="5">${spinner("读取列结构…")}</td></tr>`;
+  columnsHolder.innerHTML = `<tr><td colspan="5">${spinner(t("sql.loadingCols"))}</td></tr>`;
   headHolder.innerHTML = "";
-  bodyHolder.innerHTML = `<tr><td>${spinner("读取数据…")}</td></tr>`;
+  bodyHolder.innerHTML = `<tr><td>${spinner(t("sql.loadingData"))}</td></tr>`;
   try {
     const data = await api.get(
       `/api/pgwire/table${qs({ database: state.database, name: state.table })}`);
@@ -1096,9 +1065,9 @@ function drawColumns(data) {
       <td>${column.notNull ? '<span class="badge">NOT NULL</span>' : "—"}</td>
       <td>${column.primaryKey ? '<span class="badge success">PK</span>' : "—"}</td>
       <td class="mono muted">${column.default === null ? "—" : esc(column.default)}</td></tr>`)
-    .join("") || `<tr><td colspan="5" class="muted">没有列</td></tr>`;
+    .join("") || `<tr><td colspan="5" class="muted">${esc(t("sql.noCols"))}</td></tr>`;
   const totalText = data.totalRows == null ? "—" : formatNumber(data.totalRows);
-  if (meta) meta.textContent = `${(data.columns || []).length} 列 · ${totalText} 行`;
+  if (meta) meta.textContent = t("sql.colsRowsMeta", { cols: (data.columns || []).length, rows: totalText });
 }
 
 function drawData(data) {
@@ -1111,9 +1080,9 @@ function drawData(data) {
   body.innerHTML = (data.rows || []).map((row) => `
     <tr>${row.map((value) => `<td class="mono" style="max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${cell(value)}</td>`).join("")}</tr>`)
     .join("") || `<tr><td colspan="${Math.max(1, names.length)}">
-      <div class="muted" style="padding:14px;text-align:center">这张表还没有数据</div></td></tr>`;
+      <div class="muted" style="padding:14px;text-align:center">${esc(t("sql.emptyTable"))}</div></td></tr>`;
   const totalText = data.totalRows == null ? "—" : formatNumber(data.totalRows);
-  if (meta) meta.textContent = `显示 ${formatNumber(data.rowCount)} / ${totalText} 行`;
+  if (meta) meta.textContent = t("sql.showingRows", { shown: formatNumber(data.rowCount), total: totalText });
 }
 
 function drawNoTable() {
@@ -1123,20 +1092,18 @@ function drawNoTable() {
   const nonEmpty = ((state.overview && state.overview.databases) || [])
     .filter((db) => db.tableCount > 0 && db.name !== state.database);
   const tip = nonEmpty.length
-    ? `你可以点击上方数据库标签切换到有表的库（例如 ${nonEmpty.slice(0, 3).map((db) => db.name).join("、")}），或用 psql 建表。`
-    : `用 psql 连上 ${state.overview?.port || 5432} 建表，或在下方的 SQL 试跑里执行只读查询。`;
+    ? t("pgwire.noTableTipSwitch", { dbs: nonEmpty.slice(0, 3).map((db) => db.name).join(", ") })
+    : t("pgwire.noTableTipEmpty", { port: state.overview?.port || 5432 });
   if (columnsHolder) {
     columnsHolder.innerHTML = `<tr><td colspan="5"><div class="empty">
       <div class="empty-icon">${icon("database", 24)}</div>
-      <h3>${esc(state.database || "当前库")} 还没有表</h3><p>${esc(tip)}</p></div></td></tr>`;
+      <h3>${esc(t("sql.dbNoTables", { db: state.database || t("sql.currentDb") }))}</h3><p>${esc(tip)}</p></div></td></tr>`;
   }
   if (headHolder) headHolder.innerHTML = "";
   if (bodyHolder) {
-    bodyHolder.innerHTML = `<tr><td class="muted" style="padding:14px 16px">选择左侧的表后，这里显示前 100 行。</td></tr>`;
+    bodyHolder.innerHTML = `<tr><td class="muted" style="padding:14px 16px">${esc(t("sql.selectTableHint"))}</td></tr>`;
   }
 }
-
-// ---------------------------------------------------------------- SQL 试跑
 
 async function runQuery() {
   const box = document.getElementById("pg-sql");
@@ -1145,7 +1112,7 @@ async function runQuery() {
   state.sqlDb = state.database;
   state.result = null;
   state.error = "";
-  drawResult(spinner("执行中…"));
+  drawResult(spinner(t("sql.running")));
   try {
     const data = await api.post("/api/pgwire/query", {
       database: state.database,
@@ -1153,7 +1120,7 @@ async function runQuery() {
     });
     state.result = data;
     drawResult();
-    toast(`返回 ${data.rowCount} 行`, "success");
+    toast(t("sql.returnedRows", { count: data.rowCount }), "success");
   } catch (error) {
     state.error = error.message || String(error);
     drawResult();
@@ -1173,14 +1140,17 @@ function drawResult(placeholder = "") {
     return;
   }
   if (!state.result) {
-    holder.innerHTML = `<div class="result-note">执行只读 SQL 后，结果会显示在这里。</div>`;
+    holder.innerHTML = `<div class="result-note">${esc(t("sql.resultPlaceholder"))}</div>`;
     return;
   }
   const result = state.result;
   const names = result.columns || [];
   const rows = result.rows || [];
-  const hint = `库 <code class="mono">${esc(result.database || state.database)}</code> · 返回 ${formatNumber(result.rowCount)} 行 · ${result.elapsedMs ?? 0} ms`
-    + (result.truncated ? ' · <span class="badge warning">已截断到 500 行</span>' : "");
+  const hint = t("sql.resultMetaDb", {
+    db: esc(result.database || state.database),
+    rows: formatNumber(result.rowCount),
+    ms: result.elapsedMs ?? 0,
+  }) + (result.truncated ? ` · <span class="badge warning">${esc(t("sql.truncated500"))}</span>` : "");
   holder.innerHTML = `
     <div class="result-note">${hint}</div>
     <div class="table-wrap" style="max-height:360px"><table class="table">
@@ -1189,8 +1159,6 @@ function drawResult(placeholder = "") {
         `<td class="mono" style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${cell(value)}</td>`).join("")}</tr>`).join("")}
       </tbody></table></div>`;
 }
-
-// ---------------------------------------------------------------- 小工具
 
 function cell(value) {
   if (value === null || value === undefined) {

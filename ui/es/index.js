@@ -1,6 +1,7 @@
 // Elasticsearch 控制台：索引、文档、q 检索与原始 query DSL。
 // 文档列表支持分页；健康度来自后端 cluster_health（单节点 + 副本 > 0 时才是 yellow）。
 import { api, qs } from "../assets/api.js";
+import { t } from "../assets/i18n.js";
 import { icon } from "../assets/icons.js";
 import { bindDemo, demoButtons } from "../assets/demo.js";
 import {
@@ -31,12 +32,12 @@ export async function render(root, ctx) {
 function healthMeta(overview) {
   const status = overview.health || "green";
   if (status === "green") {
-    return { color: "var(--success)", label: "green", detail: overview.healthDetail || "主分片全部可用" };
+    return { color: "var(--success)", label: "green", detail: overview.healthDetail || t("es.healthGreen") };
   }
   if (status === "yellow") {
-    return { color: "var(--warning)", label: "yellow", detail: overview.healthDetail || "存在未分配副本分片" };
+    return { color: "var(--warning)", label: "yellow", detail: overview.healthDetail || t("es.healthYellow") };
   }
-  return { color: "var(--danger)", label: status, detail: overview.healthDetail || "存在不可用主分片" };
+  return { color: "var(--danger)", label: status, detail: overview.healthDetail || t("es.healthRed") };
 }
 
 function drawFrame(overview) {
@@ -45,45 +46,45 @@ function drawFrame(overview) {
   root.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">Elasticsearch</h1>
-        <p class="page-sub">索引 / 文档 / 检索 · 单节点兼容子集</p></div>
+        <p class="page-sub">${esc(t("es.sub"))}</p></div>
       <div class="actions">
         ${demoButtons()}
-        <button class="btn" data-refresh>${icon("refresh-cw", 16)} 刷新</button>
-        <button class="btn" data-dsl ${state.index ? "" : "disabled"}>${icon("file-code", 16)} DSL 查询</button>
-        <button class="btn btn-primary" data-create>${icon("plus", 16)} 新建索引</button>
+        <button class="btn" data-refresh>${icon("refresh-cw", 16)} ${esc(t("common.refresh"))}</button>
+        <button class="btn" data-dsl ${state.index ? "" : "disabled"}>${icon("file-code", 16)} ${esc(t("es.dslQuery"))}</button>
+        <button class="btn btn-primary" data-create>${icon("plus", 16)} ${esc(t("es.newIndex"))}</button>
       </div>
     </div>
     <div class="stat-grid">
-      <div class="stat"><div class="stat-top"><span class="stat-label">索引</span><span class="stat-icon">${icon("layers", 17)}</span></div>
-        <div class="stat-value">${overview.indices}</div><div class="stat-hint">单节点</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">文档</span><span class="stat-icon">${icon("file-text", 17)}</span></div>
-        <div class="stat-value">${formatNumber(overview.documents)}</div><div class="stat-hint">全部索引</div></div>
-      <div class="stat"><div class="stat-top"><span class="stat-label">占用</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("es.statIndices"))}</span><span class="stat-icon">${icon("layers", 17)}</span></div>
+        <div class="stat-value">${overview.indices}</div><div class="stat-hint">${esc(t("es.singleNode"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("es.statDocs"))}</span><span class="stat-icon">${icon("file-text", 17)}</span></div>
+        <div class="stat-value">${formatNumber(overview.documents)}</div><div class="stat-hint">${esc(t("es.allIndices"))}</div></div>
+      <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("es.statSize"))}</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
         <div class="stat-value" style="font-size:18px">${formatSize(overview.size)}</div><div class="stat-hint">es.db</div></div>
-      <div class="stat" title="${esc(health.detail)}"><div class="stat-top"><span class="stat-label">健康</span><span class="stat-icon">${icon("activity", 17)}</span></div>
+      <div class="stat" title="${esc(health.detail)}"><div class="stat-top"><span class="stat-label">${esc(t("es.statHealth"))}</span><span class="stat-icon">${icon("activity", 17)}</span></div>
         <div class="stat-value" style="color:${health.color};font-size:20px">${esc(health.label)}</div>
         <div class="stat-hint" style="white-space:normal">${esc(health.detail)}</div>
-        ${overview.health === "green" ? "" : `<button class="btn btn-sm" data-fix-health style="margin-top:6px">${icon("zap", 14)} 改为 0 副本</button>`}
+        ${overview.health === "green" ? "" : `<button class="btn btn-sm" data-fix-health style="margin-top:6px">${icon("zap", 14)} ${esc(t("es.fixReplicas"))}</button>`}
       </div>
     </div>
     <div class="split stretch">
-      <div class="card"><div class="card-head"><h2 class="card-title">索引</h2>
-        <span class="card-meta">${state.indices.length} 个</span></div>
+      <div class="card"><div class="card-head"><h2 class="card-title">${esc(t("es.statIndices"))}</h2>
+        <span class="card-meta">${esc(t("common.countItems", { count: state.indices.length }))}</span></div>
         <div id="es-index-list" class="list"></div></div>
       <div class="card">
-        <div class="card-head"><div><h2 class="card-title">${esc(state.index || "未选择索引")}</h2>
-          <p class="card-sub">q 走 query_string；复杂查询用 DSL</p></div>
+        <div class="card-head"><div><h2 class="card-title">${esc(state.index || t("es.noIndexSelected"))}</h2>
+          <p class="card-sub">${esc(t("es.searchSub"))}</p></div>
           <div class="actions">
-            <button class="btn" data-new-doc ${state.index ? "" : "disabled"}>${icon("plus", 15)} 新建文档</button>
-            <button class="btn btn-danger" data-drop ${state.index ? "" : "disabled"}>${icon("trash-2", 15)} 删除索引</button>
+            <button class="btn" data-new-doc ${state.index ? "" : "disabled"}>${icon("plus", 15)} ${esc(t("es.newDoc"))}</button>
+            <button class="btn btn-danger" data-drop ${state.index ? "" : "disabled"}>${icon("trash-2", 15)} ${esc(t("es.dropIndex"))}</button>
           </div></div>
         <div class="toolbar">
           <div class="search-box" style="max-width:none;flex:1">${icon("search", 15)}
-            <input class="input" id="es-q" value="${esc(state.q)}" placeholder="全文检索，例如 higgs"></div>
-          <button class="btn" data-search>${icon("play", 15)} 检索</button>
+            <input class="input" id="es-q" value="${esc(state.q)}" placeholder="${esc(t("es.searchPh"))}"></div>
+          <button class="btn" data-search>${icon("play", 15)} ${esc(t("es.searchBtn"))}</button>
         </div>
         <div class="table-wrap"><table class="table">
-          <thead><tr><th>_id</th><th>_source</th><th class="actions-cell">操作</th></tr></thead>
+          <thead><tr><th>_id</th><th>_source</th><th class="actions-cell">${esc(t("common.actions"))}</th></tr></thead>
           <tbody id="es-rows"></tbody></table></div>
         <div id="es-empty"></div>
         <div class="pager" id="es-pager"></div>
@@ -123,7 +124,7 @@ async function repairHealth(button) {
         settings: { number_of_replicas: 0 },
       });
     }
-    toast(`已把 ${targets.length} 个索引改为 0 副本`, "success");
+    toast(t("es.fixedReplicas", { count: targets.length }), "success");
     await render(state.root, state.ctx);
   } catch (error) {
     showError(error);
@@ -138,7 +139,7 @@ function drawIndexList() {
     <button class="list-item ${item.name === state.index ? "active" : ""}" data-index="${esc(item.name)}">
       <span class="icon">${icon("layers", 16)}</span><span class="list-label">${esc(item.name)}</span>
       <span class="list-badge">${item.docs ?? item["docs.count"] ?? 0}</span></button>`).join("")
-    || `<div class="list-empty">没有索引</div>`;
+    || `<div class="list-empty">${esc(t("es.noIndices"))}</div>`;
   holder.querySelectorAll("[data-index]").forEach((node) => {
     node.addEventListener("click", async () => {
       state.index = node.dataset.index;
@@ -160,9 +161,9 @@ async function loadDocuments() {
     if (empty) {
       empty.innerHTML = emptyState({
         iconName: "layers",
-        title: "先新建一个索引",
-        text: "控制台会直接建在 data/es.db 里；新建索引默认 0 副本，单节点健康度为 green。",
-        action: `<button class="btn btn-primary" data-empty-create>${icon("plus", 15)} 新建索引</button>`,
+        title: t("es.createFirstTitle"),
+        text: t("es.createFirstText"),
+        action: `<button class="btn btn-primary" data-empty-create>${icon("plus", 15)} ${esc(t("es.newIndex"))}</button>`,
       });
       const button = empty.querySelector("[data-empty-create]");
       if (button) button.addEventListener("click", createIndex);
@@ -170,7 +171,7 @@ async function loadDocuments() {
     return;
   }
   state.loading = true;
-  rows.innerHTML = `<tr><td colspan="3">${spinner("检索中…")}</td></tr>`;
+  rows.innerHTML = `<tr><td colspan="3">${spinner(t("es.searching"))}</td></tr>`;
   if (pager) pager.innerHTML = "";
   try {
     const data = await api.get(`/api/es/documents${qs({
@@ -189,8 +190,8 @@ async function loadDocuments() {
         <td class="mono">${esc(hit._id)}</td>
         <td class="mono muted" style="max-width:620px;overflow:hidden;text-overflow:ellipsis">${esc(JSON.stringify(hit._source || {}))}</td>
         <td class="actions-cell">
-          <button class="icon-btn" data-edit="${index}" title="编辑">${icon("pen-line", 16)}</button>
-          <button class="icon-btn danger" data-del="${index}" title="删除">${icon("trash-2", 16)}</button>
+          <button class="icon-btn" data-edit="${index}" title="${esc(t("common.edit"))}">${icon("pen-line", 16)}</button>
+          <button class="icon-btn danger" data-del="${index}" title="${esc(t("common.delete"))}">${icon("trash-2", 16)}</button>
         </td></tr>`).join("");
     rows.querySelectorAll("[data-hit]").forEach((row) => {
       row.addEventListener("click", (event) => {
@@ -205,8 +206,8 @@ async function loadDocuments() {
       node.addEventListener("click", (event) => { event.stopPropagation(); deleteDoc(state.hits[Number(node.dataset.del)]); });
     });
     if (empty) empty.innerHTML = state.hits.length ? "" : emptyState({
-      iconName: "search", title: "没有命中",
-      text: state.q ? `关键词 ${state.q} 没有结果。` : "索引还是空的，点右上角新建文档或直接 PUT 一条。",
+      iconName: "search", title: t("es.noHitsTitle"),
+      text: state.q ? t("es.noHitsQuery", { q: state.q }) : t("es.noHitsEmpty"),
     });
     drawPager(pages);
   } catch (error) {
@@ -223,17 +224,15 @@ function drawPager(pages) {
   const total = state.total;
   const page = state.page;
   pager.innerHTML = `
-    <div class="pager-info muted">
-      共 ${formatNumber(total)} 条 · 第 ${page + 1} / ${pages} 页
-    </div>
+    <div class="pager-info muted">${esc(t("common.pagerInfo", { total: formatNumber(total), page: page + 1, pages }))}</div>
     <div class="pager-actions">
-      <select class="select select-sm" id="es-page-size" title="每页条数">
-        ${PAGE_SIZES.map((size) => `<option value="${size}" ${state.pageSize === size ? "selected" : ""}>${size} 条/页</option>`).join("")}
+      <select class="select select-sm" id="es-page-size" title="${esc(t("common.pageSizeTitle"))}">
+        ${PAGE_SIZES.map((size) => `<option value="${size}" ${state.pageSize === size ? "selected" : ""}>${esc(t("common.perPage", { size }))}</option>`).join("")}
       </select>
-      <button class="btn btn-sm" data-page="first" ${page <= 0 ? "disabled" : ""} title="第一页">${icon("chevron-left", 14)}${icon("chevron-left", 14)}</button>
-      <button class="btn btn-sm" data-page="prev" ${page <= 0 ? "disabled" : ""}>${icon("chevron-left", 14)} 上一页</button>
-      <button class="btn btn-sm" data-page="next" ${page >= pages - 1 ? "disabled" : ""}>下一页 ${icon("chevron-right", 14)}</button>
-      <button class="btn btn-sm" data-page="last" ${page >= pages - 1 ? "disabled" : ""} title="最后一页">${icon("chevron-right", 14)}${icon("chevron-right", 14)}</button>
+      <button class="btn btn-sm" data-page="first" ${page <= 0 ? "disabled" : ""} title="${esc(t("common.firstPage"))}">${icon("chevron-left", 14)}${icon("chevron-left", 14)}</button>
+      <button class="btn btn-sm" data-page="prev" ${page <= 0 ? "disabled" : ""}>${icon("chevron-left", 14)} ${esc(t("common.prevPage"))}</button>
+      <button class="btn btn-sm" data-page="next" ${page >= pages - 1 ? "disabled" : ""}>${esc(t("common.nextPage"))} ${icon("chevron-right", 14)}</button>
+      <button class="btn btn-sm" data-page="last" ${page >= pages - 1 ? "disabled" : ""} title="${esc(t("common.lastPage"))}">${icon("chevron-right", 14)}${icon("chevron-right", 14)}</button>
     </div>`;
   pager.querySelectorAll("[data-page]").forEach((node) => {
     node.addEventListener("click", () => {
@@ -259,27 +258,27 @@ function showDoc(hit) {
   openDrawer({
     title: `_id ${hit._id}`, subtitle: state.index,
     body: `<pre class="preview-box" style="margin:0;white-space:pre-wrap">${esc(JSON.stringify(hit, null, 2))}</pre>`,
-    footer: `<button class="btn" data-close>关闭</button>`,
+    footer: `<button class="btn" data-close>${esc(t("common.close"))}</button>`,
   });
 }
 
 function editDoc(hit) {
   if (!state.index) {
-    toast("请先在左侧选择或新建一个索引", "warning");
+    toast(t("es.selectIndexFirst"), "warning");
     createIndex();
     return;
   }
   const isEdit = Boolean(hit);
   const text = hit
     ? JSON.stringify(hit._source || {}, null, 2)
-    : '{\n  "title": "示例标题",\n  "content": "这是一条示例文档",\n  "tags": ["demo"]\n}';
+    : '{\n  "title": "Sample title",\n  "content": "This is a sample document",\n  "tags": ["demo"]\n}';
   const modal = openModal({
-    title: isEdit ? "编辑文档" : "新建文档", wide: true,
+    title: isEdit ? t("es.editDoc") : t("es.newDoc"), wide: true,
     body: `<div class="form-grid">
-      <div class="field"><label>索引</label><input class="input" value="${esc(state.index)}" disabled></div>
-      <div class="field"><label>_id</label><input class="input" id="es-doc-id" value="${esc(hit?._id || "")}" ${isEdit ? "disabled" : ""} placeholder="留空自动生成"></div>
+      <div class="field"><label>${esc(t("es.indexLabel"))}</label><input class="input" value="${esc(state.index)}" disabled></div>
+      <div class="field"><label>_id</label><input class="input" id="es-doc-id" value="${esc(hit?._id || "")}" ${isEdit ? "disabled" : ""} placeholder="${esc(t("es.idAutoPh"))}"></div>
       <div class="field full"><label>_source JSON</label><textarea class="textarea" id="es-source" style="min-height:340px">${esc(text)}</textarea></div></div>`,
-    footer: `<button class="btn" data-close>取消</button><button class="btn btn-primary" data-submit>${icon("save", 15)} 保存</button>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button><button class="btn btn-primary" data-submit>${icon("save", 15)} ${esc(t("common.save"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-submit]").addEventListener("click", async () => {
         try {
@@ -290,7 +289,7 @@ function editDoc(hit) {
             source,
           });
           modal.close();
-          toast("已保存", "success");
+          toast(t("common.saved"), "success");
           state.page = 0;
           await loadDocuments();
         } catch (error) { showError(error); }
@@ -300,32 +299,37 @@ function editDoc(hit) {
 }
 
 async function deleteDoc(hit) {
-  if (!await confirmDialog({ title: "删除文档", message: `删除 ${state.index}/${hit._id}？`, confirmText: "删除", danger: true })) return;
+  if (!await confirmDialog({
+    title: t("es.deleteDocTitle"),
+    message: t("es.deleteDocConfirm", { index: state.index, id: hit._id }),
+    confirmText: t("common.delete"),
+    danger: true,
+  })) return;
   try {
     await api.del(`/api/es/document${qs({ index: state.index, id: hit._id })}`);
-    toast("已删除", "success");
+    toast(t("common.deleted"), "success");
     await loadDocuments();
   } catch (error) { showError(error); }
 }
 
 function createIndex() {
   const modal = openModal({
-    title: "新建索引",
+    title: t("es.newIndex"),
     body: `<div class="form-grid">
-      <div class="field full"><label>索引名</label><input class="input" id="es-name" placeholder="demo-notes" autocomplete="off">
-        <span class="hint">小写字母/数字/连字符；控制台默认 0 副本，单节点下健康度为 green。</span></div></div>`,
-    footer: `<button class="btn" data-close>取消</button><button class="btn btn-primary" data-submit>创建</button>`,
+      <div class="field full"><label>${esc(t("es.indexNameLabel"))}</label><input class="input" id="es-name" placeholder="demo-notes" autocomplete="off">
+        <span class="hint">${esc(t("es.indexNameHint"))}</span></div></div>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button><button class="btn btn-primary" data-submit>${esc(t("common.create"))}</button>`,
     onMount: (m) => {
       const submit = async () => {
         try {
           const name = m.body.querySelector("#es-name").value.trim();
-          if (!name) { toast("请输入索引名", "warning"); return; }
+          if (!name) { toast(t("es.indexNameRequired"), "warning"); return; }
           await api.post("/api/es/indices", { name });
           modal.close();
           state.index = name;
           state.page = 0;
           await render(state.root, state.ctx);
-          toast("索引已创建", "success");
+          toast(t("es.indexCreated"), "success");
         } catch (error) { showError(error); }
       };
       m.footer.querySelector("[data-submit]").addEventListener("click", submit);
@@ -340,26 +344,31 @@ function createIndex() {
 
 async function dropIndex() {
   if (!state.index) return;
-  if (!await confirmDialog({ title: "删除索引", message: `删除 ${state.index} 及全部文档？`, confirmText: "删除", danger: true })) return;
+  if (!await confirmDialog({
+    title: t("es.dropIndex"),
+    message: t("es.dropIndexConfirm", { index: state.index }),
+    confirmText: t("common.delete"),
+    danger: true,
+  })) return;
   try {
     await api.del(`/api/es/indices${qs({ name: state.index })}`);
     state.index = "";
     await render(state.root, state.ctx);
-    toast("索引已删除", "success");
+    toast(t("es.indexDeleted"), "success");
   } catch (error) { showError(error); }
 }
 
 function dslSearch() {
   if (!state.index) {
-    toast("请先在左侧选择或新建一个索引", "warning");
+    toast(t("es.selectIndexFirst"), "warning");
     return;
   }
   const modal = openModal({
-    title: "DSL 查询", wide: true,
-    body: `<div class="field"><label>索引</label><input class="input" value="${esc(state.index)}" disabled></div>
-      <div class="field"><label>query DSL（JSON）</label>
+    title: t("es.dslQuery"), wide: true,
+    body: `<div class="field"><label>${esc(t("es.indexLabel"))}</label><input class="input" value="${esc(state.index)}" disabled></div>
+      <div class="field"><label>${esc(t("es.dslLabel"))}</label>
       <textarea class="textarea" id="es-dsl" style="min-height:340px">${esc('{\n  "query": {"match_all": {}},\n  "size": 20\n}')}</textarea></div>`,
-    footer: `<button class="btn" data-close>取消</button><button class="btn btn-primary" data-run>${icon("play", 15)} 执行</button>`,
+    footer: `<button class="btn" data-close>${esc(t("common.cancel"))}</button><button class="btn btn-primary" data-run>${icon("play", 15)} ${esc(t("common.run"))}</button>`,
     onMount: (m) => {
       m.footer.querySelector("[data-run]").addEventListener("click", async () => {
         try {
@@ -368,9 +377,9 @@ function dslSearch() {
           modal.close();
           const hits = result.hits?.hits || [];
           openModal({
-            title: `DSL 结果（${hits.length} 条）`, wide: true,
+            title: t("es.dslResultTitle", { count: hits.length }), wide: true,
             body: `<pre class="preview-box" style="margin:0;white-space:pre-wrap;max-height:60vh">${esc(JSON.stringify(result, null, 2))}</pre>`,
-            footer: `<button class="btn" data-close>关闭</button>`,
+            footer: `<button class="btn" data-close>${esc(t("common.close"))}</button>`,
           });
         } catch (error) { showError(error); }
       });

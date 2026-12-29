@@ -1,6 +1,7 @@
 // 性能监控：轮询 /api/metrics，展示进程与各中间件的连接/请求/数据指标。
 // 请求速率由两次采样之差计算；数据来自控制台同进程，不额外打开中间件数据库。
 import { api } from "../assets/api.js";
+import { intlLocale, t } from "../assets/i18n.js";
 import { icon } from "../assets/icons.js";
 import { emptyState, esc, formatBytes, formatNumber, statusBadge } from "../assets/ui.js";
 
@@ -26,17 +27,17 @@ export async function render(root, ctx) {
     <div id="perf-root">
       <div class="page-head">
         <div>
-          <h1 class="page-title">性能监控</h1>
-          <p class="page-sub">进程与中间件实时指标 · 每 ${state.interval / 1000} 秒采样 · 数据来自当前 serve 进程</p>
+          <h1 class="page-title">${esc(t("perf.title"))}</h1>
+          <p class="page-sub">${esc(t("perf.sub", { seconds: state.interval / 1000 }))}</p>
         </div>
         <div class="actions">
-          <select class="select" id="perf-interval" style="width:120px" title="采样频率">
-            <option value="1000" ${state.interval === 1000 ? "selected" : ""}>1 秒</option>
-            <option value="2000" ${state.interval === 2000 ? "selected" : ""}>2 秒</option>
-            <option value="5000" ${state.interval === 5000 ? "selected" : ""}>5 秒</option>
+          <select class="select" id="perf-interval" style="width:120px" title="${esc(t("perf.intervalTitle"))}">
+            <option value="1000" ${state.interval === 1000 ? "selected" : ""}>${esc(t("perf.intervalSec", { n: 1 }))}</option>
+            <option value="2000" ${state.interval === 2000 ? "selected" : ""}>${esc(t("perf.intervalSec", { n: 2 }))}</option>
+            <option value="5000" ${state.interval === 5000 ? "selected" : ""}>${esc(t("perf.intervalSec", { n: 5 }))}</option>
           </select>
-          <button class="btn" id="perf-pause">${icon("play", 15)} 暂停</button>
-          <button class="btn btn-primary" id="perf-refresh">${icon("refresh-cw", 16)} 刷新</button>
+          <button class="btn" id="perf-pause">${icon("pause", 15)} ${esc(t("perf.pause"))}</button>
+          <button class="btn btn-primary" id="perf-refresh">${icon("refresh-cw", 16)} ${esc(t("common.refresh"))}</button>
         </div>
       </div>
       <div class="stat-grid" id="perf-stats">
@@ -44,26 +45,23 @@ export async function render(root, ctx) {
       </div>
       <div class="card" style="margin-bottom:18px">
         <div class="card-head">
-          <div><h2 class="card-title">总请求速率</h2>
-            <p class="card-sub">最近 ${HISTORY} 次采样 · 所有中间件请求数之和的每秒增量</p></div>
+          <div><h2 class="card-title">${esc(t("perf.chartTitle"))}</h2>
+            <p class="card-sub">${esc(t("perf.chartSub", { history: HISTORY }))}</p></div>
           <span class="badge outline" id="perf-window">—</span>
         </div>
         <div class="card-body" style="padding:14px 18px">
-          <svg class="perf-chart" id="perf-chart" viewBox="0 0 960 220" preserveAspectRatio="none" role="img" aria-label="请求速率图"></svg>
+          <svg class="perf-chart" id="perf-chart" viewBox="0 0 960 220" preserveAspectRatio="none" role="img" aria-label="${esc(t("perf.chartAria"))}"></svg>
         </div>
       </div>
       <div class="card">
         <div class="card-head">
-          <div><h2 class="card-title">中间件指标</h2>
-            <p class="card-sub">当前连接 / 累计连接 / 累计请求 / 数据文件；请求数为进程内计数，服务重启后归零</p></div>
+          <div><h2 class="card-title">${esc(t("perf.tableTitle"))}</h2>
+            <p class="card-sub">${esc(t("perf.tableSub"))}</p></div>
           <span class="muted" style="font-size:12px" id="perf-updated">—</span>
         </div>
-        <div id="perf-table">${emptyState({ iconName: "activity", title: "采样中…", text: "正在读取 /api/metrics" })}</div>
+        <div id="perf-table">${emptyState({ iconName: "activity", title: t("perf.sampling"), text: t("perf.samplingText") })}</div>
       </div>
-      <p class="muted" style="font-size:12px;margin-top:14px">
-        说明：RSS / CPU 来自 Python 进程；请求数按协议层计数（RESP 命令、HTTP 请求、MQTT 报文、Bolt 消息等）。
-        本页只在打开时轮询，离开页面自动停止。
-      </p>
+      <p class="muted" style="font-size:12px;margin-top:14px">${esc(t("perf.footnote"))}</p>
     </div>`;
 
   root.querySelector("#perf-refresh").addEventListener("click", () => sample());
@@ -72,7 +70,7 @@ export async function render(root, ctx) {
     state.interval = Number(event.target.value) || 2000;
     restartTimer();
     const sub = root.querySelector(".page-sub");
-    if (sub) sub.textContent = `进程与中间件实时指标 · 每 ${state.interval / 1000} 秒采样 · 数据来自当前 serve 进程`;
+    if (sub) sub.textContent = t("perf.sub", { seconds: state.interval / 1000 });
   });
   state.paused = false;
   updatePauseButton(root);
@@ -80,8 +78,8 @@ export async function render(root, ctx) {
   startTimer();
   return {
     refresh: () => render(root, ctx),
-    title: "性能监控",
-    subtitle: "进程 / 连接 / 请求 / 数据文件",
+    title: t("perf.title"),
+    subtitle: t("perf.subtitle"),
   };
 }
 
@@ -115,8 +113,8 @@ function updatePauseButton(root) {
   const button = root.querySelector("#perf-pause");
   if (!button) return;
   button.innerHTML = state.paused
-    ? `${icon("play", 15)} 继续`
-    : `${icon("pause", 15)} 暂停`;
+    ? `${icon("play", 15)} ${esc(t("perf.resume"))}`
+    : `${icon("pause", 15)} ${esc(t("perf.pause"))}`;
 }
 
 async function sample() {
@@ -127,7 +125,7 @@ async function sample() {
     const holder = document.getElementById("perf-table");
     if (holder) {
       holder.innerHTML = emptyState({
-        iconName: "circle-alert", title: "指标读取失败", text: error.message || String(error),
+        iconName: "circle-alert", title: t("perf.readFailed"), text: error.message || String(error),
       });
     }
   }
@@ -152,7 +150,6 @@ function consume(data) {
     if (list.length > HISTORY) list.shift();
     state.perService.set(service.name, list);
   }
-  // 控制台自身也作为一项指标（/api/metrics 轮询本身就是请求）
   let uiRate = 0;
   if (previous && previous.ui && data.ui) {
     const dt = Math.max(0.001, (now - previous.now) / 1000);
@@ -170,7 +167,6 @@ function consume(data) {
   });
   if (state.samples.length > HISTORY) state.samples.shift();
 
-  // CPU 百分比：两次采样之间 CPU 秒数的增量 / 墙钟增量
   let cpuPercent = 0;
   if (previous && data.process) {
     const dt = Math.max(0.001, (now - previous.now) / 1000);
@@ -188,19 +184,19 @@ function consume(data) {
   drawChart();
   drawTable(data, rates, uiRate);
   const updated = document.getElementById("perf-updated");
-  if (updated) updated.textContent = `最近采样 ${new Date(now).toLocaleTimeString("zh-CN")}`;
+  if (updated) updated.textContent = t("perf.lastSample", { time: new Date(now).toLocaleTimeString(intlLocale()) });
   const windowBadge = document.getElementById("perf-window");
-  if (windowBadge) windowBadge.textContent = `${state.samples.length} / ${HISTORY} 个采样点`;
+  if (windowBadge) windowBadge.textContent = t("perf.sampleWindow", { count: state.samples.length, total: HISTORY });
 }
 
 function statSkeleton() {
   return `
-    <div class="stat"><div class="stat-top"><span class="stat-label">在线服务</span><span class="stat-icon">${icon("activity", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">当前连接</span><span class="stat-icon">${icon("plug", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">累计请求</span><span class="stat-icon">${icon("zap", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">请求速率</span><span class="stat-icon">${icon("gauge", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">进程内存</span><span class="stat-icon">${icon("cpu", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">数据文件</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>`;
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statOnline"))}</span><span class="stat-icon">${icon("activity", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statConn"))}</span><span class="stat-icon">${icon("plug", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statReq"))}</span><span class="stat-icon">${icon("zap", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statRate"))}</span><span class="stat-icon">${icon("gauge", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statMem"))}</span><span class="stat-icon">${icon("cpu", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statFiles"))}</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div><div class="stat-value">—</div><div class="stat-hint">—</div></div>`;
 }
 
 function drawStats(data, totalRate, cpuPercent) {
@@ -210,24 +206,24 @@ function drawStats(data, totalRate, cpuPercent) {
   const process = data.process || {};
   const services = data.services || [];
   holder.innerHTML = `
-    <div class="stat"><div class="stat-top"><span class="stat-label">在线服务</span><span class="stat-icon">${icon("activity", 17)}</span></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statOnline"))}</span><span class="stat-icon">${icon("activity", 17)}</span></div>
       <div class="stat-value">${totals.online || 0}<span class="muted" style="font-size:14px;font-weight:500"> / ${totals.total || 0}</span></div>
-      <div class="stat-hint">按进程内运行表</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">当前连接</span><span class="stat-icon">${icon("plug", 17)}</span></div>
+      <div class="stat-hint">${esc(t("perf.statOnlineHint"))}</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statConn"))}</span><span class="stat-icon">${icon("plug", 17)}</span></div>
       <div class="stat-value">${formatNumber(totals.connections)}</div>
-      <div class="stat-hint">累计接入 ${formatNumber(totals.accepted)}</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">累计请求</span><span class="stat-icon">${icon("zap", 17)}</span></div>
+      <div class="stat-hint">${esc(t("perf.statConnHint", { count: formatNumber(totals.accepted) }))}</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statReq"))}</span><span class="stat-icon">${icon("zap", 17)}</span></div>
       <div class="stat-value">${formatNumber(totals.requests)}</div>
-      <div class="stat-hint">含控制台自身</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">请求速率</span><span class="stat-icon">${icon("gauge", 17)}</span></div>
+      <div class="stat-hint">${esc(t("perf.statReqHint"))}</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statRate"))}</span><span class="stat-icon">${icon("gauge", 17)}</span></div>
       <div class="stat-value">${totalRate < 10 ? totalRate.toFixed(1) : formatNumber(Math.round(totalRate))}<span class="muted" style="font-size:13px;font-weight:500">/s</span></div>
-      <div class="stat-hint">所有中间件 + 控制台</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">进程内存</span><span class="stat-icon">${icon("cpu", 17)}</span></div>
+      <div class="stat-hint">${esc(t("perf.statRateHint"))}</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statMem"))}</span><span class="stat-icon">${icon("cpu", 17)}</span></div>
       <div class="stat-value" style="font-size:20px">${formatBytes(process.rss || 0)}</div>
-      <div class="stat-hint">CPU ${cpuPercent.toFixed(1)}% · ${process.threads || 0} 线程</div></div>
-    <div class="stat"><div class="stat-top"><span class="stat-label">数据文件</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
+      <div class="stat-hint">${esc(t("perf.statMemHint", { cpu: cpuPercent.toFixed(1), threads: process.threads || 0 }))}</div></div>
+    <div class="stat"><div class="stat-top"><span class="stat-label">${esc(t("perf.statFiles"))}</span><span class="stat-icon">${icon("hard-drive", 17)}</span></div>
       <div class="stat-value" style="font-size:20px">${formatBytes(totals.dataSize || 0)}</div>
-      <div class="stat-hint">含 WAL · ${services.length} 个中间件</div></div>`;
+      <div class="stat-hint">${esc(t("perf.statFilesHint", { count: services.length }))}</div></div>`;
 }
 
 function drawChart() {
@@ -238,7 +234,7 @@ function drawChart() {
   const pad = { left: 44, right: 16, top: 16, bottom: 26 };
   const samples = state.samples;
   if (samples.length < 2) {
-    svg.innerHTML = `<text x="${width / 2}" y="${height / 2}" text-anchor="middle" class="graph-loading">等待第二个采样点…</text>`;
+    svg.innerHTML = `<text x="${width / 2}" y="${height / 2}" text-anchor="middle" class="graph-loading">${esc(t("perf.waitingSecond"))}</text>`;
     return;
   }
   const max = Math.max(1, ...samples.map((item) => item.totalRate)) * 1.08;
@@ -273,8 +269,8 @@ function drawTable(data, rates, uiRate) {
   if (!services.length) {
     holder.innerHTML = emptyState({
       iconName: "activity",
-      title: "没有可观测的中间件",
-      text: "当前控制台没有接入服务管理器，或当前项目还没有启动服务。用 python main.py serve 启动后可看到各中间件指标。",
+      title: t("perf.noServices"),
+      text: t("perf.noServicesText"),
     });
     return;
   }
@@ -294,13 +290,13 @@ function drawTable(data, rates, uiRate) {
       <td class="right mono">${rate ? rate.toFixed(1) : "0.0"}<span class="muted">/s</span></td>
       <td class="right mono">${formatBytes(size)}</td>
       <td>${sparkline(service.name, color)}</td>
-      <td>${service.error ? `<span class="badge danger" title="${esc(service.error)}">异常</span>` : `<span class="muted">—</span>`}</td>
+      <td>${service.error ? `<span class="badge danger" title="${esc(service.error)}">${esc(t("perf.errorBadge"))}</span>` : `<span class="muted">—</span>`}</td>
     </tr>`;
   }).join("");
   const ui = data.ui || {};
   const uiRow = ui.running ? `<tr class="perf-ui-row">
-      <td><div class="perf-name"><span class="perf-dot" style="background:var(--accent)"></span>Web 控制台
-        <span class="muted" style="font-size:11px">管理界面</span></div></td>
+      <td><div class="perf-name"><span class="perf-dot" style="background:var(--accent)"></span>${esc(t("perf.uiRowName"))}
+        <span class="muted" style="font-size:11px">${esc(t("perf.uiRowKind"))}</span></div></td>
       <td>${statusBadge(true)}</td>
       <td class="mono">${ui.port || "—"}</td>
       <td>${formatDuration(ui.uptime)}</td>
@@ -314,9 +310,9 @@ function drawTable(data, rates, uiRate) {
     </tr>` : "";
   holder.innerHTML = `<div class="table-wrap"><table class="table perf-table">
     <thead><tr>
-      <th>服务</th><th>状态</th><th>端口</th><th>运行时长</th>
-      <th class="right">当前连接</th><th class="right">累计连接</th><th class="right">累计请求</th>
-      <th class="right">请求/秒</th><th class="right">数据大小</th><th>趋势</th><th>错误</th>
+      <th>${esc(t("perf.colService"))}</th><th>${esc(t("perf.colStatus"))}</th><th>${esc(t("perf.colPort"))}</th><th>${esc(t("perf.colUptime"))}</th>
+      <th class="right">${esc(t("perf.colConn"))}</th><th class="right">${esc(t("perf.colAccepted"))}</th><th class="right">${esc(t("perf.colRequests"))}</th>
+      <th class="right">${esc(t("perf.colRps"))}</th><th class="right">${esc(t("perf.colDataSize"))}</th><th>${esc(t("perf.colTrend"))}</th><th>${esc(t("perf.colError"))}</th>
     </tr></thead><tbody>${rows}${uiRow}</tbody></table></div>`;
 }
 
@@ -335,10 +331,10 @@ function sparkline(name, color) {
 
 function formatDuration(seconds) {
   const value = Math.max(0, Number(seconds) || 0);
-  if (value < 60) return `${value.toFixed(0)} 秒`;
-  if (value < 3600) return `${Math.floor(value / 60)} 分 ${Math.floor(value % 60)} 秒`;
-  if (value < 86400) return `${Math.floor(value / 3600)} 时 ${Math.floor((value % 3600) / 60)} 分`;
-  return `${Math.floor(value / 86400)} 天 ${Math.floor((value % 86400) / 3600)} 时`;
+  if (value < 60) return t("perf.durSec", { s: value.toFixed(0) });
+  if (value < 3600) return t("perf.durMin", { m: Math.floor(value / 60), s: Math.floor(value % 60) });
+  if (value < 86400) return t("perf.durHour", { h: Math.floor(value / 3600), m: Math.floor((value % 3600) / 60) });
+  return t("perf.durDay", { d: Math.floor(value / 86400), h: Math.floor((value % 86400) / 3600) });
 }
 
 function formatTime(ts) {
